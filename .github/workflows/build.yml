@@ -11,7 +11,7 @@ on:
 jobs:
   ios:
     name: iOS 未签名 IPA
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -51,6 +51,48 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name muown_player --no-overwrite .
+      - name: 统一 Java/Kotlin JVM target 为 17
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          # Build #1 失败：compileReleaseJavaWithJavac (17) 与 compileReleaseKotlin (1.8) 不一致。
+          # flutter create 生成的 app gradle 里 Kotlin jvmTarget 偏低，统一改到 17。
+          for name in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              p = pathlib.Path(name)
+              if not p.exists():
+                  continue
+              t = p.read_text()
+              t = re.sub(r"JavaVersion\.VERSION_(?:1_8|11)", "JavaVersion.VERSION_17", t)
+              t = re.sub(r"(jvmTarget\s*=\s*)[\"'](?:1\.8|11)[\"']", r"\g<1>\"17\"", t)
+              t = re.sub(r"(jvmTarget\s+)[\"'](?:1\.8|11)[\"']", r"\g<1>'17'", t)
+              if name.endswith(".kts"):
+                  t += (
+                      "\nandroid {\n"
+                      "    compileOptions {\n"
+                      "        sourceCompatibility = JavaVersion.VERSION_17\n"
+                      "        targetCompatibility = JavaVersion.VERSION_17\n"
+                      "    }\n"
+                      "    kotlinOptions {\n"
+                      "        jvmTarget = JavaVersion.VERSION_17.toString()\n"
+                      "    }\n"
+                      "}\n"
+                  )
+              else:
+                  t += (
+                      "\nandroid {\n"
+                      "    compileOptions {\n"
+                      "        sourceCompatibility JavaVersion.VERSION_17\n"
+                      "        targetCompatibility JavaVersion.VERSION_17\n"
+                      "    }\n"
+                      "    kotlinOptions {\n"
+                      "        jvmTarget = '17'\n"
+                      "    }\n"
+                      "}\n"
+                  )
+              p.write_text(t)
+              print("patched", name)
+              print(p.read_text())
+          PY
       - run: flutter pub get
       - name: 编译 APK
         run: flutter build apk --release
