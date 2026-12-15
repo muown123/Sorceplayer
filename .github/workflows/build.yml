@@ -11,7 +11,7 @@ on:
 jobs:
   ios:
     name: iOS 未签名 IPA
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -65,33 +65,14 @@ jobs:
               t = re.sub(r"JavaVersion\.VERSION_(?:1_8|11)", "JavaVersion.VERSION_17", t)
               t = re.sub(r"(jvmTarget\s*=\s*)[\"'](?:1\.8|11)[\"']", r"\g<1>\"17\"", t)
               t = re.sub(r"(jvmTarget\s+)[\"'](?:1\.8|11)[\"']", r"\g<1>'17'", t)
-              if name.endswith(".kts"):
-                  t += (
-                      "\nandroid {\n"
-                      "    compileOptions {\n"
-                      "        sourceCompatibility = JavaVersion.VERSION_17\n"
-                      "        targetCompatibility = JavaVersion.VERSION_17\n"
-                      "    }\n"
-                      "    kotlinOptions {\n"
-                      "        jvmTarget = JavaVersion.VERSION_17.toString()\n"
-                      "    }\n"
-                      "}\n"
-                  )
-              else:
-                  t += (
-                      "\nandroid {\n"
-                      "    compileOptions {\n"
-                      "        sourceCompatibility JavaVersion.VERSION_17\n"
-                      "        targetCompatibility JavaVersion.VERSION_17\n"
-                      "    }\n"
-                      "    kotlinOptions {\n"
-                      "        jvmTarget = '17'\n"
-                      "    }\n"
-                      "}\n"
-                  )
               p.write_text(t)
               print("patched", name)
-              print(p.read_text())
+              # Build #2: AGP 9.0 默认 android.newDsl=true, 模板 android {} 及追加的 kotlinOptions {} 均报 deprecated 脚本编译错误; 模板已是 17, 不再追加, 改关闭 newDsl。
+            gp = pathlib.Path("android/gradle.properties")
+            g = gp.read_text() if gp.exists() else ""
+            if "android.newDsl" not in g:
+                gp.write_text(g.rstrip() + "\nandroid.newDsl=false\n")
+            print(p.read_text()); print(gp.read_text())
           PY
       - run: flutter pub get
       - name: 编译 APK
