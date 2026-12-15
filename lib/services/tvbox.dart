@@ -1,0 +1,96 @@
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../models/models.dart';
+
+/// TVBox 订阅与 type=1 CMS API 客户端。
+class TvBox {
+  static const _ua =
+      'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
+
+  static Future<dynamic> _getJson(String url) async {
+    final resp = await http
+        .get(Uri.parse(url), headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) {
+      throw Exception('HTTP ${resp.statusCode}');
+    }
+    return jsonDecode(utf8.decode(resp.bodyBytes));
+  }
+
+  /// 拉取订阅 JSON，返回站点列表（只保留 type 0/1/3/4 中可识别的）。
+  static Future<List<Site>> fetchSites(String subscriptionUrl) async {
+    final data = await _getJson(subscriptionUrl);
+    if (data is! Map<String, dynamic>) throw Exception('订阅格式不正确');
+    final sites = (data['sites'] as List?) ?? [];
+    return sites
+        .whereType<Map<String, dynamic>>()
+        .map(Site.fromJson)
+        .where((s) => s.api.isNotEmpty)
+        .toList();
+  }
+
+  static String _api(Site site, Map<String, String> params) {
+    final base = Uri.parse(site.api);
+    final merged = Map<String, String>.from(base.queryParameters)
+      ..addAll(params);
+    return base.replace(queryParameters: merged).toString();
+  }
+
+  /// 首页：分类 + 最新列表。CMS: ?ac=list
+  static Future<(List<Category>, List<Vod>)> home(Site site) async {
+    final data = await _getJson(_api(site, {'ac': 'list'}));
+    final cats = <Category>[];
+    for (final c in (data['class'] as List?) ?? []) {
+      if (c is Map<String, dynamic>) {
+        cats.add(Category(
+            id: '${c['type_id']}', name: (c['type_name'] ?? '') as String));
+      }
+    }
+    final vods = ((data['list'] as List?) ?? [])
+        .whereType<Map<String, dynamic>>()
+        .map(Vod.fromJson)
+        .toList();
+    return (cats, vods);
+  }
+
+  /// 分类列表。CMS: ?ac=videolist&t=<分类>&pg=<页>
+  static Future<List<Vod>> category(Site site, String typeId, int page) async {
+    final data = await _getJson(
+        _api(site, {'ac': 'videolist', 't': typeId, 'pg': '$page'}));
+    return ((data['list'] as List?) ?? [])
+        .whereType<Map<String, dynamic>>()
+        .map(Vod.fromJson)
+        .toList();
+  }
+
+  /// 详情（含选集）。CMS: ?ac=detail&ids=<id>，部分站用 ac=videolist。
+  static Future<Vod?> detail(Site site, String id) async {
+    for (final ac in ['detail', 'videolist']) {
+      try {
+        final data = await _getJson(_api(site, {'ac': ac, 'ids': id}));
+        final list = ((data['list'] as List?) ?? [])
+            .whereType<Map<String, dynamic>>()
+            .map(Vod.fromJson)
+            .toList();
+        if (list.isNotEmpty && (list.first.playUrl ?? '').isNotEmpty) {
+          return list.first;
+        }
+        if (list.isNotEmpty && ac == 'videolist') return list.first;
+      } catch (_) {
+        // 换下一种 ac 重试
+      }
+    }
+    return null;
+  }
+
+  /// 搜索。CMS: ?ac=videolist&wd=<关键词>
+  static Future<List<Vod>> search(Site site, String keyword) async {
+    final data = await _getJson(_api(site, {'ac': 'videolist', 'wd': keyword}));
+    return ((data['list'] as List?) ?? [])
+        .whereType<Map<String, dynamic>>()
+        .map(Vod.fromJson)
+        .toList();
+  }
+}
