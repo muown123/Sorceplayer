@@ -12,7 +12,7 @@ class TvBox {
   /// 规范化用户粘贴的订阅链接：补 https://，截掉 .json 后粘连的中文注释。
   static String normalizeUrl(String raw) {
     var u = raw.trim();
-    final m = RegExp(r'https?://[^\s"']+|[^\s"']+\.json[^\s"']*')
+    final m = RegExp(r"https?://[^\s']+|[^\s']+\.json[^\s']*")
         .firstMatch(u);
     if (m != null) u = m.group(0)!;
     final ji = u.toLowerCase().indexOf('.json');
