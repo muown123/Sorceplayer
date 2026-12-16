@@ -121,7 +121,7 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Muown Player')),
+      appBar: AppBar(title: const Text('Sorce')),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
