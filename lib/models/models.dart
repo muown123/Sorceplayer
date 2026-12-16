@@ -123,3 +123,47 @@ class LiveChannel {
   final String url;
   const LiveChannel({required this.group, required this.name, required this.url});
 }
+
+/// 观看历史一条：断点续播靠 url 定位，positionSec 为上次看到的位置。
+class WatchHistory {
+  final String title;
+  final String episode;
+  final String url;
+  final String pic;
+  final int positionSec;
+  final int durationSec;
+  final int updatedAtMs;
+
+  const WatchHistory({
+    required this.title,
+    this.episode = '',
+    required this.url,
+    this.pic = '',
+    this.positionSec = 0,
+    this.durationSec = 0,
+    required this.updatedAtMs,
+  });
+
+  double get progress =>
+      durationSec <= 0 ? 0 : (positionSec / durationSec).clamp(0.0, 1.0);
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'episode': episode,
+        'url': url,
+        'pic': pic,
+        'positionSec': positionSec,
+        'durationSec': durationSec,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory WatchHistory.fromJson(Map<String, dynamic> j) => WatchHistory(
+        title: (j['title'] ?? '') as String,
+        episode: (j['episode'] ?? '') as String,
+        url: (j['url'] ?? '') as String,
+        pic: (j['pic'] ?? '') as String,
+        positionSec: (j['positionSec'] as num?)?.toInt() ?? 0,
+        durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
