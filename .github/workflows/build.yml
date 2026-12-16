@@ -64,9 +64,9 @@ jobs:
               t = p.read_text()
               t = re.sub(r"JavaVersion\.VERSION_(?:1_8|11)", "JavaVersion.VERSION_17", t); t = re.sub(r"JVM_(?:1_8|11)", "JVM_17", t)
               t = re.sub(r"(jvmTarget\s*=\s*)[\"'](?:1\.8|11)[\"']", r"\g<1>\"17\"", t)
-              t = re.sub(r"(jvmTarget\s+)[\"'](?:1\.8|11)[\"']", r"\g<1>'17'", t)
+              t = re.sub(r"(jvmTarget\s+)[\"'](?:1\.8|11)[\"']", r"\g<1>'17'", t); t = re.sub(r"compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdk = 36", t); t = re.sub(r"compileSdkVersion\s*=?\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdkVersion 36", t)
               p.write_text(t)
-              print("patched", name)
+              print("patched", name); print(t)
             # Build #2: AGP 9.0 默认 android.newDsl=true, 模板 android {} 及追加的 kotlinOptions {} 均报 deprecated 脚本编译错误; 模板已是 17, 不再追加, 改关闭 newDsl。
           gp = pathlib.Path("android/gradle.properties")
           g = gp.read_text() if gp.exists() else ""
