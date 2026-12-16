@@ -67,7 +67,7 @@ class _LivePageState extends State<LivePage> {
                                 context,
                                 MaterialPageRoute(
                                   builder: (_) => PlayerPage(
-                                      title: ch.name, url: ch.url),
+                                      title: ch.name, url: ch.url, record: false),
                                 ),
                               ),
                             ),

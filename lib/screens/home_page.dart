@@ -4,6 +4,7 @@ import '../models/models.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
 import 'live_page.dart';
+import 'player_page.dart';
 import 'site_page.dart';
 
 /// 首页：订阅管理（JSON 订阅 + 直播源），空壳不内置任何源。
@@ -17,6 +18,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   List<Subscription> _subs = [];
   List<Subscription> _lives = [];
+  List<WatchHistory> _history = [];
   bool _loading = true;
 
   @override
@@ -28,10 +30,12 @@ class _HomePageState extends State<HomePage> {
   Future<void> _load() async {
     final subs = await Store.loadSubscriptions();
     final lives = await Store.loadLiveSources();
+    final history = await Store.loadHistory();
     if (!mounted) return;
     setState(() {
       _subs = subs;
       _lives = lives;
+      _history = history;
       _loading = false;
     });
   }
@@ -118,6 +122,30 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  String _fmtSec(int sec) {
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final s = sec % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
+
+  Future<void> _resume(WatchHistory h) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          title: h.title,
+          episode: h.episode,
+          url: h.url,
+          pic: h.pic,
+        ),
+      ),
+    );
+    await _load();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -127,6 +155,64 @@ class _HomePageState extends State<HomePage> {
           : ListView(
               padding: const EdgeInsets.all(16),
               children: [
+                if (_history.isNotEmpty) ...[
+                  Row(
+                    children: [
+                      Text('最近观看',
+                          style: Theme.of(context).textTheme.titleLarge),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: () async {
+                          await Store.clearHistory();
+                          await _load();
+                        },
+                        child: const Text('清空'),
+                      ),
+                    ],
+                  ),
+                  for (final h in _history.take(20))
+                    Card(
+                      child: ListTile(
+                        leading: h.pic.isEmpty
+                            ? const Icon(Icons.history)
+                            : ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: Image.network(h.pic,
+                                    width: 40,
+                                    height: 56,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, __, ___) =>
+                                        const Icon(Icons.history)),
+                              ),
+                        title: Text(
+                            h.episode.isEmpty
+                                ? h.title
+                                : '${h.title} ${h.episode}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const SizedBox(height: 4),
+                            LinearProgressIndicator(value: h.progress),
+                            const SizedBox(height: 4),
+                            Text(h.durationSec > 0
+                                ? '已看 ${_fmtSec(h.positionSec)} / ${_fmtSec(h.durationSec)}'
+                                : '已看 ${_fmtSec(h.positionSec)}'),
+                          ],
+                        ),
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () async {
+                            await Store.removeHistory(h.url);
+                            await _load();
+                          },
+                        ),
+                        onTap: () => _resume(h),
+                      ),
+                    ),
+                  const SizedBox(height: 24),
+                ],
                 Row(
                   children: [
                     Text('JSON 订阅',

@@ -57,8 +57,10 @@ class _DetailPageState extends State<DetailPage> {
       context,
       MaterialPageRoute(
         builder: (_) => PlayerPage(
-          title: '${widget.vod.name} $epName',
+          title: widget.vod.name,
+          episode: epName,
           url: url,
+          pic: widget.vod.pic,
         ),
       ),
     );

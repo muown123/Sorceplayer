@@ -1,17 +1,29 @@
+import 'dart:async';
+
 import 'package:chewie/chewie.dart';
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
 
+import '../models/models.dart';
+import '../services/store.dart';
+
 /// 播放页：m3u8 / mp4 直链播放（AVPlayer / ExoPlayer / Windows 插件）。
+/// record=true 时记观看历史并断点续播；直播传 record=false，不记历史。
 class PlayerPage extends StatefulWidget {
   final String title;
+  final String episode;
   final String url;
+  final String pic;
   final Map<String, String> headers;
+  final bool record;
   const PlayerPage({
     super.key,
     required this.title,
+    this.episode = '',
     required this.url,
+    this.pic = '',
     this.headers = const {},
+    this.record = true,
   });
 
   @override
@@ -22,6 +34,12 @@ class _PlayerPageState extends State<PlayerPage> {
   VideoPlayerController? _video;
   ChewieController? _chewie;
   String? _error;
+  Timer? _saveTimer;
+  int _lastSavedSec = -1;
+
+  String get _displayTitle => widget.episode.isEmpty
+      ? widget.title
+      : '${widget.title} ${widget.episode}';
 
   @override
   void initState() {
@@ -36,6 +54,19 @@ class _PlayerPageState extends State<PlayerPage> {
         httpHeaders: widget.headers,
       );
       await controller.initialize();
+
+      // 断点续播：上次位置在 10 秒后、且离结尾还有 15 秒以上才跳。
+      var resumedAt = 0;
+      if (widget.record) {
+        final saved = await Store.historyFor(widget.url);
+        final duration = controller.value.duration.inSeconds;
+        if (saved != null &&
+            saved.positionSec > 10 &&
+            (duration == 0 || saved.positionSec < duration - 15)) {
+          resumedAt = saved.positionSec;
+          await controller.seekTo(Duration(seconds: resumedAt));
+        }
+      }
       if (!mounted) return;
       setState(() {
         _video = controller;
@@ -46,13 +77,52 @@ class _PlayerPageState extends State<PlayerPage> {
           allowMuting: true,
         );
       });
+      if (widget.record) {
+        // 每 5 秒存一次进度，退出时再存一次；强杀最多丢 5 秒。
+        _saveTimer =
+            Timer.periodic(const Duration(seconds: 5), (_) => _save());
+        _save();
+        if (resumedAt > 0 && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已从 ${_fmt(resumedAt)} 继续播放')),
+          );
+        }
+      }
     } catch (e) {
       if (mounted) setState(() => _error = '播放失败：$e');
     }
   }
 
+  String _fmt(int sec) {
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final s = sec % 60;
+    final mm = m.toString().padLeft(2, '0');
+    final ss = s.toString().padLeft(2, '0');
+    return h > 0 ? '$h:$mm:$ss' : '$mm:$ss';
+  }
+
+  Future<void> _save() async {
+    final video = _video;
+    if (!widget.record || video == null || !video.value.isInitialized) return;
+    final pos = video.value.position.inSeconds;
+    if (pos < 3 || pos == _lastSavedSec) return;
+    _lastSavedSec = pos;
+    await Store.upsertHistory(WatchHistory(
+      title: widget.title,
+      episode: widget.episode,
+      url: widget.url,
+      pic: widget.pic,
+      positionSec: pos,
+      durationSec: video.value.duration.inSeconds,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    ));
+  }
+
   @override
   void dispose() {
+    _saveTimer?.cancel();
+    _save();
     _chewie?.dispose();
     _video?.dispose();
     super.dispose();
@@ -61,7 +131,7 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(widget.title)),
+      appBar: AppBar(title: Text(_displayTitle)),
       body: Center(
         child: _error != null
             ? Padding(
