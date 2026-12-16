@@ -23,6 +23,32 @@ jobs:
           flutter create --platforms=ios --org com.muown --project-name muown_player --no-overwrite .
           sed -i '' -E "s/platform :ios, '[0-9.]+'/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 16.0/g" ios/Runner.xcodeproj/project.pbxproj || true; /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Sorce" ios/Runner/Info.plist; /usr/libexec/PlistBuddy -c "Set :CFBundleName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Sorce" ios/Runner/Info.plist; grep -A1 -E "CFBundleDisplayName|CFBundleName" ios/Runner/Info.plist
+      - name: 生成 Sorce iOS 图标
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --break-system-packages Pillow || true
+          python3 - <<'PY' || true
+          import json, pathlib, subprocess
+          iconset = pathlib.Path("ios/Runner/Assets.xcassets/AppIcon.appiconset")
+          data = json.loads((iconset / "Contents.json").read_text())
+          try:
+              from PIL import Image
+              src = Image.open("assets/sorce-icon-1024.png").convert("RGB")
+          except Exception:
+              src = None
+          for item in data.get("images", []):
+              name = item.get("filename")
+              if not name:
+                  continue
+              points = float(item["size"].split("x")[0])
+              scale = float(item.get("scale", "1x").rstrip("x"))
+              px = max(1, round(points * scale))
+              if src is not None:
+                  src.resize((px, px), Image.LANCZOS).save(iconset / name)
+              else:
+                  subprocess.run(["sips", "-z", str(px), str(px), "assets/sorce-icon-1024.png", "--out", str(iconset / name)], check=True, capture_output=True)
+              print(name, px)
+          PY
       - run: flutter pub get
       - name: 编译未签名 iOS 应用
         run: flutter build ios --release --no-codesign
@@ -51,6 +77,25 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name muown_player --no-overwrite .
+      - name: 生成 Sorce 安卓图标
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --break-system-packages Pillow || true
+          python3 - <<'PY' || true
+          import pathlib
+          from PIL import Image
+          src = Image.open("assets/sorce-icon-1024.png").convert("RGBA")
+          sizes = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          res = pathlib.Path("android/app/src/main/res")
+          for density, px in sizes.items():
+              out = res / f"mipmap-{density}" / "ic_launcher.png"
+              out.parent.mkdir(parents=True, exist_ok=True)
+              src.resize((px, px), Image.LANCZOS).save(out)
+              print(out, px)
+          for xml in res.glob("mipmap-anydpi*/ic_launcher.xml"):
+              xml.unlink()
+              print("removed adaptive icon", xml)
+          PY
       - name: 统一 Java/Kotlin JVM target 为 17
         run: |
           python3 - <<'PY'
