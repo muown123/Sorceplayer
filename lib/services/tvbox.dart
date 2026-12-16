@@ -9,26 +9,80 @@ class TvBox {
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
 
+  /// 规范化用户粘贴的订阅链接：补 https://，截掉 .json 后粘连的中文注释。
+  static String normalizeUrl(String raw) {
+    var u = raw.trim();
+    final m = RegExp(r'https?://[^\s"']+|[^\s"']+\.json[^\s"']*')
+        .firstMatch(u);
+    if (m != null) u = m.group(0)!;
+    final ji = u.toLowerCase().indexOf('.json');
+    if (ji >= 0) {
+      final rest = u.substring(ji + 5);
+      // .json 后只保留 ?query，其余（中文说明等）截掉
+      u = u.substring(0, ji + 5) +
+          (rest.startsWith('?')
+              ? rest.split(RegExp(r'[^A-Za-z0-9_=&%+./-]')).first
+              : '');
+    }
+    if (!u.startsWith('http://') && !u.startsWith('https://')) {
+      u = 'https://$u';
+    }
+    return Uri.encodeFull(u);
+  }
+
   static Future<dynamic> _getJson(String url) async {
     final resp = await http
-        .get(Uri.parse(url), headers: {'User-Agent': _ua})
+        .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
         .timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}');
     }
-    return jsonDecode(utf8.decode(resp.bodyBytes));
+    var text = utf8.decode(resp.bodyBytes).trim();
+    if (text.startsWith('\uFEFF')) text = text.substring(1);
+    if (text.startsWith('<')) {
+      throw Exception('链接返回的是网页不是 JSON，检查链接是否完整');
+    }
+    // 去掉 // 行注释（TVBox 订阅常见）
+    text = text
+        .split('\n')
+        .map((l) => l.trimLeft().startsWith('//') ? '' : l)
+        .join('\n');
+    return jsonDecode(text);
   }
 
-  /// 拉取订阅 JSON，返回站点列表（只保留 type 0/1/3/4 中可识别的）。
-  static Future<List<Site>> fetchSites(String subscriptionUrl) async {
+  /// 拉取订阅 JSON，返回站点列表。支持单仓 {sites:[]} 与多仓 {urls:[{name,url}]}。
+  static Future<List<Site>> fetchSites(String subscriptionUrl,
+      {int depth = 0}) async {
     final data = await _getJson(subscriptionUrl);
+    if (data is List) {
+      return data
+          .whereType<Map<String, dynamic>>()
+          .map(Site.fromJson)
+          .where((s) => s.api.isNotEmpty)
+          .toList();
+    }
     if (data is! Map<String, dynamic>) throw Exception('订阅格式不正确');
-    final sites = (data['sites'] as List?) ?? [];
-    return sites
+    final sites = ((data['sites'] as List?) ?? [])
         .whereType<Map<String, dynamic>>()
         .map(Site.fromJson)
         .where((s) => s.api.isNotEmpty)
         .toList();
+    if (sites.isNotEmpty) return sites;
+    // 多仓：逐个拉 urls 里的子订阅合并
+    final urls = (data['urls'] as List?) ?? [];
+    if (urls.isNotEmpty && depth < 2) {
+      final all = <Site>[];
+      for (final u in urls) {
+        final sub = u is Map ? '${u['url'] ?? ''}' : '$u';
+        if (sub.isEmpty) continue;
+        try {
+          all.addAll(await fetchSites(sub, depth: depth + 1));
+        } catch (_) {}
+      }
+      if (all.isNotEmpty) return all;
+      throw Exception('多仓订阅的子链接都拉取失败');
+    }
+    return sites;
   }
 
   static String _api(Site site, Map<String, String> params) {
