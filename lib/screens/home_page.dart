@@ -289,6 +289,14 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
+String _spiderLabel(Site site) {
+  final api = site.api.toLowerCase();
+  if (api.contains('drpy')) return 'drpy JS 源';
+  if (api.endsWith('.py')) return 'py 源';
+  if (api.startsWith('csp_')) return 'jar 爬虫源（iOS 不支持）';
+  return '爬虫源';
+}
+
 class _SiteListPage extends StatelessWidget {
   final Subscription sub;
   final List<Site> sites;
@@ -306,7 +314,7 @@ class _SiteListPage extends StatelessWidget {
             leading: const Icon(Icons.movie_outlined),
             title: Text(site.name),
             subtitle: Text(
-                site.type == 3 ? '爬虫源（JS/py，二期支持）' : 'CMS 源'),
+                site.type == 3 ? _spiderLabel(site) : 'CMS 源'),
             trailing: const Icon(Icons.chevron_right),
             onTap: () => Navigator.push(
               context,

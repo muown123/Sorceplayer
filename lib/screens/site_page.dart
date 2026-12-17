@@ -36,9 +36,6 @@ class _SitePageState extends State<SitePage> {
       _error = null;
     });
     try {
-      if (widget.site.type == 3) {
-        throw Exception('该站点是爬虫源（JS/py），引擎二期支持');
-      }
       _spider ??= spiderFor(widget.site);
       final (cats, vods) = _spider != null
           ? await _spider!.home()

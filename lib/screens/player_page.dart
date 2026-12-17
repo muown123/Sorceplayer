@@ -37,6 +37,27 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _saveTimer;
   int _lastSavedSec = -1;
 
+  /// 倍速档位（含 Fujii 要的 3/6/8 倍；iOS AVPlayer 高倍速可能被系统限速，
+  /// 代码层照常设置，实际速度以系统为准）。
+  static const List<double> _speeds = [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 6.0, 8.0];
+  double _speed = 1.0;
+
+  String _speedLabel(double s) =>
+      s == s.truncateToDouble() ? '${s.toInt()}x' : '${s}x';
+
+  Future<void> _setSpeed(double s) async {
+    final video = _video;
+    if (video == null) return;
+    await video.setPlaybackSpeed(s);
+    if (mounted) setState(() => _speed = s);
+  }
+
+  /// Chewie 菜单里改的倍速也同步到顶栏显示。
+  void _onVideoChanged() {
+    final s = _video?.value.playbackSpeed;
+    if (s != null && s != _speed && mounted) setState(() => _speed = s);
+  }
+
   String get _displayTitle => widget.episode.isEmpty
       ? widget.title
       : '${widget.title} ${widget.episode}';
@@ -67,6 +88,7 @@ class _PlayerPageState extends State<PlayerPage> {
           await controller.seekTo(Duration(seconds: resumedAt));
         }
       }
+      controller.addListener(_onVideoChanged);
       if (!mounted) return;
       setState(() {
         _video = controller;
@@ -75,6 +97,8 @@ class _PlayerPageState extends State<PlayerPage> {
           autoPlay: true,
           allowFullScreen: true,
           allowMuting: true,
+          // Chewie 自带倍速菜单用同一组档位（含 3/6/8 倍）。
+          playbackSpeeds: _speeds,
         );
       });
       if (widget.record) {
@@ -122,6 +146,7 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _video?.removeListener(_onVideoChanged);
     _save();
     _chewie?.dispose();
     _video?.dispose();
@@ -131,7 +156,53 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text(_displayTitle)),
+      appBar: AppBar(
+        title: Text(_displayTitle),
+        actions: [
+          // 顶栏倍速按钮：显示当前档位，点开选档，当前档高亮打勾。
+          PopupMenuButton<double>(
+            tooltip: '倍速',
+            enabled: _video != null,
+            onSelected: _setSpeed,
+            itemBuilder: (context) => [
+              for (final s in _speeds)
+                PopupMenuItem<double>(
+                  value: s,
+                  child: Row(
+                    children: [
+                      Icon(
+                        s == _speed ? Icons.check : null,
+                        size: 18,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        _speedLabel(s),
+                        style: s == _speed
+                            ? TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color:
+                                    Theme.of(context).colorScheme.primary,
+                              )
+                            : null,
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Center(
+                child: Text(
+                  _speedLabel(_speed),
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
       body: Center(
         child: _error != null
             ? Padding(

@@ -50,12 +50,24 @@ class _DetailPageState extends State<DetailPage> {
   bool _isDirect(String url) =>
       url.contains('.m3u8') || url.contains('.mp4') || url.contains('.flv');
 
-  Future<void> _play(String epName, String url) async {
-    if (url.startsWith('hgplay://') || url.startsWith('wbplay://')) {
+  Future<void> _play(String line, String epName, String url) async {
+    var headers = <String, String>{};
+    // 爬虫源（HG/WeBox/drpy/py）的选集地址多为 id 或待解析链接，
+    // 先经 spider.play 解析；已是直链则直接播。
+    final spider = spiderFor(widget.site);
+    if (spider != null && !_isDirect(url)) {
       try {
-        final spider = spiderFor(widget.site)!;
-        final r = await spider.play('', url);
+        final r = await spider.play(line, url);
         url = r.url;
+        headers = r.headers;
+        if (r.parse && !_isDirect(url)) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
+            );
+          }
+          return;
+        }
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context)
@@ -66,7 +78,7 @@ class _DetailPageState extends State<DetailPage> {
     }
     if (!_isDirect(url)) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能二期支持')),
+        const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
       );
       return;
     }
@@ -79,6 +91,7 @@ class _DetailPageState extends State<DetailPage> {
           episode: epName,
           url: url,
           pic: widget.vod.pic,
+          headers: headers,
         ),
       ),
     );
@@ -140,7 +153,7 @@ class _DetailPageState extends State<DetailPage> {
                     children: [
                       for (final (epName, url) in eps)
                         OutlinedButton(
-                          onPressed: () => _play(epName, url),
+                          onPressed: () => _play(line, epName, url),
                           child: Text(epName),
                         ),
                     ],
@@ -148,7 +161,7 @@ class _DetailPageState extends State<DetailPage> {
                   const SizedBox(height: 20),
                 ],
                 if (vod.episodes.isEmpty)
-                  const Text('暂无可播放选集（可能需要 JS/py 源，二期支持）'),
+                  const Text('暂无可播放选集'),
               ],
             ),
     );
