@@ -28,6 +28,34 @@ jobs:
           flutter create --platforms=ios --org com.muown --project-name sorce_player --no-overwrite .
           sed -i '' -E "s/platform :ios, '[0-9.]+'/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 16.0/g" ios/Runner.xcodeproj/project.pbxproj || true; /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Sorce" ios/Runner/Info.plist; /usr/libexec/PlistBuddy -c "Set :CFBundleName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Sorce" ios/Runner/Info.plist; grep -A1 -E "CFBundleDisplayName|CFBundleName" ios/Runner/Info.plist
+      - name: 关闭 iOS 签名（未签名构建）
+        run: |
+          sed -i '' -E 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual;/g' ios/Runner.xcodeproj/project.pbxproj
+          sed -i '' -E 's/DEVELOPMENT_TEAM = [^;]*;/DEVELOPMENT_TEAM = "";/g' ios/Runner.xcodeproj/project.pbxproj
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('ios/Podfile')
+          t = p.read_text()
+          if 'CODE_SIGNING_ALLOWED' not in t:
+              lines = t.splitlines(True)
+              out = []
+              done = False
+              for line in lines:
+                  out.append(line)
+                  if not done and 'flutter_additional_ios_build_settings(target)' in line:
+                      i = line[:len(line) - len(line.lstrip())]
+                      out.append(i + 'target.build_configurations.each do |config|\n')
+                      out.append(i + "  config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'\n")
+                      out.append(i + "  config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'\n")
+                      out.append(i + "  config.build_settings['CODE_SIGN_STYLE'] = 'Manual'\n")
+                      out.append(i + "  config.build_settings['DEVELOPMENT_TEAM'] = ''\n")
+                      out.append(i + 'end\n')
+                      done = True
+              if not done:
+                  raise SystemExit('post_install each loop not found in ios/Podfile')
+              p.write_text(''.join(out))
+          print(p.read_text())
+          PY
       - name: 固定 iOS Bundle ID 为 com.muown.muownPlayer（覆盖旧版安装）
         run: |
           sed -i '' 's/com\.muown\.sorcePlayer/com.muown.muownPlayer/g; s/com\.muown\.sorce_player/com.muown.muownPlayer/g; s/com\.muown\.Runner/com.muown.muownPlayer/g' ios/Runner.xcodeproj/project.pbxproj
