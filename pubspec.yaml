@@ -17,6 +17,9 @@ dependencies:
   shared_preferences: ^2.3.2
   # JS 源引擎：flutter_js 内置 QuickJS（Android/Windows）与 JavaScriptCore（iOS）
   flutter_js: ^0.8.5
+  pointycastle: ^3.9.1
+  crypto: ^3.0.6
+  html: ^0.15.5
   webview_flutter: ^4.10.0
 
 dev_dependencies:
