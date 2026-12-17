@@ -28,6 +28,10 @@ dependencies:
   # 导入本地 py 文件：文件选择 + App 文档目录
   file_picker: ^8.1.2
   path_provider: ^2.1.5
+  # 漫画图片保存到系统相册（2026-12-18 查 pub.dev 最新稳定版 3.0.2）
+  gal: ^3.0.2
+  # Legado 书源 GBK/GB2312 编解码（2026-12-18 查 pub.dev 最新稳定版 2.0.1）
+  charset: ^2.0.1
 
 dev_dependencies:
   flutter_test:
