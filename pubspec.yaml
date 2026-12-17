@@ -1,4 +1,4 @@
-name: muown_player
+name: sorce_player
 description: Muown Player - 支持 JSON 订阅 / M3U / TXT / JS 源的跨平台播放器（空壳，不内置任何源）
 publish_to: 'none'
 version: 0.1.0+1
