@@ -28,6 +28,21 @@ jobs:
           flutter create --platforms=ios --org com.muown --project-name sorce_player --no-overwrite .
           sed -i '' -E "s/platform :ios, '[0-9.]+'/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 16.0/g" ios/Runner.xcodeproj/project.pbxproj || true; /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Sorce" ios/Runner/Info.plist; /usr/libexec/PlistBuddy -c "Set :CFBundleName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Sorce" ios/Runner/Info.plist; grep -A1 -E "CFBundleDisplayName|CFBundleName" ios/Runner/Info.plist
+      - name: iOS 相册权限注入
+        run: |
+          python3 - <<'PY'
+          import plistlib, pathlib
+          p = pathlib.Path('ios/Runner/Info.plist')
+          with p.open('rb') as f:
+              data = plistlib.load(f)
+          if 'NSPhotoLibraryAddUsageDescription' not in data:
+              data['NSPhotoLibraryAddUsageDescription'] = '保存漫画图片到相册'
+              with p.open('wb') as f:
+                  plistlib.dump(data, f)
+              print('photo permission added')
+          else:
+              print('photo permission exists')
+          PY
       - name: 关闭 iOS 签名（未签名构建）
         run: |
           sed -i '' -E 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual;/g' ios/Runner.xcodeproj/project.pbxproj
