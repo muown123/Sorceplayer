@@ -1,0 +1,1515 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
+
+import '../services/media_sources.dart';
+import '../services/store.dart';
+
+/// 音乐 / 漫画 / 小说页面：源管理（链接+文件）、浏览、搜索、
+/// 详情、漫画/小说阅读器、音乐播放器。排版仿映匣：
+/// 继续阅读 / 收藏 / 浏览 + 源选择器，海报网格，黑底大标题。
+
+const _progressKey = 'media_read_progress';
+const _mediaFavKey = 'media_favorites';
+
+Future<List<Map<String, dynamic>>> _loadProgress() =>
+    Store.loadJsonList(_progressKey);
+Future<List<Map<String, dynamic>>> _loadMediaFavs() =>
+    Store.loadJsonList(_mediaFavKey);
+
+Future<void> _saveProgress(Map<String, dynamic> entry) async {
+  if (await Store.loadIncognito()) return;
+  final list = await _loadProgress()
+    ..removeWhere((e) => e['key'] == entry['key'])
+    ..insert(0, entry);
+  await Store.saveJsonList(_progressKey, list.take(100).toList());
+}
+
+String _fmtDur(int sec) =>
+    '${(sec ~/ 60).toString().padLeft(2, '0')}:${(sec % 60).toString().padLeft(2, '0')}';
+
+Widget _cover(String url, {double? width, double? height}) {
+  if (url.isEmpty) {
+    return Container(
+      width: width,
+      height: height,
+      color: const Color(0xFF2A2A2E),
+      child: const Icon(Icons.image_not_supported_outlined,
+          color: Colors.white38),
+    );
+  }
+  return Image.network(
+    url,
+    width: width,
+    height: height,
+    fit: BoxFit.cover,
+    errorBuilder: (_, __, ___) => Container(
+      width: width,
+      height: height,
+      color: const Color(0xFF2A2A2E),
+      child: const Icon(Icons.broken_image_outlined, color: Colors.white38),
+    ),
+  );
+}
+
+/// 添加源：链接 / 文件，识别格式后保存。返回是否成功。
+Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
+  final choice = await showModalBottomSheet<String>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.link),
+            title: Text('添加${kind.label}源链接'),
+            subtitle: const Text('iDuanju 订阅 / 单插件等链接'),
+            onTap: () => Navigator.pop(ctx, 'link'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.file_upload_outlined),
+            title: Text('导入${kind.label}源文件'),
+            subtitle: const Text('从文件 App 选择源文件'),
+            onTap: () => Navigator.pop(ctx, 'file'),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (choice == null || !context.mounted) return false;
+
+  String? origin;
+  if (choice == 'link') {
+    final nameCtl = TextEditingController();
+    final urlCtl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('添加${kind.label}源链接'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: nameCtl,
+              decoration:
+                  const InputDecoration(labelText: '名称（可空，自动取源名）'),
+            ),
+            TextField(
+              controller: urlCtl,
+              decoration: InputDecoration(
+                labelText: '源链接',
+                suffixIcon: TextButton(
+                  onPressed: () async {
+                    final data =
+                        await Clipboard.getData(Clipboard.kTextPlain);
+                    final text = data?.text?.trim() ?? '';
+                    if (text.isEmpty) return;
+                    urlCtl.text = text;
+                    urlCtl.selection =
+                        TextSelection.collapsed(offset: text.length);
+                  },
+                  child: const Text('粘贴'),
+                ),
+              ),
+              keyboardType: TextInputType.url,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('添加')),
+        ],
+      ),
+    );
+    if (ok != true || urlCtl.text.trim().isEmpty || !context.mounted) {
+      return false;
+    }
+    origin = urlCtl.text.trim();
+    return _saveEntry(context, kind, origin,
+        manualName: nameCtl.text.trim());
+  }
+
+  // 文件导入：复制到 App 文档目录 media_sources/<kind>/
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.custom,
+    allowedExtensions: ['json', 'js', 'idjplugin', 'txt'],
+    withData: true,
+  );
+  final f = result?.files.single;
+  if (f == null || !context.mounted) return false;
+  try {
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory('${docs.path}/media_sources/${kind.name}');
+    await dir.create(recursive: true);
+    final dest = File('${dir.path}/${f.name}');
+    if (f.bytes != null) {
+      await dest.writeAsBytes(f.bytes!, flush: true);
+    } else if (f.path != null) {
+      await File(f.path!).copy(dest.path);
+    } else {
+      throw Exception('无法读取所选文件');
+    }
+    origin = dest.uri.toString();
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('导入文件失败：$e')));
+    }
+    return false;
+  }
+  if (!context.mounted) return false;
+  return _saveEntry(context, kind, origin);
+}
+
+Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
+    {String manualName = ''}) async {
+  void toast(String msg) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(msg)));
+    }
+  }
+
+  try {
+    final text = await MediaSources.fetchText(origin);
+    final format = MediaSources.detectFormat(text);
+    if (format == 'unknown') {
+      toast('识别不了这个源的格式，检查链接/文件是否完整');
+      return false;
+    }
+    // 格式与页面类别对不上时指路，不乱存。
+    final expect = switch (format) {
+      'venera' || 'venera-repo' => MediaKind.comic,
+      'legado' => MediaKind.novel,
+      'lx' => MediaKind.music,
+      _ => kind,
+    };
+    if (expect != kind) {
+      toast('这是${expect.label}源，请到「${expect.label}」页添加');
+      return false;
+    }
+    final name = manualName.isNotEmpty
+        ? manualName
+        : MediaSources.suggestName(origin, text, format);
+    final entries = await MediaSources.load(kind);
+    final idx = entries.indexWhere((e) => e.origin == origin);
+    final entry = MediaSourceEntry(
+      kind: kind,
+      name: name,
+      origin: origin,
+      format: format,
+      addedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    if (idx >= 0) {
+      if (!context.mounted) return false;
+      final overwrite = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('该源已存在'),
+          content: Text('「${entries[idx].name}」已经添加过了，链接相同。是否覆盖？'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('覆盖')),
+          ],
+        ),
+      );
+      if (overwrite != true) return false;
+      entries[idx] = entry;
+    } else {
+      entries.add(entry);
+    }
+    await MediaSources.save(kind, entries);
+    toast(MediaSources.engineReady(format)
+        ? '已添加「$name」'
+        : '已保存「$name」（${MediaSources.formatLabel(format)}引擎下一版接入）');
+    return true;
+  } catch (e) {
+    toast('添加失败：$e');
+    return false;
+  }
+}
+
+/// 源管理页：列表、删除、长按复制链接、添加。
+class MediaSourceManagePage extends StatefulWidget {
+  final MediaKind kind;
+  const MediaSourceManagePage({super.key, required this.kind});
+
+  @override
+  State<MediaSourceManagePage> createState() => _MediaSourceManagePageState();
+}
+
+class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
+  List<MediaSourceEntry> _entries = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final list = await MediaSources.load(widget.kind);
+    if (!mounted) return;
+    setState(() {
+      _entries = list;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text('${widget.kind.label}源管理')),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () async {
+          if (await addMediaSource(context, widget.kind)) await _load();
+        },
+        child: const Icon(Icons.add),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _entries.isEmpty
+              ? Center(
+                  child: Text('还没有${widget.kind.label}源\n点右下角 + 添加链接或文件',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white54)))
+              : ListView.builder(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: _entries.length,
+                  itemBuilder: (ctx, i) {
+                    final e = _entries[i];
+                    return Card(
+                      child: ListTile(
+                        leading: Icon(e.isFile
+                            ? Icons.insert_drive_file_outlined
+                            : Icons.link),
+                        title: Text(e.name),
+                        subtitle: Text(
+                            '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}'),
+                        onLongPress: () async {
+                          await Clipboard.setData(
+                              ClipboardData(text: e.origin));
+                          if (ctx.mounted) {
+                            ScaffoldMessenger.of(ctx).showSnackBar(
+                                const SnackBar(content: Text('链接已复制')));
+                          }
+                        },
+                        trailing: IconButton(
+                          icon: const Icon(Icons.delete_outline),
+                          onPressed: () async {
+                            _entries.removeAt(i);
+                            await MediaSources.save(widget.kind, _entries);
+                            await _load();
+                          },
+                        ),
+                      ),
+                    );
+                  },
+                ),
+    );
+  }
+}
+
+/// 音乐/漫画/小说主页（仿映匣漫画页排版）。
+class MediaHomePage extends StatefulWidget {
+  final MediaKind kind;
+  const MediaHomePage({super.key, required this.kind});
+
+  @override
+  State<MediaHomePage> createState() => _MediaHomePageState();
+}
+
+class _MediaHomePageState extends State<MediaHomePage> {
+  List<MediaSourceEntry> _entries = [];
+  List<MediaPlugin> _plugins = [];
+  MediaPlugin? _plugin;
+  List<({String id, String name})> _cats = [];
+  String? _catId;
+  List<MediaItem> _items = [];
+  List<Map<String, dynamic>> _tracks = [];
+  List<Map<String, dynamic>> _progress = [];
+  List<Map<String, dynamic>> _favs = [];
+  bool _loading = true;
+  String? _error;
+  final _searchCtl = TextEditingController();
+
+  MediaKind get kind => widget.kind;
+  bool get _isMusic => kind == MediaKind.music;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAll();
+  }
+
+  @override
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadAll() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      _entries = await MediaSources.load(kind);
+      _progress = (await _loadProgress())
+          .where((e) => e['kind'] == kind.name)
+          .toList();
+      _favs =
+          (await _loadMediaFavs()).where((e) => e['kind'] == kind.name).toList();
+      _plugins = [];
+      for (final e in _entries.where((e) => MediaSources.engineReady(e.format))) {
+        try {
+          _plugins.addAll(await MediaSources.expand(e));
+        } catch (_) {}
+      }
+      if (_plugin == null ||
+          !_plugins.any((p) => p.manifestUrl == _plugin!.manifestUrl)) {
+        _plugin = _plugins.isEmpty ? null : _plugins.first;
+      }
+      if (_plugin != null) await _loadBrowse();
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<void> _loadBrowse() async {
+    final plugin = _plugin;
+    if (plugin == null) return;
+    final media = IdjMedia(plugin);
+    if (_isMusic) {
+      // 音乐默认榜单，失败不报错（源后端不稳定），等用户搜索。
+      try {
+        final charts = await media.charts();
+        _tracks = charts.isEmpty ? [] : charts.first.tracks;
+      } catch (_) {
+        _tracks = [];
+      }
+      return;
+    }
+    final (cats, items) = await media.home();
+    _cats = cats;
+    _catId = null;
+    _items = items;
+  }
+
+  Future<void> _pickCategory(String? id) async {
+    final plugin = _plugin;
+    if (plugin == null) return;
+    setState(() {
+      _loading = true;
+      _catId = id;
+    });
+    try {
+      final media = IdjMedia(plugin);
+      _items = id == null
+          ? (await media.home()).$2
+          : await media.category(id, 1);
+      _error = null;
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<void> _search(String keyword) async {
+    final plugin = _plugin;
+    if (plugin == null || keyword.trim().isEmpty) return;
+    setState(() => _loading = true);
+    try {
+      final media = IdjMedia(plugin);
+      if (_isMusic) {
+        _tracks = await media.musicSearch(keyword.trim(), 1);
+        if (_tracks.isEmpty) _error = '没搜到，换个关键词或换个源试试';
+      } else {
+        _items = await media.search(keyword.trim(), 1);
+        _catId = null;
+        if (_items.isEmpty) _error = '没搜到，换个关键词或换个源试试';
+      }
+    } catch (e) {
+      _error = '搜索失败：$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<void> _switchPlugin() async {
+    if (_plugins.isEmpty) return;
+    final picked = await showModalBottomSheet<MediaPlugin>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            const ListTile(title: Text('切换源')),
+            for (final p in _plugins)
+              ListTile(
+                title: Text(p.name),
+                trailing: p.manifestUrl == _plugin?.manifestUrl
+                    ? const Icon(Icons.check)
+                    : null,
+                onTap: () => Navigator.pop(ctx, p),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || picked.manifestUrl == _plugin?.manifestUrl) return;
+    setState(() {
+      _plugin = picked;
+      _loading = true;
+      _error = null;
+    });
+    try {
+      await _loadBrowse();
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  void _openItem(MediaItem item) {
+    final plugin = _plugin;
+    if (plugin == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            MediaDetailPage(kind: kind, plugin: plugin, item: item),
+      ),
+    ).then((_) => _loadAll());
+  }
+
+  void _openProgress(Map<String, dynamic> e) {
+    final plugin = MediaPlugin.fromJson(
+        (e['plugin'] as Map).cast<String, dynamic>());
+    _plugin = plugin;
+    _openItem(MediaItem(
+      id: '${e['itemId']}',
+      title: '${e['title']}',
+      cover: '${e['cover'] ?? ''}',
+    ));
+  }
+
+  Widget _sectionTitle(String title) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
+        child: Row(
+          children: [
+            Text(title,
+                style:
+                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+            const Spacer(),
+            const Icon(Icons.chevron_right, color: Colors.white38),
+          ],
+        ),
+      );
+
+  Widget _posterCard({
+    required String title,
+    required String cover,
+    required String subtitle,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: SizedBox(
+        width: 112,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12),
+              child: _cover(cover, width: 112, height: 150),
+            ),
+            const SizedBox(height: 6),
+            Text(title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 14)),
+            if (subtitle.isNotEmpty)
+              Text(subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style:
+                      const TextStyle(fontSize: 12, color: Colors.white54)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _trackTile(Map<String, dynamic> t, int index) {
+    return ListTile(
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(8),
+        child: _cover('${t['cover'] ?? ''}', width: 48, height: 48),
+      ),
+      title: Text('${t['title'] ?? ''}',
+          maxLines: 1, overflow: TextOverflow.ellipsis),
+      subtitle: Text(
+          '${t['artist'] ?? ''}${(t['album'] ?? '').toString().isNotEmpty ? ' · ${t['album']}' : ''}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis),
+      trailing: Text(
+          _fmtDur((t['duration'] as num?)?.toInt() ?? 0),
+          style: const TextStyle(color: Colors.white54)),
+      onTap: () {
+        final plugin = _plugin;
+        if (plugin == null) return;
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MusicPlayerPage(
+                plugin: plugin, tracks: _tracks, index: index),
+          ),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(kind.label),
+        actions: [
+          IconButton(
+            tooltip: '源管理',
+            icon: const Icon(Icons.tune),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                  builder: (_) => MediaSourceManagePage(kind: kind)),
+            ).then((_) => _loadAll()),
+          ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : RefreshIndicator(
+              onRefresh: _loadAll,
+              child: ListView(
+                children: [
+                  if (!_isMusic && _progress.isNotEmpty) ...[
+                    _sectionTitle('继续阅读'),
+                    SizedBox(
+                      height: 205,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        itemCount: _progress.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 12),
+                        itemBuilder: (ctx, i) {
+                          final e = _progress[i];
+                          return _posterCard(
+                            title: '${e['title']}',
+                            cover: '${e['cover'] ?? ''}',
+                            subtitle: '${e['chapterName'] ?? ''}',
+                            onTap: () => _openProgress(e),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                  if (!_isMusic && _favs.isNotEmpty) ...[
+                    _sectionTitle('收藏'),
+                    SizedBox(
+                      height: 205,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        itemCount: _favs.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 12),
+                        itemBuilder: (ctx, i) {
+                          final e = _favs[i];
+                          return _posterCard(
+                            title: '${e['title']}',
+                            cover: '${e['cover'] ?? ''}',
+                            subtitle: '${e['pluginName'] ?? ''}',
+                            onTap: () => _openProgress(e),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                  _sectionTitle(_isMusic ? '浏览音乐' : '浏览${kind.label}'),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: FilledButton.tonal(
+                            onPressed: _switchPlugin,
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Flexible(
+                                  child: Text(_plugin?.name ?? '未添加源',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis),
+                                ),
+                                const Icon(Icons.chevron_right, size: 18),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        IconButton.filledTonal(
+                          tooltip: '添加源',
+                          icon: const Icon(Icons.add),
+                          onPressed: () async {
+                            if (await addMediaSource(context, kind)) {
+                              await _loadAll();
+                            }
+                          },
+                        ),
+                        const SizedBox(width: 6),
+                        IconButton.filledTonal(
+                          tooltip: '切换源',
+                          icon: const Icon(Icons.swap_horiz),
+                          onPressed: _switchPlugin,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                    child: TextField(
+                      controller: _searchCtl,
+                      decoration: InputDecoration(
+                        hintText: _isMusic ? '搜索歌曲 / 歌手' : '搜索${kind.label}',
+                        prefixIcon: const Icon(Icons.search),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(28),
+                          borderSide: BorderSide.none,
+                        ),
+                        filled: true,
+                      ),
+                      textInputAction: TextInputAction.search,
+                      onSubmitted: _search,
+                    ),
+                  ),
+                  if (_error != null)
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Text(_error!,
+                          style: const TextStyle(color: Colors.orangeAccent)),
+                    ),
+                  if (_plugin == null)
+                    Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Column(
+                        children: [
+                          Text(
+                              _entries.isEmpty
+                                  ? '还没有${kind.label}源\n添加 iDuanju 订阅链接即可用里面的${kind.label}插件'
+                                  : '已保存的源引擎下一版接入\n先添加 iDuanju 订阅链接试试',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Colors.white54)),
+                          const SizedBox(height: 16),
+                          FilledButton(
+                            onPressed: () async {
+                              if (await addMediaSource(context, kind)) {
+                                await _loadAll();
+                              }
+                            },
+                            child: Text('添加${kind.label}源'),
+                          ),
+                        ],
+                      ),
+                    )
+                  else if (_isMusic)
+                    ..._tracks.asMap().entries.map(
+                        (e) => _trackTile(e.value, e.key))
+                  else ...[
+                    if (_cats.isNotEmpty)
+                      SizedBox(
+                        height: 44,
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: ChoiceChip(
+                                label: const Text('推荐'),
+                                selected: _catId == null,
+                                onSelected: (_) => _pickCategory(null),
+                              ),
+                            ),
+                            for (final c in _cats)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ChoiceChip(
+                                  label: Text(c.name),
+                                  selected: _catId == c.id,
+                                  onSelected: (_) => _pickCategory(c.id),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          mainAxisSpacing: 16,
+                          crossAxisSpacing: 12,
+                          childAspectRatio: 0.52,
+                        ),
+                        itemCount: _items.length,
+                        itemBuilder: (ctx, i) {
+                          final item = _items[i];
+                          return _posterCard(
+                            title: item.title,
+                            cover: item.cover,
+                            subtitle: item.remarks.isNotEmpty
+                                ? item.remarks
+                                : item.author,
+                            onTap: () => _openItem(item),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 24),
+                ],
+              ),
+            ),
+    );
+  }
+}
+
+/// 漫画/小说详情：简介 + 章节列表 + 继续阅读 + 收藏。
+class MediaDetailPage extends StatefulWidget {
+  final MediaKind kind;
+  final MediaPlugin plugin;
+  final MediaItem item;
+  const MediaDetailPage({
+    super.key,
+    required this.kind,
+    required this.plugin,
+    required this.item,
+  });
+
+  @override
+  State<MediaDetailPage> createState() => _MediaDetailPageState();
+}
+
+class _MediaDetailPageState extends State<MediaDetailPage> {
+  bool _loading = true;
+  String? _error;
+  String _title = '';
+  String _cover = '';
+  String _desc = '';
+  String _author = '';
+  List<MediaChapter> _chapters = [];
+  bool _fav = false;
+  Map<String, dynamic>? _progress;
+
+  String get _key =>
+      '${widget.kind.name}|${widget.plugin.manifestUrl}|${widget.item.id}';
+
+  @override
+  void initState() {
+    super.initState();
+    _title = widget.item.title;
+    _cover = widget.item.cover;
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final d = await IdjMedia(widget.plugin).detail(widget.item.id);
+      _title = d.title.isNotEmpty ? d.title : _title;
+      _cover = d.cover.isNotEmpty ? d.cover : _cover;
+      _desc = d.desc;
+      _author = d.author;
+      _chapters = d.chapters;
+      final favs = await _loadMediaFavs();
+      _fav = favs.any((e) => e['key'] == _key);
+      final prog = await _loadProgress();
+      final hits = prog.where((e) => e['key'] == _key).toList();
+      _progress = hits.isEmpty ? null : hits.first;
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<void> _toggleFav() async {
+    final favs = await _loadMediaFavs();
+    if (_fav) {
+      favs.removeWhere((e) => e['key'] == _key);
+    } else {
+      favs.insert(0, {
+        'key': _key,
+        'kind': widget.kind.name,
+        'itemId': widget.item.id,
+        'title': _title,
+        'cover': _cover,
+        'pluginName': widget.plugin.name,
+        'plugin': widget.plugin.toJson(),
+        'addedAtMs': DateTime.now().millisecondsSinceEpoch,
+      });
+    }
+    await Store.saveJsonList(_mediaFavKey, favs);
+    if (mounted) setState(() => _fav = !_fav);
+  }
+
+  void _openChapter(int index) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => widget.kind == MediaKind.comic
+            ? ComicReaderPage(
+                plugin: widget.plugin,
+                itemId: widget.item.id,
+                title: _title,
+                cover: _cover,
+                chapters: _chapters,
+                index: index,
+              )
+            : NovelReaderPage(
+                plugin: widget.plugin,
+                itemId: widget.item.id,
+                title: _title,
+                cover: _cover,
+                chapters: _chapters,
+                index: index,
+              ),
+      ),
+    ).then((_) => _load());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final continueIndex = _progress == null
+        ? 0
+        : _chapters
+            .indexWhere((c) => c.id == '${_progress!['chapterId']}');
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            icon: Icon(_fav ? Icons.favorite : Icons.favorite_border,
+                color: _fav ? Colors.pinkAccent : null),
+            onPressed: _toggleFav,
+          ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Text('加载失败：$_error',
+                        style: const TextStyle(color: Colors.orangeAccent)),
+                  ),
+                )
+              : ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: _cover(_cover, width: 110, height: 148),
+                        ),
+                        const SizedBox(width: 16),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(_title,
+                                  style: const TextStyle(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600)),
+                              if (_author.isNotEmpty) ...[
+                                const SizedBox(height: 6),
+                                Text(_author,
+                                    style: const TextStyle(
+                                        color: Colors.white54)),
+                              ],
+                              const SizedBox(height: 6),
+                              Text('共 ${_chapters.length} 章 · ${widget.plugin.name}',
+                                  style:
+                                      const TextStyle(color: Colors.white54)),
+                              const SizedBox(height: 14),
+                              FilledButton.icon(
+                                onPressed: _chapters.isEmpty
+                                    ? null
+                                    : () => _openChapter(
+                                        continueIndex < 0 ? 0 : continueIndex),
+                                icon: const Icon(Icons.play_arrow),
+                                label: Text(_progress == null
+                                    ? '开始阅读'
+                                    : '继续阅读 ${_progress!['chapterName'] ?? ''}'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (_desc.isNotEmpty) ...[
+                      const SizedBox(height: 16),
+                      Text(_desc,
+                          style: const TextStyle(
+                              color: Colors.white70, height: 1.5)),
+                    ],
+                    const SizedBox(height: 20),
+                    const Text('章节',
+                        style: TextStyle(
+                            fontSize: 18, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (var i = 0; i < _chapters.length; i++)
+                          ActionChip(
+                            label: Text(_chapters[i].name),
+                            onPressed: () => _openChapter(i),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+    );
+  }
+}
+
+/// 漫画阅读器：竖向滚动图片，上一话/下一话，记进度。
+class ComicReaderPage extends StatefulWidget {
+  final MediaPlugin plugin;
+  final String itemId;
+  final String title;
+  final String cover;
+  final List<MediaChapter> chapters;
+  final int index;
+  const ComicReaderPage({
+    super.key,
+    required this.plugin,
+    required this.itemId,
+    required this.title,
+    required this.cover,
+    required this.chapters,
+    required this.index,
+  });
+
+  @override
+  State<ComicReaderPage> createState() => _ComicReaderPageState();
+}
+
+class _ComicReaderPageState extends State<ComicReaderPage> {
+  late int _index = widget.index;
+  List<({String url, Map<String, String> headers})> _images = [];
+  bool _loading = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final chapter = widget.chapters[_index];
+      _images =
+          await IdjMedia(widget.plugin).pages(widget.itemId, chapter.id);
+      await _saveProgress({
+        'key': 'comic|${widget.plugin.manifestUrl}|${widget.itemId}',
+        'kind': 'comic',
+        'itemId': widget.itemId,
+        'title': widget.title,
+        'cover': widget.cover,
+        'chapterId': chapter.id,
+        'chapterName': chapter.name,
+        'pluginName': widget.plugin.name,
+        'plugin': widget.plugin.toJson(),
+        'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final chapter = widget.chapters[_index];
+    return Scaffold(
+      appBar: AppBar(title: Text('${widget.title} · ${chapter.name}',
+          maxLines: 1, overflow: TextOverflow.ellipsis)),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? Center(
+                  child: Text('加载失败：$_error',
+                      style: const TextStyle(color: Colors.orangeAccent)))
+              : ListView.builder(
+                  itemCount: _images.length,
+                  itemBuilder: (ctx, i) => Image.network(
+                    _images[i].url,
+                    headers: _images[i].headers,
+                    fit: BoxFit.fitWidth,
+                    loadingBuilder: (ctx, child, p) => p == null
+                        ? child
+                        : const SizedBox(
+                            height: 240,
+                            child: Center(child: CircularProgressIndicator())),
+                    errorBuilder: (_, __, ___) => const SizedBox(
+                      height: 160,
+                      child: Center(
+                          child: Icon(Icons.broken_image_outlined,
+                              color: Colors.white38)),
+                    ),
+                  ),
+                ),
+      bottomNavigationBar: SafeArea(
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            TextButton(
+              onPressed: _index > 0
+                  ? () {
+                      _index--;
+                      _load();
+                    }
+                  : null,
+              child: const Text('上一话'),
+            ),
+            Text('${_index + 1} / ${widget.chapters.length}',
+                style: const TextStyle(color: Colors.white54)),
+            TextButton(
+              onPressed: _index < widget.chapters.length - 1
+                  ? () {
+                      _index++;
+                      _load();
+                    }
+                  : null,
+              child: const Text('下一话'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 小说阅读器：段落排版，字号可调，上一章/下一章，记进度。
+class NovelReaderPage extends StatefulWidget {
+  final MediaPlugin plugin;
+  final String itemId;
+  final String title;
+  final String cover;
+  final List<MediaChapter> chapters;
+  final int index;
+  const NovelReaderPage({
+    super.key,
+    required this.plugin,
+    required this.itemId,
+    required this.title,
+    required this.cover,
+    required this.chapters,
+    required this.index,
+  });
+
+  @override
+  State<NovelReaderPage> createState() => _NovelReaderPageState();
+}
+
+class _NovelReaderPageState extends State<NovelReaderPage> {
+  late int _index = widget.index;
+  List<String> _paragraphs = [];
+  List<String> _images = [];
+  bool _loading = true;
+  String? _error;
+  double _fontSize = 18;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final chapter = widget.chapters[_index];
+      final c =
+          await IdjMedia(widget.plugin).content(widget.itemId, chapter.id);
+      _paragraphs = c.paragraphs;
+      _images = c.images;
+      await _saveProgress({
+        'key': 'novel|${widget.plugin.manifestUrl}|${widget.itemId}',
+        'kind': 'novel',
+        'itemId': widget.itemId,
+        'title': widget.title,
+        'cover': widget.cover,
+        'chapterId': chapter.id,
+        'chapterName': chapter.name,
+        'pluginName': widget.plugin.name,
+        'plugin': widget.plugin.toJson(),
+        'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final chapter = widget.chapters[_index];
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(chapter.name,
+            maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.text_decrease),
+            onPressed: () =>
+                setState(() => _fontSize = (_fontSize - 1).clamp(14, 26)),
+          ),
+          IconButton(
+            icon: const Icon(Icons.text_increase),
+            onPressed: () =>
+                setState(() => _fontSize = (_fontSize + 1).clamp(14, 26)),
+          ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? Center(
+                  child: Text('加载失败：$_error',
+                      style: const TextStyle(color: Colors.orangeAccent)))
+              : ListView(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+                  children: [
+                    Text(chapter.name,
+                        style: const TextStyle(
+                            fontSize: 22, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 16),
+                    for (final p in _paragraphs)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 14),
+                        child: Text('　　$p',
+                            style: TextStyle(
+                                fontSize: _fontSize, height: 1.8)),
+                      ),
+                    for (final url in _images)
+                      Image.network(url, fit: BoxFit.fitWidth),
+                  ],
+                ),
+      bottomNavigationBar: SafeArea(
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            TextButton(
+              onPressed: _index > 0
+                  ? () {
+                      _index--;
+                      _load();
+                    }
+                  : null,
+              child: const Text('上一章'),
+            ),
+            Text('${_index + 1} / ${widget.chapters.length}',
+                style: const TextStyle(color: Colors.white54)),
+            TextButton(
+              onPressed: _index < widget.chapters.length - 1
+                  ? () {
+                      _index++;
+                      _load();
+                    }
+                  : null,
+              child: const Text('下一章'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 音乐播放页：封面、进度、上一首/下一首、音质、歌词。
+class MusicPlayerPage extends StatefulWidget {
+  final MediaPlugin plugin;
+  final List<Map<String, dynamic>> tracks;
+  final int index;
+  const MusicPlayerPage({
+    super.key,
+    required this.plugin,
+    required this.tracks,
+    required this.index,
+  });
+
+  @override
+  State<MusicPlayerPage> createState() => _MusicPlayerPageState();
+}
+
+class _MusicPlayerPageState extends State<MusicPlayerPage> {
+  late int _index = widget.index;
+  VideoPlayerController? _player;
+  bool _loading = true;
+  String? _error;
+  String _quality = '320k';
+  bool _showLyrics = false;
+  List<({int sec, String text})> _lyrics = [];
+
+  Map<String, dynamic> get _track => widget.tracks[_index];
+
+  @override
+  void initState() {
+    super.initState();
+    _play();
+  }
+
+  @override
+  void dispose() {
+    _player?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _play() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _lyrics = [];
+    });
+    try {
+      final media = IdjMedia(widget.plugin);
+      final r = await media.playTrack(_track, _quality);
+      await _player?.dispose();
+      final player = VideoPlayerController.networkUrl(Uri.parse(r.url),
+          httpHeaders: r.headers);
+      _player = player;
+      await player.initialize();
+      player.addListener(_onTick);
+      await player.play();
+      final ly = await media.lyrics(_track);
+      _lyrics = _parseLrc(ly.lrc);
+    } catch (e) {
+      _error = '播放失败：$e\n音乐源后端不稳定，可换个源或音质重试';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  void _onTick() {
+    final p = _player;
+    if (p == null || !mounted) return;
+    if (p.value.isCompleted && _index < widget.tracks.length - 1) {
+      _index++;
+      _play();
+      return;
+    }
+    setState(() {});
+  }
+
+  List<({int sec, String text})> _parseLrc(String lrc) {
+    final out = <({int sec, String text})>[];
+    final re = RegExp(r'\[(\d+):(\d+)(?:\.\d+)?\](.*)');
+    for (final line in lrc.split('\n')) {
+      final m = re.firstMatch(line.trim());
+      if (m == null) continue;
+      final text = m.group(3)!.trim();
+      if (text.isEmpty) continue;
+      out.add((
+        sec: int.parse(m.group(1)!) * 60 + int.parse(m.group(2)!),
+        text: text
+      ));
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final player = _player;
+    final pos = player?.value.position ?? Duration.zero;
+    final dur = player?.value.duration ?? Duration.zero;
+    final playing = player?.value.isPlaying ?? false;
+    var currentLyric = -1;
+    for (var i = 0; i < _lyrics.length; i++) {
+      if (_lyrics[i].sec <= pos.inSeconds) currentLyric = i;
+    }
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.plugin.name)),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          children: [
+            if (_showLyrics && _lyrics.isNotEmpty)
+              Expanded(
+                child: ListView.builder(
+                  itemCount: _lyrics.length,
+                  itemBuilder: (ctx, i) => Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Text(
+                      _lyrics[i].text,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: i == currentLyric ? 18 : 15,
+                        color: i == currentLyric
+                            ? Colors.white
+                            : Colors.white54,
+                        fontWeight: i == currentLyric
+                            ? FontWeight.w600
+                            : FontWeight.normal,
+                      ),
+                    ),
+                  ),
+                ),
+              )
+            else ...[
+              const Spacer(),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: _cover('${_track['cover'] ?? ''}',
+                    width: 260, height: 260),
+              ),
+              const Spacer(),
+            ],
+            Text('${_track['title'] ?? ''}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Text('${_track['artist'] ?? ''}',
+                style: const TextStyle(color: Colors.white54)),
+            if (_error != null) ...[
+              const SizedBox(height: 12),
+              Text(_error!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.orangeAccent)),
+            ],
+            const SizedBox(height: 16),
+            Slider(
+              value: dur.inSeconds == 0
+                  ? 0
+                  : (pos.inSeconds / dur.inSeconds).clamp(0.0, 1.0),
+              onChanged: player == null
+                  ? null
+                  : (v) {
+                      player.seekTo(
+                          Duration(seconds: (v * dur.inSeconds).round()));
+                    },
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(_fmtDur(pos.inSeconds),
+                    style: const TextStyle(color: Colors.white54)),
+                Text(_fmtDur(dur.inSeconds),
+                    style: const TextStyle(color: Colors.white54)),
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                IconButton(
+                  iconSize: 36,
+                  icon: const Icon(Icons.skip_previous),
+                  onPressed: _index > 0
+                      ? () {
+                          _index--;
+                          _play();
+                        }
+                      : null,
+                ),
+                const SizedBox(width: 16),
+                _loading
+                    ? const SizedBox(
+                        width: 64,
+                        height: 64,
+                        child: CircularProgressIndicator())
+                    : IconButton(
+                        iconSize: 64,
+                        icon: Icon(playing
+                            ? Icons.pause_circle_filled
+                            : Icons.play_circle_filled),
+                        onPressed: player == null
+                            ? _play
+                            : () {
+                                if (playing) {
+                                  player.pause();
+                                } else {
+                                  player.play();
+                                }
+                              },
+                      ),
+                const SizedBox(width: 16),
+                IconButton(
+                  iconSize: 36,
+                  icon: const Icon(Icons.skip_next),
+                  onPressed: _index < widget.tracks.length - 1
+                      ? () {
+                          _index++;
+                          _play();
+                        }
+                      : null,
+                ),
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                for (final q in ['128k', '320k', 'flac'])
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: ChoiceChip(
+                      label: Text(q),
+                      selected: _quality == q,
+                      onSelected: (_) {
+                        _quality = q;
+                        _play();
+                      },
+                    ),
+                  ),
+                const SizedBox(width: 12),
+                TextButton(
+                  onPressed: () =>
+                      setState(() => _showLyrics = !_showLyrics),
+                  child: Text(_showLyrics ? '封面' : '歌词'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
