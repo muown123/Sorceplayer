@@ -18,10 +18,12 @@ class TvBox {
     final ji = u.toLowerCase().indexOf('.json');
     if (ji >= 0) {
       final rest = u.substring(ji + 5);
-      // .json 后只保留 ?query，其余（中文说明等）截掉
+      // .json 后只保留 ?query，其余（中文说明等）截掉。
+      // 注意：允许字符集必须包含 '?' 本身，否则 split 的首段是空串，
+      // 整个 query（带 ticket 的订阅链接）会被截掉导致源站 401。
       u = u.substring(0, ji + 5) +
           (rest.startsWith('?')
-              ? rest.split(RegExp(r'[^A-Za-z0-9_=&%+./-]')).first
+              ? rest.split(RegExp(r'[^A-Za-z0-9_=&%+./?~#-]')).first
               : '');
     }
     if (!u.startsWith('http://') && !u.startsWith('https://')) {

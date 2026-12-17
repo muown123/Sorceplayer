@@ -65,6 +65,7 @@ class Store {
 
   /// 写入/更新一条历史（同 url 覆盖旧的），并置顶。
   static Future<void> upsertHistory(WatchHistory entry) async {
+    if (await loadIncognito()) return;
     final list = await loadHistory();
     list.removeWhere((h) => h.url == entry.url);
     list.insert(0, entry);
@@ -154,7 +155,7 @@ class Store {
 
   static Future<void> addSearchHistory(String keyword) async {
     final k = keyword.trim();
-    if (k.isEmpty) return;
+    if (k.isEmpty || await loadIncognito()) return;
     final list = await loadSearchHistory()
       ..remove(k)
       ..insert(0, k);
@@ -249,5 +250,36 @@ class Store {
         _sitePrefsKey,
         jsonEncode(all.map((k, v) =>
             MapEntry(k, {'pinned': v.pinned, 'enabled': v.enabled}))));
+  }
+
+  // ---- 无痕模式（开启后不记观看/搜索历史）----
+  static const _incognitoKey = 'setting_incognito';
+
+  static Future<bool> loadIncognito() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_incognitoKey) ?? false;
+  }
+
+  static Future<void> saveIncognito(bool v) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_incognitoKey, v);
+  }
+
+  // ---- 通用 JSON 列表存储（音乐/漫画/小说源、阅读进度、媒体收藏）----
+  static Future<List<Map<String, dynamic>>> loadJsonList(String key) async {
+    final prefs = await SharedPreferences.getInstance();
+    final out = <Map<String, dynamic>>[];
+    for (final item in prefs.getStringList(key) ?? []) {
+      try {
+        out.add((jsonDecode(item) as Map).cast<String, dynamic>());
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  static Future<void> saveJsonList(
+      String key, List<Map<String, dynamic>> list) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(key, list.map(jsonEncode).toList());
   }
 }

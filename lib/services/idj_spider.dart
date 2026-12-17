@@ -33,11 +33,23 @@ class IdjSpider implements Spider {
   @override
   final String name;
   final String manifestUrl;
-  final JsBridge _bridge = JsBridge();
+  // storage（章节缓存）须跨调用持久：bridge 按 manifestUrl 静态共享，
+  // 否则 detail 存的章节表在 pages/content 调用时读不到。
+  static final _bridges = <String, JsBridge>{};
+  JsBridge get _bridge => _bridges.putIfAbsent(manifestUrl, JsBridge.new);
 
   IdjSpider({required this.name, required this.manifestUrl});
 
   static final _cache = <String, Future<String>>{};
+
+  /// 本地文件导入的单插件：把代码直接种进缓存，manifestUrl 用
+  /// 'local:<标识>' 占位，不发网络请求。
+  static void seedLocalCode(String key, String code, String type) {
+    var c = code.replaceFirst(
+        RegExp(r'export\s+default\s+'), 'var __idjPlugin = ');
+    if (type.isNotEmpty) c = c.replaceAll('__adType__', type);
+    _cache[key] = Future.value(c);
+  }
 
   Future<String> _code() => _cache.putIfAbsent(manifestUrl, () async {
         final resp = await http
@@ -59,6 +71,10 @@ class IdjSpider implements Spider {
         // ES module → 普通脚本：export default 表达式赋给全局变量。
         code = code.replaceFirst(
             RegExp(r'export\s+default\s+'), 'var __idjPlugin = ');
+        // comic/novel 兼容层模板含占位符 __adType__，必须替换成插件
+        // type，否则 detail 永远返回视频形状（lines/episodes）。
+        final type = '${manifest['type'] ?? ''}';
+        if (type.isNotEmpty) code = code.replaceAll('__adType__', type);
         return code;
       });
 
@@ -98,7 +114,8 @@ var host = {
     sha256: function(d) { return __hostCall('idjHash', {alg: 'sha256', data: d}); },
     sha512: function(d) { return __hostCall('idjHash', {alg: 'sha512', data: d}); },
     aes: function(o) { return __hostCall('idjAes', o || {}); },
-    randomHex: function(n) { return __hostCall('idjRandomHex', {n: n || 16}); }
+    randomHex: function(n) { return __hostCall('idjRandomHex', {n: n || 16}); },
+    rsa: function(o) { return __hostCall('idjRsa', o || {}); }
   },
   codec: {
     gunzip: function(d) { return __hostCall('idjGunzip', {data: d}); }
@@ -127,6 +144,10 @@ var host = {
 function __call(method, args) { return __idjPlugin[method](args); }
 //__IDJ_BOOTSTRAP_END__
 ''';
+
+  /// 媒体源（音乐/漫画/小说）共用入口：直接调插件任意方法。
+  Future<dynamic> invokeRaw(String method, Map<String, dynamic> args) =>
+      _invoke(method, args);
 
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     final code = await _code();

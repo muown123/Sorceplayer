@@ -209,6 +209,8 @@ try {
       case 'idjGunzip':
         final raw = base64.decode((a as Map)['data'] as String);
         return utf8.decode(GZipCodec().decode(raw), allowMalformed: true);
+      case 'idjRsa':
+        return _idjRsa(a as Map);
       default:
         throw Exception('未知宿主请求 $kind');
     }
@@ -342,6 +344,93 @@ try {
       cipher.processBlock(padded, i, out, i);
     }
     return base64.encode(out);
+  }
+
+  /// iDuanju crypto.rsa：{op:'encrypt',publicKeyPem,data:base64} →
+  /// base64。音乐插件（LX 封装）取链时用 RSA PKCS1 v1.5 公钥加密。
+  /// PEM 可能是 SubjectPublicKeyInfo 或 PKCS1 两种封装，都解析。
+  String _idjRsa(Map a) {
+    if (a['op'] != 'encrypt') throw Exception('rsa 只支持 encrypt');
+    final pem = '${a['publicKeyPem'] ?? ''}';
+    final b64 = pem
+        .replaceAll(RegExp(r'-----[^-]+-----'), '')
+        .replaceAll(RegExp(r'\s'), '');
+    final der = base64.decode(b64);
+    final key = _parseRsaPublicKey(der);
+    final data = base64.decode(a['data'] as String);
+    final cipher = pc.PKCS1Encoding(pc.RSAEngine())
+      ..init(true, pc.PublicKeyParameter<pc.RSAPublicKey>(key));
+    return base64.encode(cipher.process(data));
+  }
+
+  pc.RSAPublicKey _parseRsaPublicKey(Uint8List der) {
+    // 极简 DER 解析：只认 SEQUENCE / INTEGER / BIT STRING。
+    var pos = 0;
+    (int, Uint8List) readTlv() {
+      final tag = der[pos++];
+      var len = der[pos++];
+      if (len & 0x80 != 0) {
+        final n = len & 0x7f;
+        len = 0;
+        for (var i = 0; i < n; i++) {
+          len = (len << 8) | der[pos++];
+        }
+      }
+      final value = Uint8List.sublistView(der, pos, pos + len);
+      pos += len;
+      return (tag, value);
+    }
+
+    BigInt toBig(Uint8List b) {
+      var v = BigInt.zero;
+      for (final x in b) {
+        v = (v << 8) | BigInt.from(x);
+      }
+      return v;
+    }
+
+    pc.RSAPublicKey fromPkcs1(Uint8List seq) {
+      // seq = SEQUENCE { modulus INTEGER, exponent INTEGER } 的内容区
+      var p = 0;
+      BigInt readInt() {
+        p++; // tag
+        var len = seq[p++];
+        if (len & 0x80 != 0) {
+          final n = len & 0x7f;
+          len = 0;
+          for (var i = 0; i < n; i++) {
+            len = (len << 8) | seq[p++];
+          }
+        }
+        final v = toBig(Uint8List.sublistView(seq, p, p + len));
+        p += len;
+        return v;
+      }
+
+      final modulus = readInt();
+      final exponent = readInt();
+      return pc.RSAPublicKey(modulus, exponent);
+    }
+
+    final (tag, outer) = readTlv();
+    if (tag != 0x30) throw Exception('RSA 公钥格式不正确');
+    // outer 内第一个元素：SPKI 是 SEQUENCE(算法)，PKCS1 是 INTEGER(模数)
+    if (outer.isNotEmpty && outer[0] == 0x02) {
+      return fromPkcs1(outer);
+    }
+    // SPKI：跳过算法 SEQUENCE，取 BIT STRING（首字节为未用位数）
+    pos = der.length - outer.length;
+    readTlv(); // 算法
+    final (bitTag, bitString) = readTlv();
+    if (bitTag != 0x03 || bitString.isEmpty) {
+      throw Exception('RSA 公钥格式不正确');
+    }
+    final inner = Uint8List.sublistView(bitString, 1);
+    // inner 是完整 PKCS1 SEQUENCE，去掉外层 tag/len 后解析
+    var p = 1;
+    var len = inner[p++];
+    if (len & 0x80 != 0) p += len & 0x7f;
+    return fromPkcs1(Uint8List.sublistView(inner, p));
   }
 
   List<Map<String, dynamic>> _htmlQuery(String html, String selector) {
