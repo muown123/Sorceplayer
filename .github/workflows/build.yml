@@ -35,13 +35,19 @@ jobs:
           p = pathlib.Path('ios/Runner/Info.plist')
           with p.open('rb') as f:
               data = plistlib.load(f)
+          changed = False
           if 'NSPhotoLibraryAddUsageDescription' not in data:
               data['NSPhotoLibraryAddUsageDescription'] = '保存漫画图片到相册'
+              changed = True
+          if 'audio' not in data.get('UIBackgroundModes', []):
+              data['UIBackgroundModes'] = ['audio']
+              changed = True
+          if changed:
               with p.open('wb') as f:
                   plistlib.dump(data, f)
-              print('photo permission added')
+              print('photo permission and background audio added')
           else:
-              print('photo permission exists')
+              print('photo permission and background audio exist')
           PY
       - name: 关闭 iOS 签名（未签名构建）
         run: |
@@ -146,6 +152,20 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name sorce_player --no-overwrite .
+      - name: 安卓 TTS 查询注入
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          t = p.read_text()
+          if 'android.intent.action.TTS_SERVICE' not in t:
+              q = '    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE"/>\n        </intent>\n    </queries>\n'
+              t = t.replace('</manifest>', q + '</manifest>', 1)
+              p.write_text(t)
+              print('tts queries added')
+          else:
+              print('tts queries exist')
+          PY
       - name: 安卓 compileSdk 提到 36
         run: |
           python3 -c "import re,pathlib; [print(p) for p in []]; import glob; [pathlib.Path(f).write_text(re.sub(r'compileSdk\s*=?\s*[^ \n]+', 'compileSdk = 36', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle.kts')]; [pathlib.Path(f).write_text(re.sub(r'compileSdkVersion\s+\S+', 'compileSdkVersion 36', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle')]"
