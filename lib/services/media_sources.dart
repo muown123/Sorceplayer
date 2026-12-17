@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import 'idj_spider.dart';
+import 'legado_spider.dart';
 import 'musicfree_spider.dart';
 import 'venera_spider.dart';
 import 'store.dart';
@@ -86,8 +87,11 @@ class MediaPlugin {
   final String type;
   final bool adult;
 
-  /// idj / venera（旧数据无此字段，默认 idj）。
+  /// idj / venera / musicfree / legado（旧数据无此字段，默认 idj）。
   final String format;
+
+  /// Legado 有声书源（bookSourceType=1）：章节是音频，走播放器不进阅读页。
+  final bool audio;
 
   const MediaPlugin({
     required this.name,
@@ -95,6 +99,7 @@ class MediaPlugin {
     required this.type,
     this.adult = false,
     this.format = 'idj',
+    this.audio = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -102,6 +107,7 @@ class MediaPlugin {
         'manifestUrl': manifestUrl,
         'type': type,
         'format': format,
+        'audio': audio,
       };
 
   factory MediaPlugin.fromJson(Map<String, dynamic> j) => MediaPlugin(
@@ -109,6 +115,7 @@ class MediaPlugin {
         manifestUrl: '${j['manifestUrl'] ?? ''}',
         type: '${j['type'] ?? ''}',
         format: '${j['format'] ?? 'idj'}',
+        audio: j['audio'] == true,
       );
 }
 
@@ -233,7 +240,8 @@ class MediaSources {
       format == 'venera' ||
       format == 'venera-repo' ||
       format == 'musicfree' ||
-      format == 'musicfree-sub';
+      format == 'musicfree-sub' ||
+      format == 'legado';
 
   /// 自动备注名：订阅 name / 插件 manifest name / 书源名 / 文件名。
   static String suggestName(String origin, String text, String format) {
@@ -333,6 +341,32 @@ class MediaSources {
       if (plugins.isEmpty) throw Exception('仓库里没有漫画源');
       return plugins;
     }
+    if (entry.format == 'legado') {
+      final sources = <Map<String, dynamic>>[];
+      if (data is Map) {
+        sources.add(data.cast<String, dynamic>());
+      } else if (data is List) {
+        for (final e in data.whereType<Map>()) {
+          sources.add(e.cast<String, dynamic>());
+        }
+      }
+      final plugins = <MediaPlugin>[];
+      for (var i = 0; i < sources.length; i++) {
+        final src = sources[i];
+        if (src['bookSourceName'] == null) continue;
+        final id = 'legado:${entry.origin}#$i';
+        LegadoSpider.seedSource(id, src);
+        plugins.add(MediaPlugin(
+          name: '${src['bookSourceName']}',
+          manifestUrl: id,
+          type: 'novel',
+          format: 'legado',
+          audio: (src['bookSourceType'] as num?)?.toInt() == 1,
+        ));
+      }
+      if (plugins.isEmpty) throw Exception('书源文件里没有可用书源');
+      return plugins;
+    }
     if (entry.format == 'idj-sub' && data is Map) {
       final plugins = <MediaPlugin>[];
       for (final p in ((data['plugins'] as List?) ?? []).whereType<Map>()) {
@@ -383,6 +417,8 @@ class IdjMedia {
       VeneraSpider(id: plugin.manifestUrl, name: plugin.name);
   late final MusicFreeSpider _musicFree =
       MusicFreeSpider(id: plugin.manifestUrl, name: plugin.name);
+  late final LegadoSpider _legado =
+      LegadoSpider(LegadoSpider.cached(plugin.manifestUrl) ?? {});
 
   bool get _isMusicFree => plugin.format == 'musicfree';
 
@@ -395,10 +431,40 @@ class IdjMedia {
 
   bool get _isVenera => plugin.format == 'venera';
 
+  bool get _isLegado => plugin.format == 'legado';
+
+  /// 有声书源：章节内容是音频地址。
+  bool get isAudio => plugin.audio;
+
+  /// 有声书章节音频地址（Legado type=1）。
+  Future<({String url, Map<String, String> headers})> audioUrl(
+      String bookId, String chapterId) async {
+    final r =
+        await _invoke('content', {'bookId': bookId, 'chapterId': chapterId});
+    if (r is! Map) throw Exception('音频地址获取失败');
+    var url = '${r['audioUrl'] ?? ''}';
+    if (url.isEmpty) {
+      // 兜底：个别源把音频链接放 paragraphs 里
+      for (final p in ((r['paragraphs'] as List?) ?? [])) {
+        final t = (p is Map ? '${p['text'] ?? ''}' : '$p').trim();
+        if (t.startsWith('http')) {
+          url = t;
+          break;
+        }
+      }
+    }
+    if (url.isEmpty) throw Exception('未解析到音频地址（规则未命中）');
+    final headers = <String, String>{};
+    ((r['headers'] as Map?) ?? {}).forEach((k, v) => headers['$k'] = '$v');
+    return (url: url, headers: headers);
+  }
+
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) =>
-      _isVenera
-          ? _venera.invokeRaw(method, args)
-          : _spider.invokeRaw(method, args);
+      _isLegado
+          ? _legado.invokeRaw(method, args)
+          : _isVenera
+              ? _venera.invokeRaw(method, args)
+              : _spider.invokeRaw(method, args);
 
   MediaItem _item(Map j) => MediaItem(
         id: '${j['id'] ?? ''}',
@@ -486,8 +552,8 @@ class IdjMedia {
   /// 小说章节正文：段落列表（个别源返回图片版正文，images 非空）。
   Future<({String title, List<String> paragraphs, List<String> images})>
       content(String bookId, String chapterId) async {
-    final r = await _spider
-        .invokeRaw('content', {'bookId': bookId, 'chapterId': chapterId});
+    final r =
+        await _invoke('content', {'bookId': bookId, 'chapterId': chapterId});
     if (r is! Map) throw Exception('正文加载失败');
     final paragraphs = (((r['paragraphs'] as List?) ?? []))
         .map((p) => p is Map ? '${p['text'] ?? ''}' : '$p')
@@ -532,6 +598,11 @@ class IdjMedia {
 
   Future<({String url, Map<String, String> headers, String quality})>
       playTrack(Map<String, dynamic> track, String quality) async {
+    if (isAudio) {
+      // 有声书复用音乐播放页：track.id 是章节地址，bookId 在 track 里
+      final a = await audioUrl('${track['bookId'] ?? ''}', '${track['id']}');
+      return (url: a.url, headers: a.headers, quality: quality);
+    }
     final r = await _invokeMusic('play', {...track, 'quality': quality});
     if (r is! Map) throw Exception('取播放地址失败');
     final url = '${r['url'] ?? ''}';
@@ -543,6 +614,7 @@ class IdjMedia {
 
   Future<({String lrc, String tlyric})> lyrics(
       Map<String, dynamic> track) async {
+    if (isAudio || _isLegado) return (lrc: '', tlyric: '');
     try {
       final r = await _invokeMusic('lyrics', {...track});
       if (r is Map) {
