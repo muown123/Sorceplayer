@@ -131,6 +131,9 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name sorce_player --no-overwrite .
+      - name: 安卓 compileSdk 提到 36
+        run: |
+          python3 -c "import re,pathlib; [print(p) for p in []]; import glob; [pathlib.Path(f).write_text(re.sub(r'compileSdk\s*=?\s*[^ \n]+', 'compileSdk = 36', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle.kts')]; [pathlib.Path(f).write_text(re.sub(r'compileSdkVersion\s+\S+', 'compileSdkVersion 36', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle')]"
       - name: 固定 Android applicationId 为 com.muown.muown_player（覆盖旧版安装）
         run: |
           for f in android/app/build.gradle.kts android/app/build.gradle; do
