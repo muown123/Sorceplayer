@@ -1,12 +1,15 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:gal/gal.dart';
+import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/media_sources.dart';
+import '../services/offline.dart';
 import '../services/store.dart';
 
 /// 音乐 / 漫画 / 小说页面：源管理（链接+文件）、浏览、搜索、
@@ -269,6 +272,34 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
     });
   }
 
+  Future<void> _rename(int i) async {
+    final ctl = TextEditingController(text: _entries[i].name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('改名'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '名称'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存')),
+        ],
+      ),
+    );
+    final name = ctl.text.trim();
+    if (ok != true || name.isEmpty || name == _entries[i].name) return;
+    _entries[i] = _entries[i].copyWith(name: name);
+    await MediaSources.save(widget.kind, _entries);
+    await _load();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -307,13 +338,34 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                                 const SnackBar(content: Text('链接已复制')));
                           }
                         },
-                        trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline),
-                          onPressed: () async {
-                            _entries.removeAt(i);
-                            await MediaSources.save(widget.kind, _entries);
-                            await _load();
+                        trailing: PopupMenuButton<String>(
+                          icon: const Icon(Icons.more_vert),
+                          onSelected: (v) async {
+                            if (v == 'rename') {
+                              await _rename(i);
+                            } else if (v == 'copy') {
+                              await Clipboard.setData(
+                                  ClipboardData(text: e.origin));
+                              if (ctx.mounted) {
+                                ScaffoldMessenger.of(ctx).showSnackBar(
+                                    const SnackBar(
+                                        content: Text('链接已复制')));
+                              }
+                            } else if (v == 'delete') {
+                              _entries.removeAt(i);
+                              await MediaSources.save(
+                                  widget.kind, _entries);
+                              await _load();
+                            }
                           },
+                          itemBuilder: (ctx) => [
+                            const PopupMenuItem(
+                                value: 'rename', child: Text('改名')),
+                            const PopupMenuItem(
+                                value: 'copy', child: Text('复制链接')),
+                            const PopupMenuItem(
+                                value: 'delete', child: Text('删除')),
+                          ],
                         ),
                       ),
                     );
@@ -665,7 +717,11 @@ class _MediaHomePageState extends State<MediaHomePage> {
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: [
                                 Flexible(
-                                  child: Text(_plugin?.name ?? '未添加源',
+                                  child: Text(
+                                      _plugin?.name ??
+                                          (_entries.isEmpty
+                                              ? '未添加源'
+                                              : '已保存 ${_entries.length} 个源'),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis),
                                 ),
@@ -724,7 +780,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                           Text(
                               _entries.isEmpty
                                   ? '还没有${kind.label}源\n添加 iDuanju 订阅链接即可用里面的${kind.label}插件'
-                                  : '已保存的源引擎下一版接入\n先添加 iDuanju 订阅链接试试',
+                                  : '已保存 ${_entries.length} 个源，但引擎还没接入\n漫画可添加 Venera .js 源或 iDuanju 订阅',
                               textAlign: TextAlign.center,
                               style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                           const SizedBox(height: 16),
@@ -882,6 +938,38 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     if (mounted) setState(() => _fav = !_fav);
   }
 
+  Future<void> _downloadChapter(int index) async {
+    final chapter = _chapters[index];
+    final media = IdjMedia(widget.plugin);
+    await runOfflineDownload(
+      context,
+      '$_title ${chapter.name}',
+      (onProgress) async {
+        if (widget.kind == MediaKind.comic) {
+          final images = await media.pages(widget.item.id, chapter.id);
+          return Offline.downloadComicChapter(
+            title: _title,
+            episode: chapter.name,
+            coverUrl: _coverUrl,
+            sourceName: widget.plugin.name,
+            images: images,
+            onProgress: onProgress,
+          );
+        }
+        final c = await media.content(widget.item.id, chapter.id);
+        return Offline.downloadNovelChapter(
+          title: _title,
+          episode: chapter.name,
+          coverUrl: _coverUrl,
+          sourceName: widget.plugin.name,
+          paragraphs: c.paragraphs,
+          images: c.images,
+          onProgress: onProgress,
+        );
+      },
+    );
+  }
+
   void _openChapter(int index) {
     Navigator.push(
       context,
@@ -976,6 +1064,15 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                                     ? '开始阅读'
                                     : '继续阅读 ${_progress!['chapterName'] ?? ''}'),
                               ),
+                              const SizedBox(height: 8),
+                              OutlinedButton.icon(
+                                onPressed: _chapters.isEmpty
+                                    ? null
+                                    : () => _downloadChapter(
+                                        continueIndex < 0 ? 0 : continueIndex),
+                                icon: const Icon(Icons.download),
+                                label: const Text('下载本章到离线缓存'),
+                              ),
                             ],
                           ),
                         ),
@@ -1018,6 +1115,9 @@ class ComicReaderPage extends StatefulWidget {
   final String cover;
   final List<MediaChapter> chapters;
   final int index;
+
+  /// 离线阅读：本地图片文件（非空时不走源）。
+  final List<File>? localImages;
   const ComicReaderPage({
     super.key,
     required this.plugin,
@@ -1026,6 +1126,7 @@ class ComicReaderPage extends StatefulWidget {
     required this.cover,
     required this.chapters,
     required this.index,
+    this.localImages,
   });
 
   @override
@@ -1051,6 +1152,13 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     });
     try {
       final chapter = widget.chapters[_index];
+      if (widget.localImages != null) {
+        _images = widget.localImages!
+            .map((f) => (url: Uri.file(f.path).toString(), headers: <String, String>{}))
+            .toList();
+        if (mounted) setState(() => _loading = false);
+        return;
+      }
       _images =
           await IdjMedia(widget.plugin).pages(widget.itemId, chapter.id);
       await _saveProgress({
@@ -1071,12 +1179,89 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     if (mounted) setState(() => _loading = false);
   }
 
+  Future<void> _downloadChapter() async {
+    final chapter = widget.chapters[_index];
+    await runOfflineDownload(
+      context,
+      '${widget.title} ${chapter.name}',
+      (onProgress) => Offline.downloadComicChapter(
+        title: widget.title,
+        episode: chapter.name,
+        coverUrl: widget.cover,
+        sourceName: widget.plugin.name,
+        images: _images,
+        onProgress: onProgress,
+      ),
+    );
+  }
+
+  Future<bool> _ensureAlbumPermission() async {
+    if (await Gal.hasPermission()) return true;
+    return Gal.requestPermission();
+  }
+
+  Future<bool> _saveImageToAlbum(int i, {bool toast = true}) async {
+    try {
+      if (!await _ensureAlbumPermission()) {
+        throw Exception('没有相册权限');
+      }
+      final img = _images[i];
+      final bytes = img.url.startsWith('file://')
+          ? await File(Uri.parse(img.url).toFilePath()).readAsBytes()
+          : (await http
+                  .get(Uri.parse(img.url), headers: img.headers)
+                  .timeout(const Duration(seconds: 30)))
+              .bodyBytes;
+      if (bytes.isEmpty) throw Exception('图片下载为空');
+      await Gal.putImageBytes(bytes,
+          name: 'sorce_${widget.title}_${i + 1}');
+      if (mounted && toast) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已保存到相册')));
+      }
+      return true;
+    } catch (e) {
+      if (mounted && toast) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+      }
+      return false;
+    }
+  }
+
+  Future<void> _saveAllToAlbum() async {
+    if (_images.isEmpty) return;
+    var ok = 0;
+    for (var i = 0; i < _images.length; i++) {
+      if (await _saveImageToAlbum(i, toast: false)) ok++;
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('本章已保存 $ok/${_images.length} 张图片到相册')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final chapter = widget.chapters[_index];
     return Scaffold(
-      appBar: AppBar(title: Text('${widget.title} · ${chapter.name}',
-          maxLines: 1, overflow: TextOverflow.ellipsis)),
+      appBar: AppBar(
+        title: Text('${widget.title} · ${chapter.name}',
+            maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '保存本章全部图片到相册',
+            icon: const Icon(Icons.photo_library_outlined),
+            onPressed: _images.isEmpty ? null : _saveAllToAlbum,
+          ),
+          if (widget.localImages == null)
+            IconButton(
+              tooltip: '下载本章到离线缓存',
+              icon: const Icon(Icons.download),
+              onPressed: _images.isEmpty ? null : _downloadChapter,
+            ),
+        ],
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
@@ -1085,21 +1270,62 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                       style: const TextStyle(color: Colors.orangeAccent)))
               : ListView.builder(
                   itemCount: _images.length,
-                  itemBuilder: (ctx, i) => Image.network(
-                    _images[i].url,
-                    headers: _images[i].headers,
-                    fit: BoxFit.fitWidth,
-                    loadingBuilder: (ctx, child, p) => p == null
-                        ? child
-                        : const SizedBox(
-                            height: 240,
-                            child: Center(child: CircularProgressIndicator())),
-                    errorBuilder: (_, __, ___) => const SizedBox(
-                      height: 160,
-                      child: Center(
-                          child: Icon(Icons.broken_image_outlined,
-                              color: Colors.white38)),
+                  itemBuilder: (ctx, i) => GestureDetector(
+                    onLongPress: () => showModalBottomSheet<void>(
+                      context: context,
+                      builder: (ctx) => SafeArea(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ListTile(
+                              leading: const Icon(Icons.save_alt),
+                              title: const Text('保存到相册'),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _saveImageToAlbum(i);
+                              },
+                            ),
+                            ListTile(
+                              leading:
+                                  const Icon(Icons.photo_library_outlined),
+                              title: const Text('保存本章全部图片'),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _saveAllToAlbum();
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
+                    child: _images[i].url.startsWith('file://')
+                        ? Image.file(
+                            File(Uri.parse(_images[i].url).toFilePath()),
+                            fit: BoxFit.fitWidth,
+                            errorBuilder: (_, __, ___) => const SizedBox(
+                              height: 160,
+                              child: Center(
+                                  child: Icon(Icons.broken_image_outlined,
+                                      color: Colors.white38)),
+                            ),
+                          )
+                        : Image.network(
+                            _images[i].url,
+                            headers: _images[i].headers,
+                            fit: BoxFit.fitWidth,
+                            loadingBuilder: (ctx, child, p) => p == null
+                                ? child
+                                : const SizedBox(
+                                    height: 240,
+                                    child: Center(
+                                        child: CircularProgressIndicator())),
+                            errorBuilder: (_, __, ___) => const SizedBox(
+                              height: 160,
+                              child: Center(
+                                  child: Icon(Icons.broken_image_outlined,
+                                      color: Colors.white38)),
+                            ),
+                          ),
                   ),
                 ),
       bottomNavigationBar: SafeArea(
@@ -1141,6 +1367,10 @@ class NovelReaderPage extends StatefulWidget {
   final String cover;
   final List<MediaChapter> chapters;
   final int index;
+
+  /// 离线阅读：本地段落/图片（非空时不走源）。
+  final List<String>? localParagraphs;
+  final List<File>? localImages;
   const NovelReaderPage({
     super.key,
     required this.plugin,
@@ -1149,6 +1379,8 @@ class NovelReaderPage extends StatefulWidget {
     required this.cover,
     required this.chapters,
     required this.index,
+    this.localParagraphs,
+    this.localImages,
   });
 
   @override
@@ -1176,6 +1408,14 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
     });
     try {
       final chapter = widget.chapters[_index];
+      if (widget.localParagraphs != null) {
+        _paragraphs = widget.localParagraphs!;
+        _images = (widget.localImages ?? [])
+            .map((f) => Uri.file(f.path).toString())
+            .toList();
+        if (mounted) setState(() => _loading = false);
+        return;
+      }
       final c =
           await IdjMedia(widget.plugin).content(widget.itemId, chapter.id);
       _paragraphs = c.paragraphs;
@@ -1206,6 +1446,27 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
         title: Text(chapter.name,
             maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          if (widget.localParagraphs == null)
+            IconButton(
+              tooltip: '下载本章到离线缓存',
+              icon: const Icon(Icons.download),
+              onPressed: () async {
+                final chapter = widget.chapters[_index];
+                await runOfflineDownload(
+                  context,
+                  '${widget.title} ${chapter.name}',
+                  (onProgress) => Offline.downloadNovelChapter(
+                    title: widget.title,
+                    episode: chapter.name,
+                    coverUrl: widget.cover,
+                    sourceName: widget.plugin.name,
+                    paragraphs: _paragraphs,
+                    images: _images,
+                    onProgress: onProgress,
+                  ),
+                );
+              },
+            ),
           IconButton(
             icon: const Icon(Icons.text_decrease),
             onPressed: () =>
@@ -1239,7 +1500,11 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
                                 fontSize: _fontSize, height: 1.8)),
                       ),
                     for (final url in _images)
-                      Image.network(url, fit: BoxFit.fitWidth),
+                      url.startsWith('file://')
+                          ? Image.file(
+                              File(Uri.parse(url).toFilePath()),
+                              fit: BoxFit.fitWidth)
+                          : Image.network(url, fit: BoxFit.fitWidth),
                   ],
                 ),
       bottomNavigationBar: SafeArea(
@@ -1374,7 +1639,36 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
       if (_lyrics[i].sec <= pos.inSeconds) currentLyric = i;
     }
     return Scaffold(
-      appBar: AppBar(title: Text(widget.plugin.name)),
+      appBar: AppBar(
+        title: Text(widget.plugin.name),
+        actions: [
+          IconButton(
+            tooltip: '下载到离线缓存',
+            icon: const Icon(Icons.download),
+            onPressed: () async {
+              final track = _track;
+              await runOfflineDownload(
+                context,
+                '${track['title'] ?? ''}',
+                (onProgress) async {
+                  final r =
+                      await IdjMedia(widget.plugin).playTrack(track, _quality);
+                  return Offline.downloadMedia(
+                    kind: 'music',
+                    title: '${track['title'] ?? '未知歌曲'}',
+                    episode: '${track['artist'] ?? ''}',
+                    coverUrl: '${track['cover'] ?? ''}',
+                    sourceName: widget.plugin.name,
+                    url: r.url,
+                    headers: r.headers,
+                    onProgress: onProgress,
+                  );
+                },
+              );
+            },
+          ),
+        ],
+      ),
       body: Padding(
         padding: const EdgeInsets.all(24),
         child: Column(

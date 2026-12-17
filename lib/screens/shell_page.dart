@@ -7,6 +7,7 @@ import 'detail_page.dart';
 import 'home_page.dart';
 import 'live_page.dart';
 import 'media_pages.dart';
+import 'offline_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
 import 'settings_page.dart';
@@ -159,16 +160,16 @@ Widget _poster(BuildContext context, String pic,
                               color: Colors.white38)),
                     )),
       ),
-      if (fav)
-        const Positioned(
-          left: 8,
-          top: 8,
-          child: CircleAvatar(
-            radius: 15,
-            backgroundColor: Colors.black45,
-            child: Icon(Icons.favorite, size: 16, color: Colors.pinkAccent),
-          ),
+      Positioned(
+        left: 8,
+        top: 8,
+        child: CircleAvatar(
+          radius: 15,
+          backgroundColor: Colors.black45,
+          child: Icon(fav ? Icons.favorite : Icons.favorite_border,
+              size: 16, color: fav ? Colors.pinkAccent : Colors.white),
         ),
+      ),
       if (progress >= 0)
         Positioned(
           right: 8,
@@ -179,8 +180,17 @@ Widget _poster(BuildContext context, String pic,
               color: Colors.black54,
               borderRadius: BorderRadius.circular(12),
             ),
-            child: Text('${(progress * 100).round()}%',
-                style: const TextStyle(fontSize: 12)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.circle_outlined,
+                    size: 12, color: Colors.white70),
+                const SizedBox(width: 4),
+                Text('${(progress * 100).round()}%',
+                    style:
+                        const TextStyle(fontSize: 12, color: Colors.white)),
+              ],
+            ),
           ),
         ),
     ],
@@ -263,8 +273,10 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
                                     progress: h.progress)),
                             const SizedBox(height: 6),
                             Text(h.title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 15, fontWeight: FontWeight.w600)),
                             Text(
                                 h.episode.isEmpty
                                     ? '继续观看'
@@ -597,8 +609,7 @@ class _MorePageState extends State<_MorePage> {
             iconColor: Colors.lightBlueAccent,
             label: '离线缓存',
             gradient: const [Color(0xFF1E3A3E), Color(0xFF182628)],
-            onTap: () => _push(const _PlaceholderPage(
-                title: '离线缓存', message: '离线下载还没做，后续版本加上。')),
+            onTap: () => _push(const OfflinePage()),
           ),
           _card(
             icon: Icons.visibility_off,
@@ -802,7 +813,7 @@ class _HistoryPageState extends State<_HistoryPage> {
                       crossAxisCount: 3,
                       mainAxisSpacing: 16,
                       crossAxisSpacing: 12,
-                      childAspectRatio: 0.46,
+                      childAspectRatio: 0.50,
                     ),
                     itemCount: list.length,
                     itemBuilder: (ctx, i) {
@@ -821,8 +832,10 @@ class _HistoryPageState extends State<_HistoryPage> {
                                     progress: h.progress)),
                             const SizedBox(height: 6),
                             Text(h.title,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 15, fontWeight: FontWeight.w600)),
                             Text(h.episode,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -934,8 +947,10 @@ class _FavoritesPageState extends State<_FavoritesPage> {
                                 child: _poster(context, f.pic, fav: true)),
                             const SizedBox(height: 6),
                             Text(f.name,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 15, fontWeight: FontWeight.w600)),
                             Text(f.remarks,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,

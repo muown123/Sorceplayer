@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -6,6 +7,8 @@ import 'package:http/http.dart' as http;
 import 'package:video_player/video_player.dart';
 
 import '../models/models.dart';
+import '../services/hls_proxy.dart';
+import '../services/offline.dart';
 import '../services/store.dart';
 
 /// 一集地址解析器：详情页注入，爬虫源经 spider.play，直链原样返回。
@@ -88,6 +91,9 @@ class _PlayerPageState extends State<PlayerPage> {
   static const List<double> _speeds = [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 6.0, 8.0];
   double _speed = 1.0;
 
+  double _adsStrippedSec = 0; // 本次播放去掉的前置广告秒数（>0 显示提示）
+  bool _downloading = false;
+
   // 清晰度档位：[(标签, 地址)]，空表示单档/非 m3u8
   List<(String, String)> _qualities = [];
   String? _qualityLabel;
@@ -130,10 +136,20 @@ class _PlayerPageState extends State<PlayerPage> {
       {Duration? seekTo, bool resume = false, bool applySkipIntro = false}) async {
     final old = _video;
     try {
-      final controller = VideoPlayerController.networkUrl(
-        Uri.parse(url),
-        httpHeaders: headers,
-      );
+      var playUrl = url;
+      var stripped = 0.0;
+      if (!url.startsWith('file://')) {
+        // m3u8 自动经本地代理去前置广告，失败回退直链
+        final prepared = await HlsProxy.prepare(url, headers);
+        playUrl = prepared.url;
+        stripped = prepared.strippedSeconds;
+      }
+      final controller = url.startsWith('file://')
+          ? VideoPlayerController.file(File(Uri.parse(url).toFilePath()))
+          : VideoPlayerController.networkUrl(
+              Uri.parse(playUrl),
+              httpHeaders: headers,
+            );
       await controller.initialize();
       var resumedAt = 0;
       final duration = controller.value.duration.inSeconds;
@@ -163,6 +179,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _video = controller;
         _url = url;
         _headers = headers;
+        _adsStrippedSec = stripped;
         _error = null;
         _autoNextFired = false;
       });
@@ -271,6 +288,25 @@ class _PlayerPageState extends State<PlayerPage> {
     final pos = v.value.position;
     setState(() => _qualityLabel = q.$1);
     await _open(q.$2, _headers, seekTo: pos);
+  }
+
+  Future<void> _downloadCurrent() async {
+    if (_downloading || _url.startsWith('file://')) return;
+    setState(() => _downloading = true);
+    await runOfflineDownload(
+      context,
+      _displayTitle,
+      (onProgress) => Offline.downloadMedia(
+        kind: 'video',
+        title: widget.title,
+        episode: _episode,
+        coverUrl: widget.pic,
+        url: _url,
+        headers: _headers,
+        onProgress: onProgress,
+      ),
+    );
+    if (mounted) setState(() => _downloading = false);
   }
 
   void _armHideTimer() {
@@ -577,6 +613,33 @@ class _PlayerPageState extends State<PlayerPage> {
                         child: Text(_qualityLabel ?? '清晰度',
                             style: const TextStyle(color: Colors.white)),
                       ),
+                    ),
+                  if (_adsStrippedSec > 0)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.shield_outlined,
+                              size: 16, color: Colors.greenAccent),
+                          const SizedBox(width: 2),
+                          Text('已去除前置广告 ${_adsStrippedSec.round()}s',
+                              style: const TextStyle(
+                                  color: Colors.greenAccent, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                  if (!_url.startsWith('file://'))
+                    IconButton(
+                      tooltip: '下载本集到离线缓存',
+                      icon: _downloading
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: Colors.white))
+                          : const Icon(Icons.download, color: Colors.white),
+                      onPressed: _downloading ? null : _downloadCurrent,
                     ),
                   PopupMenuButton<double>(
                     tooltip: '倍速',
