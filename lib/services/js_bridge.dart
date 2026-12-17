@@ -278,6 +278,21 @@ try {
     return wrap;
   }
 
+  /// package:html 0.15.x 的 Element 没有 matches()，等价实现：
+  /// 在父节点范围内 querySelectorAll 后看是否包含自身；
+  /// 无父节点（合成 wrap / documentElement）时临时挂到 wrap 下查再摘下。
+  bool _elementMatches(dom.Element el, String sel) {
+    final parent = el.parent;
+    if (parent != null) return parent.querySelectorAll(sel).contains(el);
+    final wrap = dom.Element.tag('div');
+    wrap.append(el);
+    try {
+      return wrap.querySelectorAll(sel).contains(el);
+    } finally {
+      el.remove();
+    }
+  }
+
   /// 单段选择器在 roots 范围内查找（位置伪类手动过滤，
   /// package:html 的 querySelectorAll 不支持 :eq 等）。
   List<dom.Element> _pdfQuery(List<dom.Element> roots, String selector,
@@ -305,7 +320,7 @@ try {
       }
       if (includeSelf) {
         try {
-          if (root.matches(sel) && !found.contains(root)) {
+          if (_elementMatches(root, sel) && !found.contains(root)) {
             found.insert(0, root);
           }
         } catch (_) {}

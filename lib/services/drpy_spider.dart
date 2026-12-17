@@ -176,9 +176,9 @@ class DrpySpider implements Spider {
   Future<({String url, bool parse, Map<String, String> headers})> play(
       String flag, String id) async {
     final r = await _invoke('play', {'flag': flag, 'id': id});
-    var url = r['url'];
-    if (url is List) url = url.isEmpty ? '' : '${url.first}';
-    url = '${url ?? ''}'.trim();
+    var rawUrl = r['url'];
+    if (rawUrl is List) rawUrl = rawUrl.isEmpty ? '' : '${rawUrl.first}';
+    final String url = '${rawUrl ?? ''}'.trim();
     if (url.isEmpty) throw Exception('drpy 源「$name」未获取到播放地址');
     final headers = <String, String>{};
     var header = r['header'] ?? r['headers'];

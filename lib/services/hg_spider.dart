@@ -45,7 +45,7 @@ if (typeof btoa === 'undefined') {
     return out;
   };
   var atob = function(s) {
-    s = String(s).replace(/=+$/, '');
+    s = String(s).replace(/=+\$/, '');
     var out = '', bits = 0, val = 0;
     for (var i = 0; i < s.length; i++) {
       var idx = __B64.indexOf(s[i]);
