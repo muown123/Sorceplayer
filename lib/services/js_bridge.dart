@@ -59,16 +59,16 @@ class JsBridge {
     required String pluginCode,
     required String method,
     required Map<String, dynamic> args,
+    // MusicFree 类源有模块级缓存变量（如 ticket），跨重放轮次保留
+    // 会跳过宿主调用导致序号错位；每轮新建 runtime 重跑插件源码可避免。
+    bool freshRuntimePerRound = false,
   }) async {
     final snapshot = Map<String, dynamic>.from(_storage);
     final cache = <dynamic>[];
     var cacheBytes = 0;
 
-    final rt = getJavascriptRuntime();
-    try {
-      // 只 evaluate 一次：宿主桥 + bootstrap + 插件源码。
-      final init = '''
-var __cacheList = [];
+    String initCode(List<dynamic> cacheList) => '''
+var __cacheList = ${jsonEncode(cacheList)};
 var __seq = 0;
 var __pendingNeed = null;
 var __storage = ${jsonEncode(snapshot)};
@@ -84,14 +84,28 @@ function __hostCall(kind, a) {
 $bootstrap
 $pluginCode
 ''';
-      final initRes = rt.evaluate(init);
-      if (initRes.isError) {
-        throw Exception('JS 插件加载失败: ${initRes.stringResult}');
+
+    // 非 fresh 模式：只 evaluate 一次，cache 增量注入。
+    final sharedRt = freshRuntimePerRound ? null : getJavascriptRuntime();
+    try {
+      if (sharedRt != null) {
+        final initRes = sharedRt.evaluate(initCode(const []));
+        if (initRes.isError) {
+          throw Exception('JS 插件加载失败: ${initRes.stringResult}');
+        }
       }
 
       for (var round = 0; round < _maxRounds; round++) {
-        // 重放一轮：只重置序号/storage，cache 已在 runtime 里。
-        final invoke = '''
+        final rt = sharedRt ?? getJavascriptRuntime();
+        try {
+          if (sharedRt == null) {
+            final initRes = rt.evaluate(initCode(cache));
+            if (initRes.isError) {
+              throw Exception('JS 插件加载失败: ${initRes.stringResult}');
+            }
+          }
+          // 重放一轮：只重置序号/storage，cache 已在 runtime 里。
+          final invoke = '''
 __seq = 0;
 __pendingNeed = null;
 __storage = ${jsonEncode(snapshot)};
@@ -104,62 +118,70 @@ try {
   } else { __out = __r; __done = true; }
 } catch (e) { __err = e; __done = true; }
 ''';
-        final res = rt.evaluate(invoke);
-        if (res.isError) {
-          throw Exception('JS 执行失败: ${res.stringResult}');
-        }
-        // 泵微任务（WeBox async 函数）。JSCore 上 executePendingJob
-        // 可能无事可做或抛错，包 try 且限次，绝不无限泵。
-        for (var i = 0; i < _maxPump; i++) {
-          final doneRes = rt.evaluate('__done');
-          if (doneRes.isError || doneRes.stringResult == 'true') break;
-          try {
-            rt.executePendingJob();
-          } catch (_) {
-            break;
+          final res = rt.evaluate(invoke);
+          if (res.isError) {
+            throw Exception('JS 执行失败: ${res.stringResult}');
           }
-        }
-        final payload = rt.evaluate(
-            'JSON.stringify({done:__done, out:(__out===undefined?null:__out), '
-            'storage:__storage, '
-            'need:__pendingNeed||(__err&&__err.__need)||null, '
-            'error:(__err&&!__err.__need&&!__pendingNeed)?String(__err.message||__err):null})');
-        if (payload.isError) {
-          throw Exception('JS 结果读取失败: ${payload.stringResult}');
-        }
-        final data =
-            jsonDecode(payload.stringResult) as Map<String, dynamic>;
+          // 泵微任务（WeBox async 函数）。JSCore 上 executePendingJob
+          // 可能无事可做或抛错，包 try 且限次，绝不无限泵。
+          for (var i = 0; i < _maxPump; i++) {
+            final doneRes = rt.evaluate('__done');
+            if (doneRes.isError || doneRes.stringResult == 'true') break;
+            try {
+              rt.executePendingJob();
+            } catch (_) {
+              break;
+            }
+          }
+          final payload = rt.evaluate(
+              'JSON.stringify({done:__done, out:(__out===undefined?null:__out), '
+              'storage:__storage, '
+              'need:__pendingNeed||(__err&&__err.__need)||null, '
+              'error:(__err&&!__err.__need&&!__pendingNeed)?String(__err.message||__err):null})');
+          if (payload.isError) {
+            throw Exception('JS 结果读取失败: ${payload.stringResult}');
+          }
+          final data =
+              jsonDecode(payload.stringResult) as Map<String, dynamic>;
 
-        if (data['need'] != null) {
-          final need = data['need'] as Map<String, dynamic>;
-          final value = await _fulfill(need['kind'] as String, need['args']);
-          final encoded = jsonEncode(value);
-          cacheBytes += encoded.length;
-          if (cacheBytes > _maxCacheBytes) {
-            throw Exception('插件宿主响应过大，已中止');
+          if (data['need'] != null) {
+            final need = data['need'] as Map<String, dynamic>;
+            final value = await _fulfill(need['kind'] as String, need['args']);
+            final encoded = jsonEncode(value);
+            cacheBytes += encoded.length;
+            if (cacheBytes > _maxCacheBytes) {
+              throw Exception('插件宿主响应过大，已中止');
+            }
+            cache.add(value);
+            if (sharedRt != null) {
+              // 增量注入新结果，不整包重嵌 cache。
+              final pushRes =
+                  rt.evaluate('__cacheList.push($encoded); __cacheList.length');
+              if (pushRes.isError) {
+                throw Exception('JS 缓存注入失败: ${pushRes.stringResult}');
+              }
+            }
+            continue;
           }
-          cache.add(value);
-          // 增量注入新结果，不整包重嵌 cache。
-          final pushRes =
-              rt.evaluate('__cacheList.push($encoded); __cacheList.length');
-          if (pushRes.isError) {
-            throw Exception('JS 缓存注入失败: ${pushRes.stringResult}');
+          if (data['error'] != null) throw Exception(data['error']);
+          if (data['done'] != true) throw Exception('插件执行未完成');
+          _storage = Map<String, dynamic>.from(data['storage'] ?? {});
+          return data['out'];
+        } finally {
+          if (sharedRt == null) {
+            try {
+              rt.dispose();
+            } catch (_) {}
           }
-          continue;
         }
-        if (data['error'] != null) throw Exception(data['error']);
-        if (data['done'] != true) throw Exception('插件执行未完成');
-        _storage = Map<String, dynamic>.from(data['storage'] ?? {});
-        return data['out'];
       }
       throw Exception('插件宿主请求过多（>$_maxRounds）');
     } finally {
       try {
-        rt.dispose();
+        sharedRt?.dispose();
       } catch (_) {}
     }
   }
-
   Future<dynamic> _fulfill(String kind, dynamic a) async {
     switch (kind) {
       case 'fetch':

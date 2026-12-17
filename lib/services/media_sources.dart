@@ -4,14 +4,17 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import 'idj_spider.dart';
+import 'musicfree_spider.dart';
+import 'venera_spider.dart';
 import 'store.dart';
 import 'tvbox.dart';
 
 /// 音乐 / 漫画 / 小说源：添加（链接或文件）、格式识别、展开与调用。
 ///
-/// 本版引擎：iDuanju 三类插件（订阅按 type 分流、单插件文件/链接）。
-/// Venera 漫画 / Legado 小说 / LX 音乐格式可导入识别并保存，
-/// 引擎按 LX → Venera → Legado 顺序后续版本接入，界面会明确提示。
+/// 本版引擎：iDuanju 三类插件（订阅按 type 分流、单插件文件/链接）
+/// + Venera 漫画源（单个 .js 与仓库 JSON）。
+/// Legado 小说 / LX 音乐格式可导入识别并保存，
+/// 引擎后续版本接入，界面会明确提示。
 enum MediaKind { music, comic, novel }
 
 extension MediaKindX on MediaKind {
@@ -43,6 +46,14 @@ class MediaSourceEntry {
     required this.addedAtMs,
   });
 
+  MediaSourceEntry copyWith({String? name}) => MediaSourceEntry(
+        kind: kind,
+        name: name ?? this.name,
+        origin: origin,
+        format: format,
+        addedAtMs: addedAtMs,
+      );
+
   bool get isFile => origin.startsWith('file://');
   String get key => '${kind.name}|$origin';
 
@@ -65,29 +76,39 @@ class MediaSourceEntry {
       );
 }
 
-/// 展开后的一个可运行插件（iDuanju）。
+/// 展开后的一个可运行插件（iDuanju / Venera）。
 class MediaPlugin {
   final String name;
 
-  /// manifest 链接，或本地插件的 'local:<标识>'。
+  /// iDuanju: manifest 链接或本地插件的 'local:<标识>'；
+  /// Venera: 'venera:<.js 链接或 file:// 路径>'。
   final String manifestUrl;
   final String type;
   final bool adult;
+
+  /// idj / venera（旧数据无此字段，默认 idj）。
+  final String format;
 
   const MediaPlugin({
     required this.name,
     required this.manifestUrl,
     required this.type,
     this.adult = false,
+    this.format = 'idj',
   });
 
-  Map<String, dynamic> toJson() =>
-      {'name': name, 'manifestUrl': manifestUrl, 'type': type};
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'manifestUrl': manifestUrl,
+        'type': type,
+        'format': format,
+      };
 
   factory MediaPlugin.fromJson(Map<String, dynamic> j) => MediaPlugin(
         name: '${j['name'] ?? ''}',
         manifestUrl: '${j['manifestUrl'] ?? ''}',
         type: '${j['type'] ?? ''}',
+        format: '${j['format'] ?? 'idj'}',
       );
 }
 
@@ -150,7 +171,17 @@ class MediaSources {
     try {
       final data = jsonDecode(t);
       if (data is Map) {
-        if (data['plugins'] is List) return 'idj-sub';
+        if (data['plugins'] is List) {
+          final plugins = (data['plugins'] as List).whereType<Map>().toList();
+          final first = plugins.isEmpty ? null : plugins.first;
+          // iDuanju 插件带 manifest/type；MusicFree 订阅只有 name/url
+          if (first != null &&
+              first['manifest'] == null &&
+              first['url'] != null) {
+            return 'musicfree-sub';
+          }
+          return 'idj-sub';
+        }
         if (data['manifest'] is Map && data['files'] is Map) {
           return 'idj-plugin';
         }
@@ -171,6 +202,11 @@ class MediaSources {
       }
     } catch (_) {}
     if (t.contains('extends ComicSource')) return 'venera';
+    if (t.contains('getSongInfo') ||
+        (t.contains('getConfig') && t.contains(r'$fetch')) ||
+        (t.contains('getMediaSource') && t.contains('exports'))) {
+      return 'musicfree';
+    }
     if (t.contains('globalThis.lx') ||
         (t.contains('EVENT_NAMES') && t.contains('musicUrl'))) {
       return 'lx';
@@ -185,12 +221,19 @@ class MediaSources {
         'venera-repo' => 'Venera 仓库',
         'legado' => 'Legado 书源',
         'lx' => 'LX 音源',
+        'musicfree' => 'MusicFree 音乐源',
+        'musicfree-sub' => 'MusicFree 订阅',
         _ => '未知格式',
       };
 
   /// 引擎是否已接入（未接入的格式可导入保存，界面明确提示）。
   static bool engineReady(String format) =>
-      format == 'idj-sub' || format == 'idj-plugin';
+      format == 'idj-sub' ||
+      format == 'idj-plugin' ||
+      format == 'venera' ||
+      format == 'venera-repo' ||
+      format == 'musicfree' ||
+      format == 'musicfree-sub';
 
   /// 自动备注名：订阅 name / 插件 manifest name / 书源名 / 文件名。
   static String suggestName(String origin, String text, String format) {
@@ -229,7 +272,67 @@ class MediaSources {
   /// 把一条源展开成可运行插件列表（按 kind 过滤 iDuanju type）。
   static Future<List<MediaPlugin>> expand(MediaSourceEntry entry) async {
     final text = await fetchText(entry.origin);
+    if (entry.format == 'venera') {
+      if (!text.contains('extends ComicSource')) {
+        throw Exception('不是 Venera 漫画源（缺少 extends ComicSource）');
+      }
+      final id = 'venera:${entry.origin}';
+      VeneraSpider.seedCode(id, text);
+      return [
+        MediaPlugin(
+          name: entry.name,
+          manifestUrl: id,
+          type: 'comic',
+          format: 'venera',
+        )
+      ];
+    }
+    if (entry.format == 'musicfree') {
+      final id = 'musicfree:${entry.origin}';
+      MusicFreeSpider.seedCode(id, text);
+      return [
+        MediaPlugin(
+          name: entry.name,
+          manifestUrl: id,
+          type: 'music',
+          format: 'musicfree',
+        )
+      ];
+    }
     final data = jsonDecode(text.trim());
+    if (entry.format == 'musicfree-sub' && data is Map) {
+      final plugins = <MediaPlugin>[];
+      for (final item in ((data['plugins'] as List?) ?? []).whereType<Map>()) {
+        final url = '${item['url'] ?? ''}';
+        if (url.isEmpty) continue;
+        plugins.add(MediaPlugin(
+          name: '${item['name'] ?? url}',
+          manifestUrl: 'musicfree:$url',
+          type: 'music',
+          format: 'musicfree',
+        ));
+      }
+      if (plugins.isEmpty) throw Exception('订阅里没有音乐源');
+      return plugins;
+    }
+    if (entry.format == 'venera-repo' && data is List) {
+      final base = Uri.parse(entry.origin);
+      final plugins = <MediaPlugin>[];
+      for (final item in data.whereType<Map>()) {
+        final fileName = '${item['fileName'] ?? ''}';
+        if (fileName.isEmpty) continue;
+        // fileName 相对仓库链接解析（仓库与 .js 同目录分发）
+        final jsUrl = base.resolve(fileName).toString();
+        plugins.add(MediaPlugin(
+          name: '${item['name'] ?? fileName}',
+          manifestUrl: 'venera:$jsUrl',
+          type: 'comic',
+          format: 'venera',
+        ));
+      }
+      if (plugins.isEmpty) throw Exception('仓库里没有漫画源');
+      return plugins;
+    }
     if (entry.format == 'idj-sub' && data is Map) {
       final plugins = <MediaPlugin>[];
       for (final p in ((data['plugins'] as List?) ?? []).whereType<Map>()) {
@@ -270,13 +373,32 @@ class MediaSources {
   }
 }
 
-/// iDuanju 媒体插件调用封装（漫画/小说/音乐共用同一运行时）。
+/// 媒体插件调用封装：iDuanju 三类与 Venera 漫画共用同一接口形状，
+/// 按 plugin.format 分发到对应 spider，media_pages 无需区分。
 class IdjMedia {
   final MediaPlugin plugin;
   late final IdjSpider _spider =
       IdjSpider(name: plugin.name, manifestUrl: plugin.manifestUrl);
+  late final VeneraSpider _venera =
+      VeneraSpider(id: plugin.manifestUrl, name: plugin.name);
+  late final MusicFreeSpider _musicFree =
+      MusicFreeSpider(id: plugin.manifestUrl, name: plugin.name);
+
+  bool get _isMusicFree => plugin.format == 'musicfree';
+
+  Future<dynamic> _invokeMusic(String method, Map<String, dynamic> args) =>
+      _isMusicFree
+          ? _musicFree.invokeRaw(method, args)
+          : _spider.invokeRaw(method, args);
 
   IdjMedia(this.plugin);
+
+  bool get _isVenera => plugin.format == 'venera';
+
+  Future<dynamic> _invoke(String method, Map<String, dynamic> args) =>
+      _isVenera
+          ? _venera.invokeRaw(method, args)
+          : _spider.invokeRaw(method, args);
 
   MediaItem _item(Map j) => MediaItem(
         id: '${j['id'] ?? ''}',
@@ -294,7 +416,7 @@ class IdjMedia {
           .toList();
 
   Future<(List<({String id, String name})>, List<MediaItem>)> home() async {
-    final r = await _spider.invokeRaw('home', {});
+    final r = await _invoke('home', {});
     final cats = (((r as Map?)?['categories'] as List?) ?? [])
         .whereType<Map>()
         .map((c) => (id: '${c['id']}', name: '${c['name']}'))
@@ -303,14 +425,13 @@ class IdjMedia {
   }
 
   Future<List<MediaItem>> category(String id, int page) async {
-    final r = await _spider
-        .invokeRaw('category', {'id': id, 'page': page, 'filters': {}});
+    final r = await _invoke(
+        'category', {'id': id, 'page': page, 'filters': {}});
     return _items(r);
   }
 
   Future<List<MediaItem>> search(String keyword, int page) async {
-    final r = await _spider
-        .invokeRaw('search', {'keyword': keyword, 'page': page});
+    final r = await _invoke('search', {'keyword': keyword, 'page': page});
     return _items(r);
   }
 
@@ -322,7 +443,7 @@ class IdjMedia {
         String author,
         List<MediaChapter> chapters
       })> detail(String id) async {
-    final r = await _spider.invokeRaw('detail', {'id': id});
+    final r = await _invoke('detail', {'id': id});
     if (r is! Map) throw Exception('详情加载失败');
     final chapters = (((r['chapters'] as List?) ?? []))
         .whereType<Map>()
@@ -342,7 +463,7 @@ class IdjMedia {
   Future<List<({String url, Map<String, String> headers})>> pages(
       String id, String chapterId) async {
     final r =
-        await _spider.invokeRaw('pages', {'id': id, 'chapterId': chapterId});
+        await _invoke('pages', {'id': id, 'chapterId': chapterId});
     if (r is! Map) throw Exception('图片加载失败');
     final baseHeaders = <String, String>{};
     ((r['headers'] as Map?) ?? {})
@@ -386,8 +507,8 @@ class IdjMedia {
   // ---- 音乐 ----
   Future<List<Map<String, dynamic>>> musicSearch(
       String keyword, int page) async {
-    final r = await _spider
-        .invokeRaw('search', {'keyword': keyword, 'page': page});
+    final r = await _invokeMusic(
+        'search', {'keyword': keyword, 'page': page});
     return (((r as Map?)?['items'] as List?) ?? [])
         .whereType<Map>()
         .map((e) => Map<String, dynamic>.from(e))
@@ -396,7 +517,7 @@ class IdjMedia {
 
   Future<List<({String name, List<Map<String, dynamic>> tracks})>>
       charts() async {
-    final r = await _spider.invokeRaw('charts', {});
+    final r = await _invokeMusic('charts', {});
     return (((r as Map?)?['charts'] as List?) ?? [])
         .whereType<Map>()
         .map((c) => (
@@ -411,8 +532,7 @@ class IdjMedia {
 
   Future<({String url, Map<String, String> headers, String quality})>
       playTrack(Map<String, dynamic> track, String quality) async {
-    final r = await _spider
-        .invokeRaw('play', {...track, 'quality': quality});
+    final r = await _invokeMusic('play', {...track, 'quality': quality});
     if (r is! Map) throw Exception('取播放地址失败');
     final url = '${r['url'] ?? ''}';
     if (url.isEmpty) throw Exception('未获取到播放地址，换个源或音质试试');
@@ -424,7 +544,7 @@ class IdjMedia {
   Future<({String lrc, String tlyric})> lyrics(
       Map<String, dynamic> track) async {
     try {
-      final r = await _spider.invokeRaw('lyrics', {...track});
+      final r = await _invokeMusic('lyrics', {...track});
       if (r is Map) {
         return (lrc: '${r['lrc'] ?? ''}', tlyric: '${r['tlyric'] ?? ''}');
       }
