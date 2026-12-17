@@ -799,8 +799,11 @@ class _RuleEngine {
   }
 
   static bool _matches(dom.Element el, String css) {
+    // package:html 的 Element 没有 matches()，用父级 querySelectorAll 比对
     try {
-      return el.matches(css);
+      final parent = el.parent;
+      if (parent == null) return false;
+      return parent.querySelectorAll(css).contains(el);
     } catch (_) {
       return false;
     }

@@ -236,7 +236,7 @@ class HlsProxy {
   /// 任何失败回退原地址、秒数 0。
   static Future<({String url, double strippedSeconds})> prepare(
       String url, Map<String, String> headers) async {
-    if (!isHls(url)) return (url: url, strippedSeconds: 0);
+    if (!isHls(url)) return (url: url, strippedSeconds: 0.0);
     try {
       await _ensureStarted();
       final result = await _fetchAndStrip(url, headers);
@@ -254,7 +254,7 @@ class HlsProxy {
       }
       return (url: _wrap(url, headers), strippedSeconds: stripped);
     } catch (_) {
-      return (url: url, strippedSeconds: 0);
+      return (url: url, strippedSeconds: 0.0);
     }
   }
 
