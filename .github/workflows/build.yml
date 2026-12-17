@@ -23,6 +23,14 @@ jobs:
           flutter create --platforms=ios --org com.muown --project-name sorce_player --no-overwrite .
           sed -i '' -E "s/platform :ios, '[0-9.]+'/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 16.0/g" ios/Runner.xcodeproj/project.pbxproj || true; /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Sorce" ios/Runner/Info.plist; /usr/libexec/PlistBuddy -c "Set :CFBundleName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Sorce" ios/Runner/Info.plist; grep -A1 -E "CFBundleDisplayName|CFBundleName" ios/Runner/Info.plist
+      - name: 固定 iOS Bundle ID 为 com.muown.muownPlayer（覆盖旧版安装）
+        run: |
+          sed -i '' 's/com\.muown\.sorcePlayer/com.muown.muownPlayer/g; s/com\.muown\.sorce_player/com.muown.muownPlayer/g; s/com\.muown\.Runner/com.muown.muownPlayer/g' ios/Runner.xcodeproj/project.pbxproj
+          grep PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
+      - name: 版本号自动迭代（1.0.<run_number>+<run_number>）
+        run: |
+          sed -i '' -E "s/^version:.*/version: 1.0.${{ github.run_number }}+${{ github.run_number }}/" pubspec.yaml
+          grep '^version:' pubspec.yaml
       - name: 生成 Sorce iOS 图标
         continue-on-error: true
         run: |
@@ -78,6 +86,18 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name sorce_player --no-overwrite .
+      - name: 固定 Android applicationId 为 com.muown.muown_player（覆盖旧版安装）
+        run: |
+          for f in android/app/build.gradle.kts android/app/build.gradle; do
+            if [ -f "$f" ]; then
+              sed -i -E '/applicationId/ s/"[^"]*"/"com.muown.muown_player"/' "$f"
+              grep -n applicationId "$f" || true
+            fi
+          done
+      - name: 版本号自动迭代（1.0.<run_number>+<run_number>）
+        run: |
+          sed -i -E "s/^version:.*/version: 1.0.${{ github.run_number }}+${{ github.run_number }}/" pubspec.yaml
+          grep '^version:' pubspec.yaml
       - name: 生成 Sorce 安卓图标
         continue-on-error: true
         run: |
@@ -143,6 +163,11 @@ jobs:
           cache: true
       - name: 生成 Windows 平台工程
         run: flutter create --platforms=windows --org com.muown --project-name sorce_player --no-overwrite .
+      - name: 版本号自动迭代（1.0.<run_number>+<run_number>）
+        shell: pwsh
+        run: |
+          (Get-Content pubspec.yaml) -replace '^version:.*', 'version: 1.0.${{ github.run_number }}+${{ github.run_number }}' | Set-Content pubspec.yaml
+          Select-String '^version:' pubspec.yaml
       - run: flutter pub get
       - name: 编译 Windows 版
         run: flutter build windows --release
@@ -155,3 +180,5 @@ jobs:
         with:
           name: SorcePlayer-windows
           path: SorcePlayer-windows.zip
+
+      
