@@ -53,7 +53,45 @@ class TvBox {
   /// 拉取订阅 JSON，返回站点列表。支持单仓 {sites:[]} 与多仓 {urls:[{name,url}]}。
   static Future<List<Site>> fetchSites(String subscriptionUrl,
       {int depth = 0}) async {
+    // HGhubX 插件 / WeBox 明文源：先拉原文识别，不是 TVBox 订阅结构。
+    final rawResp = await http
+        .get(Uri.parse(normalizeUrl(subscriptionUrl)),
+            headers: {'User-Agent': _ua})
+        .timeout(const Duration(seconds: 20));
+    if (rawResp.statusCode != 200) {
+      throw Exception('HTTP ${rawResp.statusCode}');
+    }
+    final rawText = utf8.decode(rawResp.bodyBytes).trim();
+    if (rawText.startsWith('WBXJS1.')) {
+      throw Exception('这是 WeBox 加密源（WBXJS1），解密方式未知，暂不支持，请用明文版');
+    }
+    if (rawText.contains('WeBox.define')) {
+      final nameM = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(rawText);
+      final idM = RegExp(r"id\s*:\s*'([^']+)'").firstMatch(rawText);
+      return [
+        Site(
+            key: idM?.group(1) ?? 'webox',
+            name: nameM?.group(1) ?? 'WeBox源',
+            type: 6,
+            api: subscriptionUrl,
+            ext: rawText)
+      ];
+    }
     final data = await _getJson(subscriptionUrl);
+    // HGhubX 插件格式 {manifest, code}：作为一个站点加入，ext 存原文。
+    if (data is Map<String, dynamic> &&
+        data['manifest'] is Map &&
+        data['code'] is String) {
+      final m = data['manifest'] as Map;
+      return [
+        Site(
+            key: '${m['id'] ?? 'hg'}',
+            name: '${m['name'] ?? 'HG插件'}',
+            type: 5,
+            api: subscriptionUrl,
+            ext: rawText)
+      ];
+    }
     if (data is List) {
       return data
           .whereType<Map<String, dynamic>>()
