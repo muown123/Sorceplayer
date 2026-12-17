@@ -97,7 +97,7 @@ jobs:
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p iOS
       - name: 编译未签名 iOS 应用
-run: |
+        run: |
           flutter build ios --release --no-codesign --config-only
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= EXPANDED_CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual -derivedDataPath build/ios-dd build
           mkdir -p build/ios/iphoneos && cp -R build/ios-dd/Build/Products/Release-iphoneos/Runner.app build/ios/iphoneos/
