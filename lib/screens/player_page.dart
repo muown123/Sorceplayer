@@ -1,14 +1,26 @@
 import 'dart:async';
 
-import 'package:chewie/chewie.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:video_player/video_player.dart';
 
 import '../models/models.dart';
 import '../services/store.dart';
 
+/// 一集地址解析器：详情页注入，爬虫源经 spider.play，直链原样返回。
+typedef EpisodeResolver = Future<({String url, Map<String, String> headers})?>
+    Function(String line, String epName, String rawUrl);
+
 /// 播放页：m3u8 / mp4 直链播放（AVPlayer / ExoPlayer / Windows 插件）。
-/// record=true 时记观看历史并断点续播；直播传 record=false，不记历史。
+///
+/// 手势：横滑调进度（松手跳转）、左半屏竖滑调亮度（遮罩模拟，
+/// 不改系统亮度）、右半屏竖滑调音量、双击左右快退/快进 10 秒、
+/// 双击中间暂停/播放、单击显隐控制栏、长按 2 倍速（松手恢复）。
+/// 选集抽屉 / 下一集 / 切线路靠 [lines]+[resolver] 播放上下文，
+/// 直播与历史直达不传上下文时自动隐藏相关按钮。
+/// 清晰度：m3u8 主清单解析多码率档位切换（保进度/倍速）。
+/// record=true 时记观看历史并断点续播；直播传 record=false。
 class PlayerPage extends StatefulWidget {
   final String title;
   final String episode;
@@ -16,6 +28,13 @@ class PlayerPage extends StatefulWidget {
   final String pic;
   final Map<String, String> headers;
   final bool record;
+
+  /// 播放上下文：全部线路与选集 [(线路名, [(集名, 原始地址), ...]), ...]
+  final List<(String, List<(String, String)>)> lines;
+  final int lineIndex;
+  final int episodeIndex;
+  final EpisodeResolver? resolver;
+
   const PlayerPage({
     super.key,
     required this.title,
@@ -24,6 +43,10 @@ class PlayerPage extends StatefulWidget {
     this.pic = '',
     this.headers = const {},
     this.record = true,
+    this.lines = const [],
+    this.lineIndex = 0,
+    this.episodeIndex = 0,
+    this.resolver,
   });
 
   @override
@@ -32,55 +55,92 @@ class PlayerPage extends StatefulWidget {
 
 class _PlayerPageState extends State<PlayerPage> {
   VideoPlayerController? _video;
-  ChewieController? _chewie;
   String? _error;
   Timer? _saveTimer;
+  Timer? _hideTimer;
   int _lastSavedSec = -1;
 
-  /// 倍速档位（含 Fujii 要的 3/6/8 倍；iOS AVPlayer 高倍速可能被系统限速，
-  /// 代码层照常设置，实际速度以系统为准）。
+  // 当前集状态（切集/切线路/切清晰度时更新）
+  late String _episode;
+  late String _url;
+  late Map<String, String> _headers;
+  late int _lineIdx;
+  late int _epIdx;
+  bool _switching = false;
+
+  // 控制栏与手势
+  bool _showControls = true;
+  String? _gestureHint;
+  double _brightness = 1.0; // 0.2~1.0，遮罩模拟
+  double _volume = 1.0;
+  Duration? _seekPreview;
+  double _dragStartX = 0;
+  Duration _dragStartPos = Duration.zero;
+  bool _draggingSeek = false;
+  bool _longPressSpeed = false;
+
+  // 跳片头/片尾（设置页可改，秒）
+  int _skipIntro = 0;
+  int _skipOutro = 0;
+  bool _autoNextFired = false;
+
+  /// 倍速档位（含 Fujii 要的 3/6/8 倍；iOS AVPlayer 高倍速可能被系统限速）。
   static const List<double> _speeds = [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 6.0, 8.0];
   double _speed = 1.0;
 
+  // 清晰度档位：[(标签, 地址)]，空表示单档/非 m3u8
+  List<(String, String)> _qualities = [];
+  String? _qualityLabel;
+
+  bool get _hasContext => widget.lines.isNotEmpty && widget.resolver != null;
+  bool get _hasNext =>
+      _hasContext && _epIdx + 1 < widget.lines[_lineIdx].$2.length;
+  String get _displayTitle =>
+      _episode.isEmpty ? widget.title : '${widget.title} $_episode';
   String _speedLabel(double s) =>
       s == s.truncateToDouble() ? '${s.toInt()}x' : '${s}x';
-
-  Future<void> _setSpeed(double s) async {
-    final video = _video;
-    if (video == null) return;
-    await video.setPlaybackSpeed(s);
-    if (mounted) setState(() => _speed = s);
-  }
-
-  /// Chewie 菜单里改的倍速也同步到顶栏显示。
-  void _onVideoChanged() {
-    final s = _video?.value.playbackSpeed;
-    if (s != null && s != _speed && mounted) setState(() => _speed = s);
-  }
-
-  String get _displayTitle => widget.episode.isEmpty
-      ? widget.title
-      : '${widget.title} ${widget.episode}';
 
   @override
   void initState() {
     super.initState();
+    _episode = widget.episode;
+    _url = widget.url;
+    _headers = widget.headers;
+    _lineIdx = widget.lineIndex;
+    _epIdx = widget.episodeIndex;
     _init();
   }
 
   Future<void> _init() async {
+    _skipIntro = await Store.loadSkipIntro();
+    _skipOutro = await Store.loadSkipOutro();
+    final defSpeed = await Store.loadDefaultSpeed();
+    _speed = defSpeed;
+    await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
+    if (widget.record) {
+      _saveTimer =
+          Timer.periodic(const Duration(seconds: 5), (_) => _save());
+    }
+    _armHideTimer();
+  }
+
+  /// 打开一个地址播放。[seekTo] 切清晰度时保进度；
+  /// [resume] 断点续播；[applySkipIntro] 新集跳片头。
+  Future<void> _open(String url, Map<String, String> headers,
+      {Duration? seekTo, bool resume = false, bool applySkipIntro = false}) async {
+    final old = _video;
     try {
       final controller = VideoPlayerController.networkUrl(
-        Uri.parse(widget.url),
-        httpHeaders: widget.headers,
+        Uri.parse(url),
+        httpHeaders: headers,
       );
       await controller.initialize();
-
-      // 断点续播：上次位置在 10 秒后、且离结尾还有 15 秒以上才跳。
       var resumedAt = 0;
-      if (widget.record) {
-        final saved = await Store.historyFor(widget.url);
-        final duration = controller.value.duration.inSeconds;
+      final duration = controller.value.duration.inSeconds;
+      if (seekTo != null) {
+        await controller.seekTo(seekTo);
+      } else if (resume) {
+        final saved = await Store.historyFor(url);
         if (saved != null &&
             saved.positionSec > 10 &&
             (duration == 0 || saved.positionSec < duration - 15)) {
@@ -88,33 +148,151 @@ class _PlayerPageState extends State<PlayerPage> {
           await controller.seekTo(Duration(seconds: resumedAt));
         }
       }
-      controller.addListener(_onVideoChanged);
-      if (!mounted) return;
+      if (resumedAt == 0 && seekTo == null && applySkipIntro && _skipIntro > 0) {
+        await controller.seekTo(Duration(seconds: _skipIntro));
+      }
+      if (_speed != 1.0) await controller.setPlaybackSpeed(_speed);
+      await controller.setVolume(_volume);
+      controller.addListener(_onTick);
+      await controller.play();
+      if (!mounted) {
+        controller.dispose();
+        return;
+      }
       setState(() {
         _video = controller;
-        _chewie = ChewieController(
-          videoPlayerController: controller,
-          autoPlay: true,
-          allowFullScreen: true,
-          allowMuting: true,
-          // Chewie 自带倍速菜单用同一组档位（含 3/6/8 倍）。
-          playbackSpeeds: _speeds,
-        );
+        _url = url;
+        _headers = headers;
+        _error = null;
+        _autoNextFired = false;
       });
-      if (widget.record) {
-        // 每 5 秒存一次进度，退出时再存一次；强杀最多丢 5 秒。
-        _saveTimer =
-            Timer.periodic(const Duration(seconds: 5), (_) => _save());
-        _save();
-        if (resumedAt > 0 && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已从 ${_fmt(resumedAt)} 继续播放')),
-          );
-        }
+      old?.removeListener(_onTick);
+      old?.dispose();
+      _save();
+      if (resumedAt > 0 && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已从 ${_fmt(resumedAt)} 继续播放')),
+        );
       }
+      _loadQualities(url, headers);
     } catch (e) {
       if (mounted) setState(() => _error = '播放失败：$e');
     }
+  }
+
+  /// 每帧回调：刷新进度条、片尾自动下一集、播完自动下一集。
+  void _onTick() {
+    final v = _video;
+    if (v == null || !mounted) return;
+    final pos = v.value.position;
+    final dur = v.value.duration;
+    if (_hasNext && !_autoNextFired && dur > Duration.zero) {
+      final remain = dur - pos;
+      if ((_skipOutro > 0 && remain.inSeconds <= _skipOutro) ||
+          remain <= const Duration(milliseconds: 500)) {
+        _autoNextFired = true;
+        _playEpisode(_lineIdx, _epIdx + 1);
+        return;
+      }
+    }
+    // 进度条刷新：控制栏可见或拖动中才重绘，省电
+    if (_showControls || _seekPreview != null) setState(() {});
+  }
+
+  Future<void> _playEpisode(int lineIdx, int epIdx) async {
+    if (!_hasContext || _switching) return;
+    final (line, eps) = widget.lines[lineIdx];
+    if (epIdx < 0 || epIdx >= eps.length) return;
+    final (epName, rawUrl) = eps[epIdx];
+    setState(() => _switching = true);
+    _save();
+    final r = await widget.resolver!(line, epName, rawUrl);
+    if (!mounted) return;
+    setState(() => _switching = false);
+    if (r == null) return; // resolver 已 toast 原因
+    setState(() {
+      _lineIdx = lineIdx;
+      _epIdx = epIdx;
+      _episode = epName;
+      _qualities = [];
+      _qualityLabel = null;
+    });
+    await _open(r.url, r.headers, applySkipIntro: true);
+  }
+
+  /// 切线路：同集序号（超出新线路集数则取最后一集）。
+  Future<void> _switchLine(int lineIdx) async {
+    if (lineIdx == _lineIdx) return;
+    final eps = widget.lines[lineIdx].$2;
+    final epIdx = _epIdx.clamp(0, eps.length - 1);
+    await _playEpisode(lineIdx, epIdx);
+  }
+
+  /// 解析 m3u8 主清单的清晰度档位（EXT-X-STREAM-INF）。
+  Future<void> _loadQualities(String url, Map<String, String> headers) async {
+    if (!url.toLowerCase().contains('.m3u8')) return;
+    try {
+      final resp = await http
+          .get(Uri.parse(url), headers: headers)
+          .timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200 || !mounted || url != _url) return;
+      final lines = resp.body.split('\n');
+      final result = <(String, String)>[];
+      for (var i = 0; i < lines.length; i++) {
+        final line = lines[i].trim();
+        if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+        final res = RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(line);
+        final bw = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+        final label = res != null
+            ? '${res.group(1)}p'
+            : bw != null
+                ? '${(int.parse(bw.group(1)!) / 1000000).toStringAsFixed(1)}Mbps'
+                : '档位${result.length + 1}';
+        // 下一行非注释即子清单地址（相对地址按主清单解析）
+        for (var j = i + 1; j < lines.length; j++) {
+          final sub = lines[j].trim();
+          if (sub.isEmpty || sub.startsWith('#')) continue;
+          result.add((label, Uri.parse(url).resolve(sub).toString()));
+          break;
+        }
+      }
+      if (result.length > 1 && mounted && url == _url) {
+        result.sort((a, b) => b.$1.compareTo(a.$1));
+        setState(() => _qualities = result);
+      }
+    } catch (_) {
+      // 解析失败就单档播，不打扰
+    }
+  }
+
+  Future<void> _switchQuality((String, String) q) async {
+    final v = _video;
+    if (v == null || q.$2 == _url) return;
+    final pos = v.value.position;
+    setState(() => _qualityLabel = q.$1);
+    await _open(q.$2, _headers, seekTo: pos);
+  }
+
+  void _armHideTimer() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 4), () {
+      if (mounted && (_video?.value.isPlaying ?? false)) {
+        setState(() => _showControls = false);
+      }
+    });
+  }
+
+  void _toggleControls() {
+    setState(() => _showControls = !_showControls);
+    if (_showControls) _armHideTimer();
+  }
+
+  void _hint(String text) {
+    setState(() => _gestureHint = text);
+  }
+
+  void _clearHint() {
+    if (mounted) setState(() => _gestureHint = null);
   }
 
   String _fmt(int sec) {
@@ -134,8 +312,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _lastSavedSec = pos;
     await Store.upsertHistory(WatchHistory(
       title: widget.title,
-      episode: widget.episode,
-      url: widget.url,
+      episode: _episode,
+      url: _url,
       pic: widget.pic,
       positionSec: pos,
       durationSec: video.value.duration.inSeconds,
@@ -146,78 +324,374 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _saveTimer?.cancel();
-    _video?.removeListener(_onVideoChanged);
+    _hideTimer?.cancel();
     _save();
-    _chewie?.dispose();
+    _video?.removeListener(_onTick);
     _video?.dispose();
+    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
+  }
+
+  bool _landscape = false;
+  Future<void> _toggleFullscreen() async {
+    _landscape = !_landscape;
+    if (_landscape) {
+      await SystemChrome.setPreferredOrientations(
+          [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } else {
+      await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _showEpisodes() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.6,
+        maxChildSize: 0.9,
+        builder: (ctx, scrollCtl) => ListView(
+          controller: scrollCtl,
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text('选集', style: Theme.of(ctx).textTheme.titleMedium),
+            for (var li = 0; li < widget.lines.length; li++) ...[
+              const SizedBox(height: 12),
+              Text(widget.lines[li].$1,
+                  style: Theme.of(ctx).textTheme.titleSmall),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (var ei = 0; ei < widget.lines[li].$2.length; ei++)
+                    ChoiceChip(
+                      label: Text(widget.lines[li].$2[ei].$1),
+                      selected: li == _lineIdx && ei == _epIdx,
+                      onSelected: (_) {
+                        Navigator.pop(ctx);
+                        _playEpisode(li, ei);
+                      },
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
+    final v = _video;
     return Scaffold(
-      appBar: AppBar(
-        title: Text(_displayTitle),
-        actions: [
-          // 顶栏倍速按钮：显示当前档位，点开选档，当前档高亮打勾。
-          PopupMenuButton<double>(
-            tooltip: '倍速',
-            enabled: _video != null,
-            onSelected: _setSpeed,
-            itemBuilder: (context) => [
-              for (final s in _speeds)
-                PopupMenuItem<double>(
-                  value: s,
-                  child: Row(
-                    children: [
-                      Icon(
-                        s == _speed ? Icons.check : null,
-                        size: 18,
-                        color: Theme.of(context).colorScheme.primary,
+      backgroundColor: Colors.black,
+      body: SafeArea(
+        child: _error != null
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(_error!,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: Colors.white)),
+                ),
+              )
+            : v == null
+                ? const Center(child: CircularProgressIndicator())
+                : LayoutBuilder(
+                    builder: (ctx, constraints) =>
+                        _buildPlayer(ctx, v, constraints.maxWidth),
+                  ),
+      ),
+    );
+  }
+
+  Widget _buildPlayer(
+      BuildContext context, VideoPlayerController v, double width) {
+    final pos = _seekPreview ?? v.value.position;
+    final dur = v.value.duration;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Center(
+          child: AspectRatio(
+            aspectRatio:
+                v.value.aspectRatio == 0 ? 16 / 9 : v.value.aspectRatio,
+            child: VideoPlayer(v),
+          ),
+        ),
+        // 亮度遮罩（手势模拟，不改系统亮度）
+        if (_brightness < 1)
+          IgnorePointer(
+            child: Container(
+                color: Colors.black.withValues(alpha: 1 - _brightness)),
+          ),
+        // 手势层
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _toggleControls,
+          onDoubleTapDown: (d) {
+            final x = d.localPosition.dx;
+            if (x < width / 3) {
+              final t = v.value.position - const Duration(seconds: 10);
+              v.seekTo(t < Duration.zero ? Duration.zero : t);
+              _hint('快退 10 秒');
+            } else if (x > width * 2 / 3) {
+              v.seekTo(v.value.position + const Duration(seconds: 10));
+              _hint('快进 10 秒');
+            } else {
+              v.value.isPlaying ? v.pause() : v.play();
+              _hint(v.value.isPlaying ? '播放' : '暂停');
+            }
+            Future.delayed(const Duration(milliseconds: 600), _clearHint);
+          },
+          onHorizontalDragStart: (d) {
+            _draggingSeek = true;
+            _dragStartX = d.localPosition.dx;
+            _dragStartPos = v.value.position;
+          },
+          onHorizontalDragUpdate: (d) {
+            if (!_draggingSeek || dur == Duration.zero) return;
+            // 全屏宽滑动 = 总时长 1/3，最少 60 秒
+            final span = (dur.inSeconds / 3).clamp(60, 600).toDouble();
+            final delta = (d.localPosition.dx - _dragStartX) / width * span;
+            var target = _dragStartPos + Duration(seconds: delta.round());
+            if (target < Duration.zero) target = Duration.zero;
+            if (target > dur) target = dur;
+            setState(() => _seekPreview = target);
+            _hint('${_fmt(target.inSeconds)} / ${_fmt(dur.inSeconds)}');
+          },
+          onHorizontalDragEnd: (_) {
+            if (_seekPreview != null) v.seekTo(_seekPreview!);
+            setState(() => _seekPreview = null);
+            _draggingSeek = false;
+            _clearHint();
+          },
+          onVerticalDragUpdate: (d) {
+            final dy = -d.delta.dy / 200; // 上滑增大
+            if (d.localPosition.dx < width / 2) {
+              setState(() =>
+                  _brightness = (_brightness + dy).clamp(0.2, 1.0));
+              _hint('亮度 ${(_brightness * 100).round()}%');
+            } else {
+              setState(() => _volume = (_volume + dy).clamp(0.0, 1.0));
+              v.setVolume(_volume);
+              _hint('音量 ${(_volume * 100).round()}%');
+            }
+          },
+          onVerticalDragEnd: (_) => _clearHint(),
+          onLongPressStart: (_) {
+            _longPressSpeed = true;
+            v.setPlaybackSpeed(2.0);
+            _hint('2 倍速');
+          },
+          onLongPressEnd: (_) {
+            if (_longPressSpeed) v.setPlaybackSpeed(_speed);
+            _longPressSpeed = false;
+            _clearHint();
+          },
+        ),
+        // 手势提示
+        if (_gestureHint != null)
+          Center(
+            child: IgnorePointer(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(_gestureHint!,
+                    style: const TextStyle(color: Colors.white, fontSize: 16)),
+              ),
+            ),
+          ),
+        if (_switching)
+          const Center(child: CircularProgressIndicator()),
+        // 控制栏
+        if (_showControls) ...[
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Colors.black54, Colors.transparent],
+                ),
+              ),
+              child: Row(
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.arrow_back, color: Colors.white),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                  Expanded(
+                    child: Text(_displayTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white)),
+                  ),
+                  if (_hasContext && widget.lines.length > 1)
+                    PopupMenuButton<int>(
+                      tooltip: '线路',
+                      initialValue: _lineIdx,
+                      onSelected: _switchLine,
+                      itemBuilder: (ctx) => [
+                        for (var i = 0; i < widget.lines.length; i++)
+                          PopupMenuItem(
+                            value: i,
+                            child: Text(
+                                '${i == _lineIdx ? '✓ ' : ''}${widget.lines[i].$1}'),
+                          ),
+                      ],
+                      child: const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8),
+                        child: Text('线路',
+                            style: TextStyle(color: Colors.white)),
                       ),
-                      const SizedBox(width: 8),
+                    ),
+                  if (_qualities.length > 1)
+                    PopupMenuButton<(String, String)>(
+                      tooltip: '清晰度',
+                      onSelected: _switchQuality,
+                      itemBuilder: (ctx) => [
+                        for (final q in _qualities)
+                          PopupMenuItem(
+                            value: q,
+                            child: Text(
+                                '${q.$1 == _qualityLabel ? '✓ ' : ''}${q.$1}'),
+                          ),
+                      ],
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Text(_qualityLabel ?? '清晰度',
+                            style: const TextStyle(color: Colors.white)),
+                      ),
+                    ),
+                  PopupMenuButton<double>(
+                    tooltip: '倍速',
+                    initialValue: _speed,
+                    onSelected: (s) async {
+                      await v.setPlaybackSpeed(s);
+                      if (mounted) setState(() => _speed = s);
+                    },
+                    itemBuilder: (ctx) => [
+                      for (final s in _speeds)
+                        PopupMenuItem(
+                          value: s,
+                          child: Text(
+                              '${s == _speed ? '✓ ' : ''}${_speedLabel(s)}'),
+                        ),
+                    ],
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Text(_speedLabel(_speed),
+                          style: const TextStyle(color: Colors.white)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: Container(
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.bottomCenter,
+                  end: Alignment.topCenter,
+                  colors: [Colors.black54, Colors.transparent],
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      trackHeight: 2,
+                      thumbShape:
+                          const RoundSliderThumbShape(enabledThumbRadius: 6),
+                    ),
+                    child: Slider(
+                      value: dur.inMilliseconds == 0
+                          ? 0
+                          : (pos.inMilliseconds / dur.inMilliseconds)
+                              .clamp(0.0, 1.0),
+                      onChanged: (value) {
+                        setState(() => _seekPreview = Duration(
+                            milliseconds:
+                                (value * dur.inMilliseconds).round()));
+                      },
+                      onChangeEnd: (value) {
+                        v.seekTo(Duration(
+                            milliseconds:
+                                (value * dur.inMilliseconds).round()));
+                        setState(() => _seekPreview = null);
+                        _armHideTimer();
+                      },
+                    ),
+                  ),
+                  Row(
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                            v.value.isPlaying
+                                ? Icons.pause
+                                : Icons.play_arrow,
+                            color: Colors.white),
+                        onPressed: () {
+                          v.value.isPlaying ? v.pause() : v.play();
+                          _armHideTimer();
+                        },
+                      ),
+                      if (_hasNext)
+                        IconButton(
+                          tooltip: '下一集',
+                          icon: const Icon(Icons.skip_next,
+                              color: Colors.white),
+                          onPressed: () =>
+                              _playEpisode(_lineIdx, _epIdx + 1),
+                        ),
                       Text(
-                        _speedLabel(s),
-                        style: s == _speed
-                            ? TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color:
-                                    Theme.of(context).colorScheme.primary,
-                              )
-                            : null,
+                        '${_fmt(pos.inSeconds)} / ${_fmt(dur.inSeconds)}',
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                      const Spacer(),
+                      if (_hasContext)
+                        TextButton(
+                          onPressed: _showEpisodes,
+                          child: const Text('选集',
+                              style: TextStyle(color: Colors.white)),
+                        ),
+                      IconButton(
+                        tooltip: _landscape ? '退出全屏' : '全屏',
+                        icon: Icon(
+                            _landscape
+                                ? Icons.fullscreen_exit
+                                : Icons.fullscreen,
+                            color: Colors.white),
+                        onPressed: _toggleFullscreen,
                       ),
                     ],
                   ),
-                ),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Center(
-                child: Text(
-                  _speedLabel(_speed),
-                  style: const TextStyle(
-                      fontSize: 16, fontWeight: FontWeight.w600),
-                ),
+                ],
               ),
             ),
           ),
         ],
-      ),
-      body: Center(
-        child: _error != null
-            ? Padding(
-                padding: const EdgeInsets.all(24),
-                child: Text(_error!, textAlign: TextAlign.center),
-              )
-            : _chewie == null
-                ? const CircularProgressIndicator()
-                : AspectRatio(
-                    aspectRatio: _video!.value.aspectRatio == 0
-                        ? 16 / 9
-                        : _video!.value.aspectRatio,
-                    child: Chewie(controller: _chewie!),
-                  ),
-      ),
+      ],
     );
   }
 }

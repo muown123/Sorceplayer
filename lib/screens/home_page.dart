@@ -6,10 +6,14 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
+import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
+import 'detail_page.dart';
 import 'live_page.dart';
+import 'settings_page.dart';
 import 'player_page.dart';
+import 'search_page.dart';
 import 'site_page.dart';
 
 /// 首页：订阅管理（JSON 订阅 + 直播源），空壳不内置任何源。
@@ -24,6 +28,7 @@ class _HomePageState extends State<HomePage> {
   List<Subscription> _subs = [];
   List<Subscription> _lives = [];
   List<WatchHistory> _history = [];
+  List<Favorite> _favorites = [];
   bool _loading = true;
 
   @override
@@ -36,11 +41,13 @@ class _HomePageState extends State<HomePage> {
     final subs = await Store.loadSubscriptions();
     final lives = await Store.loadLiveSources();
     final history = await Store.loadHistory();
+    final favorites = await Store.loadFavorites();
     if (!mounted) return;
     setState(() {
       _subs = subs;
       _lives = lives;
       _history = history;
+      _favorites = favorites;
       _loading = false;
     });
   }
@@ -139,6 +146,7 @@ class _HomePageState extends State<HomePage> {
       final overwrite = await _askDuplicate(_subs[idx]);
       if (overwrite != true) return;
       // 覆盖：更新已有条目的名称/链接并重新打开刷新。
+      sub = sub.copyWith(pinned: _subs[idx].pinned, enabled: _subs[idx].enabled);
       setState(() => _subs = [..._subs]..[idx] = sub);
       await Store.saveSubscriptions(_subs);
       await _openSubscription(sub);
@@ -189,7 +197,8 @@ class _HomePageState extends State<HomePage> {
     if (idx >= 0) {
       final overwrite = await _askDuplicate(_subs[idx]);
       if (overwrite != true) return;
-      setState(() => _subs = [..._subs]..[idx] = sub);
+      setState(() => _subs = [..._subs]
+        ..[idx] = sub.copyWith(pinned: _subs[idx].pinned, enabled: _subs[idx].enabled));
     } else {
       setState(() => _subs = [..._subs, sub]);
     }
@@ -256,6 +265,7 @@ class _HomePageState extends State<HomePage> {
     if (idx >= 0) {
       final overwrite = await _askDuplicate(_lives[idx]);
       if (overwrite != true) return;
+      live = live.copyWith(pinned: _lives[idx].pinned, enabled: _lives[idx].enabled);
       setState(() => _lives = [..._lives]..[idx] = live);
       await Store.saveLiveSources(_lives);
       if (!mounted) return;
@@ -298,6 +308,63 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// 显示顺序：置顶在前，其余保持手动排序；禁用不改变顺序只灰显。
+  List<int> _order(List<Subscription> list) {
+    final idx = List.generate(list.length, (i) => i);
+    idx.sort((a, b) {
+      final pa = list[a].pinned ? 0 : 1;
+      final pb = list[b].pinned ? 0 : 1;
+      return pa != pb ? pa - pb : a - b;
+    });
+    return idx;
+  }
+
+  /// 源管理菜单动作：置顶/上移/下移/启用禁用，作用于订阅或直播源列表。
+  Future<void> _manageSource(
+      List<Subscription> list, int i, String action, bool isLive) async {
+    final next = [...list];
+    switch (action) {
+      case 'pin':
+        next[i] = next[i].copyWith(pinned: !next[i].pinned);
+      case 'toggle':
+        next[i] = next[i].copyWith(enabled: !next[i].enabled);
+      case 'up':
+        if (i == 0) return;
+        next.insert(i - 1, next.removeAt(i));
+      case 'down':
+        if (i >= next.length - 1) return;
+        next.insert(i + 1, next.removeAt(i));
+      default:
+        return;
+    }
+    setState(() {
+      if (isLive) {
+        _lives = next;
+      } else {
+        _subs = next;
+      }
+    });
+    if (isLive) {
+      await Store.saveLiveSources(next);
+    } else {
+      await Store.saveSubscriptions(next);
+    }
+  }
+
+  List<PopupMenuEntry<String>> _manageItems(Subscription sub) => [
+        PopupMenuItem(
+            value: 'pin', child: Text(sub.pinned ? '取消置顶' : '置顶')),
+        const PopupMenuItem(value: 'up', child: Text('上移')),
+        const PopupMenuItem(value: 'down', child: Text('下移')),
+        PopupMenuItem(
+            value: 'toggle', child: Text(sub.enabled ? '禁用' : '启用')),
+      ];
+
+  void _disabledToast() {
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('该源已禁用，在右侧菜单里启用')));
+  }
+
   /// 长按订阅/直播源条目：复制链接到剪贴板。
   Future<void> _copyLink(Subscription sub) async {
     await Clipboard.setData(ClipboardData(text: sub.url));
@@ -334,7 +401,29 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Sorce')),
+      appBar: AppBar(
+        title: const Text('Sorce'),
+        actions: [
+          IconButton(
+            tooltip: '聚合搜索',
+            icon: const Icon(Icons.search),
+            onPressed: () async {
+              await Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const SearchPage()));
+              await _load();
+            },
+          ),
+          IconButton(
+            tooltip: '设置',
+            icon: const Icon(Icons.settings_outlined),
+            onPressed: () async {
+              await Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const SettingsPage()));
+              await _load();
+            },
+          ),
+        ],
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
@@ -398,6 +487,54 @@ class _HomePageState extends State<HomePage> {
                     ),
                   const SizedBox(height: 24),
                 ],
+                if (_favorites.isNotEmpty) ...[
+                  Text('收藏/追剧',
+                      style: Theme.of(context).textTheme.titleLarge),
+                  const SizedBox(height: 8),
+                  for (final f in _favorites)
+                    Card(
+                      child: ListTile(
+                        leading: f.pic.isEmpty
+                            ? const Icon(Icons.star, color: Colors.amber)
+                            : ClipRRect(
+                                borderRadius: BorderRadius.circular(4),
+                                child: Image.network(f.pic,
+                                    width: 40,
+                                    height: 56,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, __, ___) => const Icon(
+                                        Icons.star,
+                                        color: Colors.amber)),
+                              ),
+                        title: Text(f.name,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                            [f.site.name, if (f.remarks.isNotEmpty) f.remarks]
+                                .join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        trailing: IconButton(
+                          tooltip: '取消收藏',
+                          icon: const Icon(Icons.star, color: Colors.amber),
+                          onPressed: () async {
+                            await Store.removeFavorite(f.key);
+                            await _load();
+                          },
+                        ),
+                        onTap: () async {
+                          await Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) =>
+                                  DetailPage(site: f.site, vod: f.toVod()),
+                            ),
+                          );
+                          await _load();
+                        },
+                      ),
+                    ),
+                  const SizedBox(height: 24),
+                ],
                 Row(
                   children: [
                     Text('JSON 订阅',
@@ -413,13 +550,22 @@ class _HomePageState extends State<HomePage> {
                     padding: EdgeInsets.symmetric(vertical: 16),
                     child: Text('暂无订阅，点右上角 + 添加订阅链接，或导入 py 文件'),
                   ),
-                for (var i = 0; i < _subs.length; i++)
+                for (final i in _order(_subs))
                   Card(
                     child: ListTile(
-                      leading: const Icon(Icons.rss_feed),
+                      leading: Icon(
+                          _subs[i].pinned
+                              ? Icons.push_pin
+                              : Icons.rss_feed,
+                          color: _subs[i].enabled ? null : Colors.grey),
                       title: Text(_subs[i].name,
                           maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(_subs[i].url.startsWith('file://') ? '本地 py 文件' : _subs[i].url,
+                      subtitle: Text(
+                          !_subs[i].enabled
+                              ? '已禁用'
+                              : (_subs[i].url.startsWith('file://')
+                                  ? '本地 py 文件'
+                                  : _subs[i].url),
                           maxLines: 1, overflow: TextOverflow.ellipsis),
                       trailing: PopupMenuButton<String>(
                         icon: const Icon(Icons.more_vert),
@@ -431,15 +577,23 @@ class _HomePageState extends State<HomePage> {
                           } else if (v == 'delete') {
                             setState(() => _subs = [..._subs]..removeAt(i));
                             await Store.saveSubscriptions(_subs);
+                          } else {
+                            await _manageSource(_subs, i, v, false);
                           }
                         },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: 'copy', child: Text('复制链接')),
-                          PopupMenuItem(value: 'refresh', child: Text('刷新订阅')),
-                          PopupMenuItem(value: 'delete', child: Text('删除')),
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(
+                              value: 'copy', child: Text('复制链接')),
+                          const PopupMenuItem(
+                              value: 'refresh', child: Text('刷新订阅')),
+                          ..._manageItems(_subs[i]),
+                          const PopupMenuItem(
+                              value: 'delete', child: Text('删除')),
                         ],
                       ),
-                      onTap: () => _openSubscription(_subs[i]),
+                      onTap: () => _subs[i].enabled
+                          ? _openSubscription(_subs[i])
+                          : _disabledToast(),
                       onLongPress: () => _copyLink(_subs[i]),
                     ),
                   ),
@@ -458,13 +612,17 @@ class _HomePageState extends State<HomePage> {
                     padding: EdgeInsets.symmetric(vertical: 16),
                     child: Text('暂无直播源，点右上角 + 添加 M3U / TXT 链接'),
                   ),
-                for (var i = 0; i < _lives.length; i++)
+                for (final i in _order(_lives))
                   Card(
                     child: ListTile(
-                      leading: const Icon(Icons.live_tv),
+                      leading: Icon(
+                          _lives[i].pinned
+                              ? Icons.push_pin
+                              : Icons.live_tv,
+                          color: _lives[i].enabled ? null : Colors.grey),
                       title: Text(_lives[i].name,
                           maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(_lives[i].url,
+                      subtitle: Text(_lives[i].enabled ? _lives[i].url : '已禁用',
                           maxLines: 1, overflow: TextOverflow.ellipsis),
                       trailing: PopupMenuButton<String>(
                         icon: const Icon(Icons.more_vert),
@@ -474,18 +632,26 @@ class _HomePageState extends State<HomePage> {
                           } else if (v == 'delete') {
                             setState(() => _lives = [..._lives]..removeAt(i));
                             await Store.saveLiveSources(_lives);
+                          } else {
+                            await _manageSource(_lives, i, v, true);
                           }
                         },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(value: 'copy', child: Text('复制链接')),
-                          PopupMenuItem(value: 'delete', child: Text('删除')),
+                        itemBuilder: (_) => [
+                          const PopupMenuItem(
+                              value: 'copy', child: Text('复制链接')),
+                          ..._manageItems(_lives[i]),
+                          const PopupMenuItem(
+                              value: 'delete', child: Text('删除')),
                         ],
                       ),
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                            builder: (_) => LivePage(source: _lives[i])),
-                      ),
+                      onTap: () => _lives[i].enabled
+                          ? Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) =>
+                                      LivePage(source: _lives[i])),
+                            )
+                          : _disabledToast(),
                       onLongPress: () => _copyLink(_lives[i]),
                     ),
                   ),
@@ -503,31 +669,205 @@ String _spiderLabel(Site site) {
   return '爬虫源';
 }
 
-class _SiteListPage extends StatelessWidget {
+class _SiteListPage extends StatefulWidget {
   final Subscription sub;
   final List<Site> sites;
   const _SiteListPage({required this.sub, required this.sites});
 
   @override
+  State<_SiteListPage> createState() => _SiteListPageState();
+}
+
+class _CheckResult {
+  final bool ok;
+  final String msg;
+  const _CheckResult(this.ok, this.msg);
+}
+
+class _SiteListPageState extends State<_SiteListPage> {
+  final Map<int, _CheckResult> _results = {};
+  Map<String, ({bool pinned, bool enabled})> _prefs = {};
+
+  ({bool pinned, bool enabled}) _pref(Site site) =>
+      _prefs[Store.sitePrefKey(widget.sub.url, site)] ??
+      (pinned: false, enabled: true);
+
+  /// 显示顺序：置顶在前、禁用沉底，其余保持订阅原序。
+  List<int> get _order {
+    final idx = List.generate(widget.sites.length, (i) => i);
+    int rank(int i) {
+      final p = _pref(widget.sites[i]);
+      return !p.enabled ? 2 : (p.pinned ? 0 : 1);
+    }
+
+    idx.sort((a, b) {
+      final d = rank(a) - rank(b);
+      return d != 0 ? d : a - b;
+    });
+    return idx;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    Store.loadSitePrefs().then((v) {
+      if (mounted) setState(() => _prefs = v);
+    });
+  }
+
+  Future<void> _togglePref(Site site, String action) async {
+    final cur = _pref(site);
+    final next = action == 'pin'
+        ? (pinned: !cur.pinned, enabled: cur.enabled)
+        : (pinned: cur.pinned, enabled: !cur.enabled);
+    final key = Store.sitePrefKey(widget.sub.url, site);
+    setState(() => _prefs = {..._prefs, key: next});
+    await Store.saveSitePref(key, next);
+  }
+  bool _checking = false;
+  bool _cancel = false;
+  int _done = 0;
+
+  Future<void> _checkAll() async {
+    setState(() {
+      _checking = true;
+      _cancel = false;
+      _done = 0;
+      _results.clear();
+    });
+    for (var i = 0; i < widget.sites.length; i++) {
+      if (_cancel || !mounted) break;
+      final site = widget.sites[i];
+      if (!_pref(site).enabled) {
+        _results[i] = const _CheckResult(false, '已禁用 · 跳过检测');
+        if (!mounted) return;
+        setState(() => _done = i + 1);
+        continue;
+      }
+      final sw = Stopwatch()..start();
+      try {
+        final spider = spiderFor(site);
+        final (cats, vods) = spider != null
+            ? await spider.home().timeout(const Duration(seconds: 20))
+            : await TvBox.home(site).timeout(const Duration(seconds: 20));
+        sw.stop();
+        final ok = cats.isNotEmpty || vods.isNotEmpty;
+        _results[i] = _CheckResult(
+            ok, ok ? '可用 · ${sw.elapsedMilliseconds}ms' : '失效 · 无内容');
+      } catch (e) {
+        sw.stop();
+        var msg = '$e'.replaceAll('Exception: ', '');
+        if (msg.length > 60) msg = '${msg.substring(0, 60)}…';
+        _results[i] = _CheckResult(false, '失效 · $msg');
+      }
+      if (!mounted) return;
+      setState(() => _done = i + 1);
+    }
+    if (!mounted) return;
+    setState(() => _checking = false);
+    final okCount = _results.values.where((r) => r.ok).length;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(_cancel
+            ? '检测已取消：已测 $_done/${widget.sites.length}，可用 $okCount'
+            : '检测完成：可用 $okCount / ${widget.sites.length}')));
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final sites = widget.sites;
     return Scaffold(
-      appBar: AppBar(title: Text(sub.name)),
-      body: ListView.builder(
-        itemCount: sites.length,
-        itemBuilder: (ctx, i) {
-          final site = sites[i];
-          return ListTile(
-            leading: const Icon(Icons.movie_outlined),
-            title: Text(site.name),
-            subtitle: Text(
-                site.type == 7 ? 'iDuanju 插件源' : (site.type == 3 ? _spiderLabel(site) : 'CMS 源')),
-            trailing: const Icon(Icons.chevron_right),
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => SitePage(site: site)),
+      appBar: AppBar(
+        title: Text(widget.sub.name),
+        actions: [
+          if (_checking)
+            TextButton(
+              onPressed: () => setState(() => _cancel = true),
+              child: const Text('取消检测'),
+            )
+          else
+            TextButton.icon(
+              onPressed: _checkAll,
+              icon: const Icon(Icons.fact_check_outlined),
+              label: const Text('检测'),
             ),
-          );
-        },
+        ],
+      ),
+      body: Column(
+        children: [
+          if (_checking || _results.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LinearProgressIndicator(
+                      value: sites.isEmpty ? null : _done / sites.length),
+                  const SizedBox(height: 6),
+                  Text(_checking
+                      ? '检测中 $_done/${sites.length}…'
+                      : '可用 ${_results.values.where((r) => r.ok).length} · 失效 ${_results.values.where((r) => !r.ok).length} / 共 ${sites.length}'),
+                ],
+              ),
+            ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: sites.length,
+              itemBuilder: (ctx, pos) {
+                final i = _order[pos];
+                final site = sites[i];
+                final pref = _pref(site);
+                final r = _results[i];
+                return ListTile(
+                  leading: Icon(
+                    r != null
+                        ? (r.ok ? Icons.check_circle : Icons.cancel)
+                        : (pref.pinned
+                            ? Icons.push_pin
+                            : Icons.movie_outlined),
+                    color: r != null
+                        ? (r.ok ? Colors.green : Colors.red)
+                        : (pref.enabled ? null : Colors.grey),
+                  ),
+                  title: Text(site.name),
+                  subtitle: Text(r?.msg ??
+                      (!pref.enabled
+                          ? '已禁用'
+                          : (site.type == 7
+                          ? 'iDuanju 插件源'
+                          : (site.type == 3
+                              ? _spiderLabel(site)
+                              : 'CMS 源')))),
+                  trailing: _checking && r == null && i == _done
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2))
+                      : PopupMenuButton<String>(
+                          icon: const Icon(Icons.more_vert),
+                          onSelected: (v) => _togglePref(site, v),
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                                value: 'pin',
+                                child: Text(pref.pinned ? '取消置顶' : '置顶')),
+                            PopupMenuItem(
+                                value: 'toggle',
+                                child: Text(pref.enabled ? '禁用' : '启用')),
+                          ],
+                        ),
+                  onTap: () => pref.enabled
+                      ? Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => SitePage(site: site)),
+                        )
+                      : ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                              content: Text('该站点已禁用，在右侧菜单里启用'))),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/source_router.dart';
 import '../services/spider.dart';
+import '../services/store.dart';
 import '../services/tvbox.dart';
 import 'detail_page.dart';
 
@@ -96,27 +97,69 @@ class _SitePageState extends State<SitePage> {
   }
 
   Future<void> _search() async {
+    final history = await Store.loadSearchHistory();
+    if (!mounted) return;
     final controller = TextEditingController();
     final keyword = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('搜索'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: '输入片名'),
-          onSubmitted: (v) => Navigator.pop(ctx, v),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: const Text('搜索'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: controller,
+                autofocus: true,
+                decoration: const InputDecoration(hintText: '输入片名'),
+                onSubmitted: (v) => Navigator.pop(ctx, v),
+              ),
+              if (history.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Text('搜索历史'),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: () async {
+                        await Store.clearSearchHistory();
+                        setDlg(() => history.clear());
+                      },
+                      child: const Text('清空'),
+                    ),
+                  ],
+                ),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    for (final k in history)
+                      InputChip(
+                        label: Text(k),
+                        onPressed: () => Navigator.pop(ctx, k),
+                        onDeleted: () async {
+                          await Store.removeSearchHistory(k);
+                          setDlg(() => history.remove(k));
+                        },
+                      ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, controller.text),
+                child: const Text('搜索')),
+          ],
         ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, controller.text),
-              child: const Text('搜索')),
-        ],
       ),
     );
     if (keyword == null || keyword.trim().isEmpty) return;
+    await Store.addSearchHistory(keyword);
     setState(() {
       _loading = true;
       _error = null;
@@ -210,6 +253,24 @@ class _SitePageState extends State<SitePage> {
                               itemBuilder: (ctx, i) {
                                 final vod = _vods[i];
                                 return InkWell(
+                                  onLongPress: () async {
+                                    final now = await Store.toggleFavorite(
+                                        Favorite(
+                                      site: widget.site,
+                                      vodId: vod.id,
+                                      name: vod.name,
+                                      pic: vod.pic,
+                                      remarks: vod.remarks,
+                                      addedAtMs: DateTime.now()
+                                          .millisecondsSinceEpoch,
+                                    ));
+                                    if (!context.mounted) return;
+                                    ScaffoldMessenger.of(context)
+                                        .showSnackBar(SnackBar(
+                                            content: Text(now
+                                                ? '已收藏「${vod.name}」'
+                                                : '已取消收藏')));
+                                  },
                                   onTap: () => Navigator.push(
                                     context,
                                     MaterialPageRoute(

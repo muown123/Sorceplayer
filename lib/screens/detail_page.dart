@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../services/source_router.dart';
+import '../services/store.dart';
 import '../services/tvbox.dart';
 import 'player_page.dart';
 
@@ -19,11 +20,24 @@ class _DetailPageState extends State<DetailPage> {
   Vod? _detail;
   bool _loading = true;
   String? _error;
+  bool _fav = false;
+
+  Favorite get _favorite => Favorite(
+        site: widget.site,
+        vodId: widget.vod.id,
+        name: (_detail ?? widget.vod).name,
+        pic: (_detail ?? widget.vod).pic,
+        remarks: (_detail ?? widget.vod).remarks,
+        addedAtMs: DateTime.now().millisecondsSinceEpoch,
+      );
 
   @override
   void initState() {
     super.initState();
     _load();
+    Store.isFavorite(_favorite.key).then((v) {
+      if (mounted) setState(() => _fav = v);
+    });
   }
 
   Future<void> _load() async {
@@ -50,10 +64,11 @@ class _DetailPageState extends State<DetailPage> {
   bool _isDirect(String url) =>
       url.contains('.m3u8') || url.contains('.mp4') || url.contains('.flv');
 
-  Future<void> _play(String line, String epName, String url) async {
+  /// 解析一集的播放地址（爬虫源先经 spider.play，直链直接用）。
+  /// 失败返回 null 并 toast 原因；播放页切集/切线路也走这里。
+  Future<({String url, Map<String, String> headers})?> _resolve(
+      String line, String epName, String url) async {
     var headers = <String, String>{};
-    // 爬虫源（HG/WeBox/drpy/py）的选集地址多为 id 或待解析链接，
-    // 先经 spider.play 解析；已是直链则直接播。
     final spider = spiderFor(widget.site);
     if (spider != null && !_isDirect(url)) {
       try {
@@ -66,32 +81,47 @@ class _DetailPageState extends State<DetailPage> {
               const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
             );
           }
-          return;
+          return null;
         }
       } catch (e) {
         if (mounted) {
           ScaffoldMessenger.of(context)
               .showSnackBar(SnackBar(content: Text('获取播放地址失败：$e')));
         }
-        return;
+        return null;
       }
     }
     if (!_isDirect(url)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
-      );
-      return;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
+        );
+      }
+      return null;
     }
-    if (!mounted) return;
+    return (url: url, headers: headers);
+  }
+
+  Future<void> _play(int lineIdx, int epIdx) async {
+    final lines = (_detail ?? widget.vod).episodes;
+    final (line, eps) = lines[lineIdx];
+    final (epName, rawUrl) = eps[epIdx];
+    final r = await _resolve(line, epName, rawUrl);
+    if (r == null || !mounted) return;
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) => PlayerPage(
           title: widget.vod.name,
           episode: epName,
-          url: url,
+          url: r.url,
           pic: widget.vod.pic,
-          headers: headers,
+          headers: r.headers,
+          // 播放上下文：选集抽屉/下一集/切线路靠它
+          lines: lines,
+          lineIndex: lineIdx,
+          episodeIndex: epIdx,
+          resolver: _resolve,
         ),
       ),
     );
@@ -101,7 +131,23 @@ class _DetailPageState extends State<DetailPage> {
   Widget build(BuildContext context) {
     final vod = _detail ?? widget.vod;
     return Scaffold(
-      appBar: AppBar(title: Text(vod.name)),
+      appBar: AppBar(
+        title: Text(vod.name),
+        actions: [
+          IconButton(
+            tooltip: _fav ? '取消收藏' : '收藏/追剧',
+            icon: Icon(_fav ? Icons.star : Icons.star_border,
+                color: _fav ? Colors.amber : null),
+            onPressed: () async {
+              final now = await Store.toggleFavorite(_favorite);
+              if (!mounted) return;
+              setState(() => _fav = now);
+              ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(now ? '已收藏' : '已取消收藏')));
+            },
+          ),
+        ],
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
@@ -143,18 +189,18 @@ class _DetailPageState extends State<DetailPage> {
                   Text(vod.content!.replaceAll(RegExp(r'<[^>]+>'), '')),
                 ],
                 const SizedBox(height: 20),
-                for (final (line, eps) in vod.episodes) ...[
-                  Text(line,
+                for (var li = 0; li < vod.episodes.length; li++) ...[
+                  Text(vod.episodes[li].$1,
                       style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      for (final (epName, url) in eps)
+                      for (var ei = 0; ei < vod.episodes[li].$2.length; ei++)
                         OutlinedButton(
-                          onPressed: () => _play(line, epName, url),
-                          child: Text(epName),
+                          onPressed: () => _play(li, ei),
+                          child: Text(vod.episodes[li].$2[ei].$1),
                         ),
                     ],
                   ),
