@@ -23,6 +23,7 @@ class ShellPage extends StatefulWidget {
 class _ShellPageState extends State<ShellPage> {
   int _index = 2; // 默认点播源，保持老习惯
   int _moreTick = 0;
+  bool _barCollapsed = false; // 滑动时收起底栏（仿映匣）
 
   static const _tabs = [
     (Icons.play_circle_fill, '现在观看'),
@@ -35,7 +36,20 @@ class _ShellPageState extends State<ShellPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: IndexedStack(
+      body: NotificationListener<ScrollNotification>(
+        onNotification: (n) {
+          if (n.metrics.axis == Axis.vertical &&
+              n is ScrollUpdateNotification) {
+            final d = n.scrollDelta ?? 0;
+            if (d > 6 && n.metrics.pixels > 80 && !_barCollapsed) {
+              setState(() => _barCollapsed = true);
+            } else if ((d < -6 || n.metrics.pixels <= 0) && _barCollapsed) {
+              setState(() => _barCollapsed = false);
+            }
+          }
+          return false;
+        },
+        child: IndexedStack(
         index: _index,
         children: [
           const _NowWatchingPage(),
@@ -44,9 +58,30 @@ class _ShellPageState extends State<ShellPage> {
           const SearchPage(),
           _MorePage(key: ValueKey(_moreTick)),
         ],
+        ),
       ),
       bottomNavigationBar: SafeArea(
-        child: Container(
+        child: _barCollapsed
+            ? Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 0, 10),
+                  child: GestureDetector(
+                    onTap: () => setState(() => _barCollapsed = false),
+                    child: Container(
+                      width: 56,
+                      height: 56,
+                      decoration: const BoxDecoration(
+                        color: Color(0xFF2A2A2E),
+                        shape: BoxShape.circle,
+                      ),
+                      child: const Icon(Icons.grid_view_rounded,
+                          color: Colors.white),
+                    ),
+                  ),
+                ),
+              )
+            : Container(
           margin: const EdgeInsets.fromLTRB(14, 6, 14, 10),
           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
           decoration: BoxDecoration(
@@ -60,6 +95,7 @@ class _ShellPageState extends State<ShellPage> {
                 Expanded(
                   child: GestureDetector(
                     onTap: () => setState(() {
+                      _barCollapsed = false;
                       _index = i;
                       if (i == 4) _moreTick++; // 更多页计数刷新
                     }),
@@ -199,7 +235,10 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
               ? const Center(
                   child: Text('还没有观看记录\n去点播源找一部开始看吧',
                       textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.white54)))
+                      style: TextStyle(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)))
               : RefreshIndicator(
                   onRefresh: _load,
                   child: GridView.builder(
@@ -232,8 +271,11 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
                                     : '${h.episode} · 继续观看',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontSize: 12, color: Colors.white54)),
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant)),
                           ],
                         ),
                       );
@@ -383,8 +425,11 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                           Text(f.remarks,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  fontSize: 12, color: Colors.white54)),
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
                         ],
                       ),
                     );
@@ -397,7 +442,10 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                 padding: EdgeInsets.all(40),
                 child: Text('看过的和收藏的会出现在这里',
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white54)),
+                    style: TextStyle(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)),
               ),
             const SizedBox(height: 24),
           ],
@@ -471,12 +519,14 @@ class _MorePageState extends State<_MorePage> {
                 if (count != null)
                   Text(count,
                       style: const TextStyle(
-                          fontSize: 30, fontWeight: FontWeight.w600)),
+                          fontSize: 30,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white)),
                 if (trailing != null) trailing,
               ],
             ),
             const Spacer(),
-            Text(label, style: const TextStyle(fontSize: 19)),
+            Text(label, style: const TextStyle(fontSize: 19, color: Colors.white)),
           ],
         ),
       ),
@@ -594,7 +644,7 @@ class _PlaceholderPage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: Text(title)),
       body: Center(
-          child: Text(message, style: const TextStyle(color: Colors.white54))),
+          child: Text(message, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant))),
     );
   }
 }
@@ -626,7 +676,10 @@ class _LiveListPageState extends State<_LiveListPage> {
           ? const Center(
               child: Text('还没有直播源\n在点播源页添加 M3U / TXT 直播源',
                   textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white54)))
+                  style: TextStyle(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)))
           : ListView.builder(
               padding: const EdgeInsets.all(16),
               itemCount: _lives.length,
@@ -731,14 +784,17 @@ class _HistoryPageState extends State<_HistoryPage> {
             child: Align(
               alignment: Alignment.centerLeft,
               child: Text('${list.length} 部影片',
-                  style: const TextStyle(color: Colors.white54)),
+                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
             ),
           ),
           Expanded(
             child: list.isEmpty
                 ? const Center(
                     child: Text('暂无记录',
-                        style: TextStyle(color: Colors.white54)))
+                        style: TextStyle(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)))
                 : GridView.builder(
                     padding: const EdgeInsets.all(16),
                     gridDelegate:
@@ -770,12 +826,18 @@ class _HistoryPageState extends State<_HistoryPage> {
                             Text(h.episode,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontSize: 12, color: Colors.white54)),
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant)),
                             Text(
                                 '从 ${_fmt(h.positionSec)} 继续',
-                                style: const TextStyle(
-                                    fontSize: 12, color: Colors.white38)),
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant)),
                           ],
                         ),
                       );
@@ -841,7 +903,10 @@ class _FavoritesPageState extends State<_FavoritesPage> {
             child: list.isEmpty
                 ? const Center(
                     child: Text('暂无收藏',
-                        style: TextStyle(color: Colors.white54)))
+                        style: TextStyle(
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)))
                 : GridView.builder(
                     padding: const EdgeInsets.all(16),
                     gridDelegate:
@@ -874,8 +939,11 @@ class _FavoritesPageState extends State<_FavoritesPage> {
                             Text(f.remarks,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontSize: 12, color: Colors.white54)),
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant)),
                           ],
                         ),
                       );

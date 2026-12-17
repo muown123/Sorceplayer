@@ -8,9 +8,11 @@ import 'package:path_provider/path_provider.dart';
 import '../models/models.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
+import '../services/media_sources.dart';
 import '../services/tvbox.dart';
 import 'detail_page.dart';
 import 'live_page.dart';
+import 'media_pages.dart';
 import 'settings_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
@@ -42,6 +44,7 @@ class _HomePageState extends State<HomePage> {
     final lives = await Store.loadLiveSources();
     final history = await Store.loadHistory();
     final favorites = await Store.loadFavorites();
+    await _loadExtra();
     if (!mounted) return;
     setState(() {
       _subs = subs;
@@ -177,6 +180,12 @@ class _HomePageState extends State<HomePage> {
               onTap: () => Navigator.pop(ctx, 'pyfile'),
             ),
             ListTile(
+              leading: const Icon(Icons.sensors),
+              title: const Text('添加直播源'),
+              subtitle: const Text('M3U / TXT 链接'),
+              onTap: () => Navigator.pop(ctx, 'live'),
+            ),
+            ListTile(
               leading: const Icon(Icons.code),
               title: const Text('py 文件链接'),
               subtitle: const Text('链接以 .py 结尾可直接添加，无需订阅'),
@@ -189,6 +198,7 @@ class _HomePageState extends State<HomePage> {
     if (v == 'sub') await _addSubscription();
     if (v == 'pyfile') await _importPyFile();
     if (v == 'pylink') await _addPyLink();
+    if (v == 'live') await _addLive();
   }
 
   Future<void> _saveSub(Subscription sub) async {
@@ -287,6 +297,7 @@ class _HomePageState extends State<HomePage> {
     );
     try {
       final sites = await TvBox.fetchSites(sub.url);
+      await _saveCount(sub.url, sites.length);
       if (!mounted) return;
       Navigator.pop(context);
       if (sites.isEmpty) {
@@ -398,267 +409,704 @@ class _HomePageState extends State<HomePage> {
     await _load();
   }
 
+  // ---- 映匣式点播源页 ----
+  String _query = '';
+  String _filter = '全部';
+  bool _showDisabled = true;
+  Map<String, int> _siteCounts = {};
+  final Map<MediaKind, List<MediaSourceEntry>> _media = {};
+
+  int get _siteTotal =>
+      _siteCounts.values.fold(0, (a, b) => a + b);
+  int get _mediaTotal =>
+      _media.values.fold(0, (a, l) => a + l.length);
+
+  Future<void> _loadExtra() async {
+    final counts = await Store.loadJsonList('sub_site_counts');
+    _siteCounts = {
+      for (final c in counts) '${c['url']}': (c['count'] as num?)?.toInt() ?? 0
+    };
+    for (final kind in MediaKind.values) {
+      _media[kind] = await MediaSources.load(kind);
+    }
+  }
+
+  Future<void> _saveCount(String url, int count) async {
+    _siteCounts[url] = count;
+    await Store.saveJsonList('sub_site_counts', [
+      for (final e in _siteCounts.entries) {'url': e.key, 'count': e.value}
+    ]);
+  }
+
+  Future<void> _refreshAll() async {
+    var ok = 0;
+    for (final sub in _subs.where((s) => s.enabled)) {
+      try {
+        final sites = await TvBox.fetchSites(sub.url);
+        await _saveCount(sub.url, sites.length);
+        ok++;
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() {});
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('全部更新完成：$ok/${_subs.length} 个订阅可用')));
+  }
+
+  void _soon(String what) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(what),
+        content: const Text('这个功能还没接入，后续版本加上。'),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('知道了')),
+        ],
+      ),
+    );
+  }
+
+  Widget _statCell(IconData icon, Color color, String count, String label,
+      String filter) {
+    return GestureDetector(
+      onTap: () => setState(() => _filter = filter),
+      child: Row(
+        children: [
+          Icon(icon, color: color, size: 30),
+          const SizedBox(width: 10),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(count,
+                  style: const TextStyle(
+                      fontSize: 24, fontWeight: FontWeight.w600)),
+              Text('$label >',
+                  style: TextStyle(
+                      color:
+                          Theme.of(context).colorScheme.onSurfaceVariant)),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _sectionHead(String title, {String? action, VoidCallback? onAction}) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(2, 24, 2, 10),
+      child: Row(
+        children: [
+          Text(title,
+              style:
+                  const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+          const Spacer(),
+          if (action != null)
+            TextButton(onPressed: onAction, child: Text(action)),
+        ],
+      ),
+    );
+  }
+
+  Widget _rowCard({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    String? trailing,
+    bool dim = false,
+    VoidCallback? onTap,
+    VoidCallback? onLongPress,
+    Widget? menu,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: ListTile(
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        leading: Icon(icon, color: dim ? cs.onSurfaceVariant : iconColor,
+            size: 32),
+        title: Text(title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: dim ? cs.onSurfaceVariant : null)),
+        subtitle: Text(subtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(color: cs.onSurfaceVariant)),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (trailing != null) ...[
+              Container(
+                width: 8,
+                height: 8,
+                decoration: const BoxDecoration(
+                    color: Colors.green, shape: BoxShape.circle),
+              ),
+              const SizedBox(width: 6),
+              Text(trailing,
+                  style: TextStyle(color: cs.onSurfaceVariant)),
+              const SizedBox(width: 4),
+            ],
+            if (menu != null) menu,
+            Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
+          ],
+        ),
+        onTap: onTap,
+        onLongPress: onLongPress,
+      ),
+    );
+  }
+
+  Widget _gridCard(IconData icon, Color color, String title, String subtitle,
+      VoidCallback onTap) {
+    final cs = Theme.of(context).colorScheme;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(20),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: color, size: 30),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(title,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
+                  Text(subtitle,
+                      style: TextStyle(color: cs.onSurfaceVariant)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _grid(List<Widget> cards) {
+    return GridView.count(
+      crossAxisCount: 2,
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      mainAxisSpacing: 10,
+      crossAxisSpacing: 10,
+      childAspectRatio: 2.1,
+      children: cards,
+    );
+  }
+
+  String _hostOf(String url) {
+    if (url.startsWith('file://')) return '从文件添加';
+    return Uri.tryParse(url)?.host ?? url;
+  }
+
+  Future<void> _batchPage({required bool delete}) async {
+    final picked = <int>{};
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text(delete ? '移除订阅' : '批量开关订阅'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                for (var i = 0; i < _subs.length; i++)
+                  delete
+                      ? CheckboxListTile(
+                          title: Text(_subs[i].name),
+                          value: picked.contains(i),
+                          onChanged: (v) => setLocal(() =>
+                              v == true ? picked.add(i) : picked.remove(i)),
+                        )
+                      : SwitchListTile(
+                          title: Text(_subs[i].name),
+                          value: _subs[i].enabled,
+                          onChanged: (v) async {
+                            await _manageSource(_subs, i, 'toggle', false);
+                            setLocal(() {});
+                          },
+                        ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('关闭')),
+            if (delete)
+              FilledButton(
+                onPressed: picked.isEmpty
+                    ? null
+                    : () => Navigator.pop(ctx, true),
+                child: Text('移除 ${picked.length} 个'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (delete && result == true && picked.isNotEmpty) {
+      setState(() {
+        _subs = [
+          for (var i = 0; i < _subs.length; i++)
+            if (!picked.contains(i)) _subs[i]
+        ];
+      });
+      await Store.saveSubscriptions(_subs);
+    }
+    await _load();
+  }
+
+  Future<void> _reorderPage() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setLocal) => Scaffold(
+            appBar: AppBar(title: const Text('调整订阅顺序')),
+            body: ReorderableListView(
+              children: [
+                for (var i = 0; i < _subs.length; i++)
+                  ListTile(
+                    key: ValueKey(_subs[i].url),
+                    leading: const Icon(Icons.drag_handle),
+                    title: Text(_subs[i].name),
+                  ),
+              ],
+              onReorder: (oldI, newI) async {
+                if (newI > oldI) newI--;
+                final next = [..._subs];
+                next.insert(newI, next.removeAt(oldI));
+                setState(() => _subs = next);
+                setLocal(() {});
+                await Store.saveSubscriptions(next);
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+    await _load();
+  }
+
+  Future<void> _playLocalFile() async {
+    final result = await FilePicker.platform.pickFiles(type: FileType.video);
+    final f = result?.files.single;
+    if (f == null || f.path == null || !mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          title: f.name,
+          url: Uri.file(f.path!).toString(),
+          record: false,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    bool show(String section) => _filter == '全部' || _filter == section;
+    final subs = [
+      for (final i in _order(_subs))
+        if ((_showDisabled || _subs[i].enabled) &&
+            (_query.isEmpty || _subs[i].name.contains(_query)))
+          i
+    ];
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Sorce'),
+        title: const Text('点播源'),
         actions: [
-          IconButton(
-            tooltip: '聚合搜索',
-            icon: const Icon(Icons.search),
-            onPressed: () async {
-              await Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const SearchPage()));
-              await _load();
-            },
-          ),
-          IconButton(
-            tooltip: '设置',
-            icon: const Icon(Icons.settings_outlined),
-            onPressed: () async {
-              await Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const SettingsPage()));
-              await _load();
-            },
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: IconButton.filledTonal(
+              icon: const Icon(Icons.add),
+              onPressed: _showAddMenu,
+            ),
           ),
         ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
-                if (_history.isNotEmpty) ...[
-                  Row(
-                    children: [
-                      Text('最近观看',
-                          style: Theme.of(context).textTheme.titleLarge),
-                      const Spacer(),
-                      TextButton(
-                        onPressed: () async {
-                          await Store.clearHistory();
-                          await _load();
-                        },
-                        child: const Text('清空'),
-                      ),
-                    ],
-                  ),
-                  for (final h in _history.take(20))
-                    Card(
-                      child: ListTile(
-                        leading: h.pic.isEmpty
-                            ? const Icon(Icons.history)
-                            : ClipRRect(
-                                borderRadius: BorderRadius.circular(4),
-                                child: Image.network(h.pic,
-                                    width: 40,
-                                    height: 56,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, __, ___) =>
-                                        const Icon(Icons.history)),
-                              ),
-                        title: Text(
-                            h.episode.isEmpty
-                                ? h.title
-                                : '${h.title} ${h.episode}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis),
-                        subtitle: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+          : RefreshIndicator(
+              onRefresh: _load,
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(18),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Column(
+                      children: [
+                        Row(
                           children: [
-                            const SizedBox(height: 4),
-                            LinearProgressIndicator(value: h.progress),
-                            const SizedBox(height: 4),
-                            Text(h.durationSec > 0
-                                ? '已看 ${_fmtSec(h.positionSec)} / ${_fmtSec(h.durationSec)}'
-                                : '已看 ${_fmtSec(h.positionSec)}'),
+                            Expanded(
+                                child: _statCell(
+                                    Icons.grid_view_rounded,
+                                    Colors.indigoAccent,
+                                    '${_siteTotal > 0 ? _siteTotal : _subs.length}',
+                                    '点播源',
+                                    '订阅')),
+                            Expanded(
+                                child: _statCell(
+                                    Icons.rss_feed,
+                                    Colors.orange,
+                                    '${_subs.length + _mediaTotal}',
+                                    '订阅',
+                                    '订阅')),
                           ],
                         ),
-                        trailing: IconButton(
-                          icon: const Icon(Icons.delete_outline),
-                          onPressed: () async {
-                            await Store.removeHistory(h.url);
-                            await _load();
-                          },
+                        const SizedBox(height: 18),
+                        Row(
+                          children: [
+                            Expanded(
+                                child: _statCell(Icons.sensors,
+                                    Colors.redAccent, '${_lives.length}',
+                                    '直播列表', '直播')),
+                            Expanded(
+                                child: _statCell(Icons.cloud,
+                                    Colors.lightBlue, '0', '网盘', '网盘')),
+                          ],
                         ),
-                        onTap: () => _resume(h),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    decoration: InputDecoration(
+                      hintText: '查找订阅中的站点',
+                      prefixIcon: const Icon(Icons.search),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(28),
+                        borderSide: BorderSide.none,
+                      ),
+                      filled: true,
+                    ),
+                    onChanged: (v) => setState(() => _query = v.trim()),
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    height: 42,
+                    child: ListView(
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        for (final f in [
+                          '全部',
+                          '订阅',
+                          '直播',
+                          '音乐',
+                          '漫画',
+                          '小说',
+                          '网盘',
+                          '账户',
+                          '管理'
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              label: Text(f),
+                              selected: _filter == f,
+                              onSelected: (_) => setState(() => _filter = f),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (show('订阅')) ...[
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(2, 20, 2, 10),
+                      child: Row(
+                        children: [
+                          Text('订阅  ${_subs.length}',
+                              style: const TextStyle(
+                                  fontSize: 20, fontWeight: FontWeight.w600)),
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: _refreshAll,
+                            icon: const Icon(Icons.refresh, size: 18),
+                            label: const Text('全部更新'),
+                          ),
+                          TextButton.icon(
+                            onPressed: _showAddMenu,
+                            icon: const Icon(Icons.add, size: 18),
+                            label: const Text('添加'),
+                          ),
+                        ],
                       ),
                     ),
-                  const SizedBox(height: 24),
-                ],
-                if (_favorites.isNotEmpty) ...[
-                  Text('收藏/追剧',
-                      style: Theme.of(context).textTheme.titleLarge),
-                  const SizedBox(height: 8),
-                  for (final f in _favorites)
-                    Card(
-                      child: ListTile(
-                        leading: f.pic.isEmpty
-                            ? const Icon(Icons.star, color: Colors.amber)
-                            : ClipRRect(
-                                borderRadius: BorderRadius.circular(4),
-                                child: Image.network(f.pic,
-                                    width: 40,
-                                    height: 56,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, __, ___) => const Icon(
-                                        Icons.star,
-                                        color: Colors.amber)),
-                              ),
-                        title: Text(f.name,
-                            maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(
-                            [f.site.name, if (f.remarks.isNotEmpty) f.remarks]
-                                .join(' · '),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis),
-                        trailing: IconButton(
-                          tooltip: '取消收藏',
-                          icon: const Icon(Icons.star, color: Colors.amber),
-                          onPressed: () async {
-                            await Store.removeFavorite(f.key);
-                            await _load();
+                    if (subs.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text('还没有订阅，点右上角 + 添加',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: cs.onSurfaceVariant)),
+                      ),
+                    for (final i in subs)
+                      _rowCard(
+                        icon: Icons.movie_filter,
+                        iconColor: Colors.indigoAccent,
+                        title: _subs[i].name,
+                        subtitle: _hostOf(_subs[i].url),
+                        trailing: _siteCounts[_subs[i].url] != null
+                            ? '${_siteCounts[_subs[i].url]} 个来源'
+                            : null,
+                        dim: !_subs[i].enabled,
+                        onTap: () => _subs[i].enabled
+                            ? _openSubscription(_subs[i])
+                            : _disabledToast(),
+                        onLongPress: () => _copyLink(_subs[i]),
+                        menu: PopupMenuButton<String>(
+                          onSelected: (v) async {
+                            if (v == 'copy') {
+                              await _copyLink(_subs[i]);
+                            } else if (v == 'delete') {
+                              setState(() => _subs = [..._subs]..removeAt(i));
+                              await Store.saveSubscriptions(_subs);
+                            } else {
+                              await _manageSource(_subs, i, v, false);
+                            }
                           },
+                          itemBuilder: (ctx) => [
+                            const PopupMenuItem(
+                                value: 'copy', child: Text('复制链接')),
+                            ..._manageItems(_subs[i]),
+                            const PopupMenuItem(
+                                value: 'delete', child: Text('删除')),
+                          ],
                         ),
-                        onTap: () async {
-                          await Navigator.push(
+                      ),
+                  ],
+                  if (show('直播')) ...[
+                    _sectionHead('直播  ${_lives.length}',
+                        action: '+ 添加', onAction: _addLive),
+                    for (var i = 0; i < _lives.length; i++)
+                      _rowCard(
+                        icon: Icons.sensors,
+                        iconColor: Colors.redAccent,
+                        title: _lives[i].name,
+                        subtitle: _hostOf(_lives[i].url),
+                        trailing: '1 个直播',
+                        dim: !_lives[i].enabled,
+                        onTap: () => _lives[i].enabled
+                            ? Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                    builder: (_) =>
+                                        LivePage(source: _lives[i])),
+                              )
+                            : _disabledToast(),
+                        onLongPress: () => _copyLink(_lives[i]),
+                        menu: PopupMenuButton<String>(
+                          onSelected: (v) async {
+                            if (v == 'copy') {
+                              await _copyLink(_lives[i]);
+                            } else if (v == 'delete') {
+                              setState(
+                                  () => _lives = [..._lives]..removeAt(i));
+                              await Store.saveLiveSources(_lives);
+                            } else {
+                              await _manageSource(_lives, i, v, true);
+                            }
+                          },
+                          itemBuilder: (ctx) => [
+                            const PopupMenuItem(
+                                value: 'copy', child: Text('复制链接')),
+                            ..._manageItems(_lives[i]),
+                            const PopupMenuItem(
+                                value: 'delete', child: Text('删除')),
+                          ],
+                        ),
+                      ),
+                  ],
+                  if (show('网盘')) ...[
+                    _sectionHead('网盘'),
+                    _grid([
+                      for (final (name, icon, color) in [
+                        ('夸克', Icons.cloud, Colors.lightBlue),
+                        ('UC', Icons.cloud, Colors.orange),
+                        ('115 网盘', Icons.storage, Colors.teal),
+                        ('天翼云盘', Icons.cloud, Colors.redAccent),
+                        ('123 云盘', Icons.storage, Colors.green),
+                        ('光鸭云盘', Icons.wb_sunny, Colors.amber),
+                        ('移动云盘', Icons.cloud, Colors.blue),
+                        ('百度网盘', Icons.cloud, Colors.indigoAccent),
+                        ('阿里云盘', Icons.cloud, Colors.deepPurpleAccent),
+                        ('迅雷', Icons.bolt, Colors.blueAccent),
+                      ])
+                        _gridCard(icon, color, name, '登录',
+                            () => _soon('$name 登录')),
+                      _gridCard(Icons.add, cs.onSurfaceVariant, '添加服务器',
+                          '', () => _soon('添加服务器')),
+                    ]),
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10),
+                      child: Text('网盘登录还没接入，后续版本加上。',
+                          style: TextStyle(color: cs.onSurfaceVariant)),
+                    ),
+                  ],
+                  if (_filter == '全部') ...[
+                    _sectionHead('本地文件'),
+                    _grid([
+                      _gridCard(Icons.smartphone, Colors.lightBlue, '本机',
+                          '我的 iPhone', () => _soon('本机文件')),
+                      _gridCard(Icons.create_new_folder_outlined,
+                          cs.onSurfaceVariant, '添加文件夹', '',
+                          () => _soon('添加文件夹')),
+                      _gridCard(Icons.play_circle, Colors.lightBlue, '播放文件',
+                          '', _playLocalFile),
+                      _gridCard(Icons.photo_library, Colors.blue, '从照片播放',
+                          '', () => _soon('从照片播放')),
+                    ]),
+                  ],
+                  if (show('账户')) ...[
+                    _sectionHead('账户'),
+                    _grid([
+                      _gridCard(Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
+                          '未登录', () => _soon('哔哩哔哩登录')),
+                      _gridCard(Icons.music_note, cs.onSurfaceVariant, '抖音',
+                          '未登录', () => _soon('抖音登录')),
+                      _gridCard(Icons.person, Colors.indigoAccent, '红果短剧',
+                          '未登录', () => _soon('红果短剧登录')),
+                    ]),
+                  ],
+                  for (final kind in MediaKind.values)
+                    if (show(kind.label)) ...[
+                      _sectionHead(
+                          '${kind.label}  ${_media[kind]?.length ?? 0}',
+                          action: '+ 添加',
+                          onAction: () async {
+                            if (await addMediaSource(context, kind)) {
+                              await _load();
+                            }
+                          }),
+                      for (final e in _media[kind] ?? [])
+                        _rowCard(
+                          icon: switch (kind) {
+                            MediaKind.music => Icons.music_note,
+                            MediaKind.comic => Icons.menu_book,
+                            MediaKind.novel => Icons.book,
+                          },
+                          iconColor: switch (kind) {
+                            MediaKind.music => Colors.pinkAccent,
+                            MediaKind.comic => Colors.amber,
+                            MediaKind.novel => Colors.greenAccent,
+                          },
+                          title: e.name,
+                          subtitle:
+                              '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}',
+                          onTap: () => Navigator.push(
                             context,
                             MaterialPageRoute(
-                              builder: (_) =>
-                                  DetailPage(site: f.site, vod: f.toVod()),
-                            ),
-                          );
-                          await _load();
-                        },
-                      ),
-                    ),
-                  const SizedBox(height: 24),
+                                builder: (_) => MediaHomePage(kind: kind)),
+                          ).then((_) => _load()),
+                        ),
+                      if ((_media[kind] ?? []).isEmpty)
+                        _rowCard(
+                          icon: Icons.add,
+                          iconColor: cs.onSurfaceVariant,
+                          title: '添加${kind.label}源',
+                          subtitle: '链接或文件都可以',
+                          onTap: () async {
+                            if (await addMediaSource(context, kind)) {
+                              await _load();
+                            }
+                          },
+                        ),
+                    ],
+                  if (show('管理')) ...[
+                    _sectionHead('管理'),
+                    _rowCard(
+                        icon: Icons.folder_outlined,
+                        iconColor: Colors.lightBlue,
+                        title: '新建分组…',
+                        subtitle: '把订阅整理成分组',
+                        onTap: () => _soon('新建分组')),
+                    _rowCard(
+                        icon: Icons.visibility_off_outlined,
+                        iconColor: cs.onSurfaceVariant,
+                        title: '隐藏或显示源',
+                        subtitle: _showDisabled ? '全部显示' : '已隐藏禁用源',
+                        onTap: () =>
+                            setState(() => _showDisabled = !_showDisabled)),
+                    _rowCard(
+                        icon: Icons.check_circle,
+                        iconColor: Colors.green,
+                        title: '检测源',
+                        subtitle: '找出失效的源（进订阅后点检测）',
+                        onTap: () {
+                          if (_subs.isNotEmpty) {
+                            _openSubscription(_subs.first);
+                          }
+                        }),
+                    _rowCard(
+                        icon: Icons.sort,
+                        iconColor: Colors.indigoAccent,
+                        title: '自定义搜索顺序',
+                        subtitle: '关',
+                        onTap: () => _soon('自定义搜索顺序')),
+                    _rowCard(
+                        icon: Icons.swap_vert,
+                        iconColor: Colors.blue,
+                        title: '调整订阅顺序',
+                        subtitle: '拖动排序',
+                        onTap: _reorderPage),
+                    _rowCard(
+                        icon: Icons.key,
+                        iconColor: Colors.amber,
+                        title: '插件源变量',
+                        subtitle: '提供给插件源的 Cookie 和登录信息',
+                        onTap: () => _soon('插件源变量')),
+                    _rowCard(
+                        icon: Icons.dns_outlined,
+                        iconColor: Colors.teal,
+                        title: 'DNS over HTTPS',
+                        subtitle: '关',
+                        onTap: () => _soon('DNS over HTTPS')),
+                    _rowCard(
+                        icon: Icons.autorenew,
+                        iconColor: Colors.green,
+                        title: '自动更新订阅',
+                        subtitle: '每天',
+                        onTap: () => _soon('自动更新订阅')),
+                    _rowCard(
+                        icon: Icons.delete_sweep_outlined,
+                        iconColor: Colors.redAccent,
+                        title: '移除订阅',
+                        subtitle: '一次移除多个',
+                        onTap: () => _batchPage(delete: true)),
+                    _rowCard(
+                        icon: Icons.toggle_on,
+                        iconColor: Colors.green,
+                        title: '批量开关订阅',
+                        subtitle: '一次开关多个',
+                        onTap: () => _batchPage(delete: false)),
+                  ],
                 ],
-                Row(
-                  children: [
-                    Text('JSON 订阅',
-                        style: Theme.of(context).textTheme.titleLarge),
-                    const Spacer(),
-                    IconButton(
-                        onPressed: _showAddMenu,
-                        icon: const Icon(Icons.add)),
-                  ],
-                ),
-                if (_subs.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 16),
-                    child: Text('暂无订阅，点右上角 + 添加订阅链接，或导入 py 文件'),
-                  ),
-                for (final i in _order(_subs))
-                  Card(
-                    child: ListTile(
-                      leading: Icon(
-                          _subs[i].pinned
-                              ? Icons.push_pin
-                              : Icons.rss_feed,
-                          color: _subs[i].enabled ? null : Colors.grey),
-                      title: Text(_subs[i].name,
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(
-                          !_subs[i].enabled
-                              ? '已禁用'
-                              : (_subs[i].url.startsWith('file://')
-                                  ? '本地 py 文件'
-                                  : _subs[i].url),
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      trailing: PopupMenuButton<String>(
-                        icon: const Icon(Icons.more_vert),
-                        onSelected: (v) async {
-                          if (v == 'copy') {
-                            await _copyLink(_subs[i]);
-                          } else if (v == 'refresh') {
-                            await _openSubscription(_subs[i]);
-                          } else if (v == 'delete') {
-                            setState(() => _subs = [..._subs]..removeAt(i));
-                            await Store.saveSubscriptions(_subs);
-                          } else {
-                            await _manageSource(_subs, i, v, false);
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(
-                              value: 'copy', child: Text('复制链接')),
-                          const PopupMenuItem(
-                              value: 'refresh', child: Text('刷新订阅')),
-                          ..._manageItems(_subs[i]),
-                          const PopupMenuItem(
-                              value: 'delete', child: Text('删除')),
-                        ],
-                      ),
-                      onTap: () => _subs[i].enabled
-                          ? _openSubscription(_subs[i])
-                          : _disabledToast(),
-                      onLongPress: () => _copyLink(_subs[i]),
-                    ),
-                  ),
-                const SizedBox(height: 24),
-                Row(
-                  children: [
-                    Text('直播源',
-                        style: Theme.of(context).textTheme.titleLarge),
-                    const Spacer(),
-                    IconButton(
-                        onPressed: _addLive, icon: const Icon(Icons.add)),
-                  ],
-                ),
-                if (_lives.isEmpty)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 16),
-                    child: Text('暂无直播源，点右上角 + 添加 M3U / TXT 链接'),
-                  ),
-                for (final i in _order(_lives))
-                  Card(
-                    child: ListTile(
-                      leading: Icon(
-                          _lives[i].pinned
-                              ? Icons.push_pin
-                              : Icons.live_tv,
-                          color: _lives[i].enabled ? null : Colors.grey),
-                      title: Text(_lives[i].name,
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(_lives[i].enabled ? _lives[i].url : '已禁用',
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      trailing: PopupMenuButton<String>(
-                        icon: const Icon(Icons.more_vert),
-                        onSelected: (v) async {
-                          if (v == 'copy') {
-                            await _copyLink(_lives[i]);
-                          } else if (v == 'delete') {
-                            setState(() => _lives = [..._lives]..removeAt(i));
-                            await Store.saveLiveSources(_lives);
-                          } else {
-                            await _manageSource(_lives, i, v, true);
-                          }
-                        },
-                        itemBuilder: (_) => [
-                          const PopupMenuItem(
-                              value: 'copy', child: Text('复制链接')),
-                          ..._manageItems(_lives[i]),
-                          const PopupMenuItem(
-                              value: 'delete', child: Text('删除')),
-                        ],
-                      ),
-                      onTap: () => _lives[i].enabled
-                          ? Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) =>
-                                      LivePage(source: _lives[i])),
-                            )
-                          : _disabledToast(),
-                      onLongPress: () => _copyLink(_lives[i]),
-                    ),
-                  ),
-              ],
+              ),
             ),
     );
   }
+
 }
 
 String _spiderLabel(Site site) {

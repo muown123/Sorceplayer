@@ -285,7 +285,7 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
               ? Center(
                   child: Text('还没有${widget.kind.label}源\n点右下角 + 添加链接或文件',
                       textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white54)))
+                      style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)))
               : ListView.builder(
                   padding: const EdgeInsets.all(16),
                   itemCount: _entries.length,
@@ -515,7 +515,8 @@ class _MediaHomePageState extends State<MediaHomePage> {
                 style:
                     const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
             const Spacer(),
-            const Icon(Icons.chevron_right, color: Colors.white38),
+            Icon(Icons.chevron_right,
+                color: Theme.of(context).colorScheme.onSurfaceVariant),
           ],
         ),
       );
@@ -547,7 +548,11 @@ class _MediaHomePageState extends State<MediaHomePage> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style:
-                      const TextStyle(fontSize: 12, color: Colors.white54)),
+                      TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context)
+                              .colorScheme
+                              .onSurfaceVariant)),
           ],
         ),
       ),
@@ -568,7 +573,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
           overflow: TextOverflow.ellipsis),
       trailing: Text(
           _fmtDur((t['duration'] as num?)?.toInt() ?? 0),
-          style: const TextStyle(color: Colors.white54)),
+          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
       onTap: () {
         final plugin = _plugin;
         if (plugin == null) return;
@@ -721,7 +726,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                                   ? '还没有${kind.label}源\n添加 iDuanju 订阅链接即可用里面的${kind.label}插件'
                                   : '已保存的源引擎下一版接入\n先添加 iDuanju 订阅链接试试',
                               textAlign: TextAlign.center,
-                              style: const TextStyle(color: Colors.white54)),
+                              style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                           const SizedBox(height: 16),
                           FilledButton(
                             onPressed: () async {
@@ -951,13 +956,15 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                               if (_author.isNotEmpty) ...[
                                 const SizedBox(height: 6),
                                 Text(_author,
-                                    style: const TextStyle(
-                                        color: Colors.white54)),
+                                    style: TextStyle(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant)),
                               ],
                               const SizedBox(height: 6),
                               Text('共 ${_chapters.length} 章 · ${widget.plugin.name}',
                                   style:
-                                      const TextStyle(color: Colors.white54)),
+                                      TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                               const SizedBox(height: 14),
                               FilledButton.icon(
                                 onPressed: _chapters.isEmpty
@@ -978,7 +985,8 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                       const SizedBox(height: 16),
                       Text(_desc,
                           style: const TextStyle(
-                              color: Colors.white70, height: 1.5)),
+                              color: Theme.of(context).colorScheme.onSurfaceVariant,
+                              height: 1.5)),
                     ],
                     const SizedBox(height: 20),
                     const Text('章节',
@@ -1108,7 +1116,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
               child: const Text('上一话'),
             ),
             Text('${_index + 1} / ${widget.chapters.length}',
-                style: const TextStyle(color: Colors.white54)),
+                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
             TextButton(
               onPressed: _index < widget.chapters.length - 1
                   ? () {
@@ -1248,7 +1256,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
               child: const Text('上一章'),
             ),
             Text('${_index + 1} / ${widget.chapters.length}',
-                style: const TextStyle(color: Colors.white54)),
+                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
             TextButton(
               onPressed: _index < widget.chapters.length - 1
                   ? () {
@@ -1383,8 +1391,10 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                       style: TextStyle(
                         fontSize: i == currentLyric ? 18 : 15,
                         color: i == currentLyric
-                            ? Colors.white
-                            : Colors.white54,
+                            ? Theme.of(context).colorScheme.onSurface
+                            : Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant,
                         fontWeight: i == currentLyric
                             ? FontWeight.w600
                             : FontWeight.normal,
@@ -1409,7 +1419,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                     const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
             const SizedBox(height: 4),
             Text('${_track['artist'] ?? ''}',
-                style: const TextStyle(color: Colors.white54)),
+                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
             if (_error != null) ...[
               const SizedBox(height: 12),
               Text(_error!,
@@ -1432,9 +1442,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(_fmtDur(pos.inSeconds),
-                    style: const TextStyle(color: Colors.white54)),
+                    style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                 Text(_fmtDur(dur.inSeconds),
-                    style: const TextStyle(color: Colors.white54)),
+                    style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
               ],
             ),
             Row(
