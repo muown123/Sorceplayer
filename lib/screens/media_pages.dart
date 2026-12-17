@@ -11,6 +11,7 @@ import 'package:video_player/video_player.dart';
 import '../services/media_sources.dart';
 import '../services/offline.dart';
 import '../services/store.dart';
+import 'audiobook_page.dart';
 
 /// 音乐 / 漫画 / 小说页面：源管理（链接+文件）、浏览、搜索、
 /// 详情、漫画/小说阅读器、音乐播放器。排版仿映匣：
@@ -378,7 +379,15 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
 /// 音乐/漫画/小说主页（仿映匣漫画页排版）。
 class MediaHomePage extends StatefulWidget {
   final MediaKind kind;
-  const MediaHomePage({super.key, required this.kind});
+
+  /// 听书流程：选书进详情后章节点开进朗读/音频播放。
+  final bool audiobook;
+  final MediaPlugin? initialPlugin;
+  const MediaHomePage(
+      {super.key,
+      required this.kind,
+      this.audiobook = false,
+      this.initialPlugin});
 
   @override
   State<MediaHomePage> createState() => _MediaHomePageState();
@@ -433,7 +442,12 @@ class _MediaHomePageState extends State<MediaHomePage> {
       }
       if (_plugin == null ||
           !_plugins.any((p) => p.manifestUrl == _plugin!.manifestUrl)) {
-        _plugin = _plugins.isEmpty ? null : _plugins.first;
+        final preferred = _plugins
+            .where((p) => p.manifestUrl == widget.initialPlugin?.manifestUrl)
+            .toList();
+        _plugin = preferred.isNotEmpty
+            ? preferred.first
+            : (_plugins.isEmpty ? null : _plugins.first);
       }
       if (_plugin != null) await _loadBrowse();
     } catch (e) {
@@ -543,7 +557,11 @@ class _MediaHomePageState extends State<MediaHomePage> {
       context,
       MaterialPageRoute(
         builder: (_) =>
-            MediaDetailPage(kind: kind, plugin: plugin, item: item),
+            MediaDetailPage(
+                kind: kind,
+                plugin: plugin,
+                item: item,
+                audiobook: widget.audiobook),
       ),
     ).then((_) => _loadAll());
   }
@@ -644,7 +662,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(kind.label),
+        title: Text(widget.audiobook ? '听书 · ${kind.label}' : kind.label),
         actions: [
           IconButton(
             tooltip: '源管理',
@@ -866,11 +884,15 @@ class MediaDetailPage extends StatefulWidget {
   final MediaKind kind;
   final MediaPlugin plugin;
   final MediaItem item;
+
+  /// 听书流程：章节点开进 TTS 朗读页（音频源进音频播放器）。
+  final bool audiobook;
   const MediaDetailPage({
     super.key,
     required this.kind,
     required this.plugin,
     required this.item,
+    this.audiobook = false,
   });
 
   @override
@@ -956,6 +978,19 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
             onProgress: onProgress,
           );
         }
+        if (widget.plugin.audio) {
+          final a = await media.audioUrl(widget.item.id, chapter.id);
+          return Offline.downloadMedia(
+            kind: 'music',
+            title: _title,
+            episode: chapter.name,
+            coverUrl: _coverUrl,
+            sourceName: widget.plugin.name,
+            url: a.url,
+            headers: a.headers,
+            onProgress: onProgress,
+          );
+        }
         final c = await media.content(widget.item.id, chapter.id);
         return Offline.downloadNovelChapter(
           title: _title,
@@ -971,6 +1006,44 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   }
 
   void _openChapter(int index) {
+    if (widget.plugin.audio) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => MusicPlayerPage(
+            plugin: widget.plugin,
+            tracks: [
+              for (final c in _chapters)
+                {
+                  'id': c.id,
+                  'bookId': widget.item.id,
+                  'title': c.name,
+                  'artist': _title,
+                  'cover': _coverUrl,
+                }
+            ],
+            index: index,
+          ),
+        ),
+      ).then((_) => _load());
+      return;
+    }
+    if (widget.audiobook && widget.kind == MediaKind.novel) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => TtsPlayerPage(
+            plugin: widget.plugin,
+            itemId: widget.item.id,
+            title: _title,
+            cover: _coverUrl,
+            chapters: _chapters,
+            index: index,
+          ),
+        ),
+      ).then((_) => _load());
+      return;
+    }
     Navigator.push(
       context,
       MaterialPageRoute(
@@ -1059,10 +1132,14 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                                     ? null
                                     : () => _openChapter(
                                         continueIndex < 0 ? 0 : continueIndex),
-                                icon: const Icon(Icons.play_arrow),
+                                icon: Icon(widget.plugin.audio || widget.audiobook
+                                    ? Icons.headphones
+                                    : Icons.play_arrow),
                                 label: Text(_progress == null
-                                    ? '开始阅读'
-                                    : '继续阅读 ${_progress!['chapterName'] ?? ''}'),
+                                    ? (widget.plugin.audio || widget.audiobook
+                                        ? '开始收听'
+                                        : '开始阅读')
+                                    : '${widget.plugin.audio || widget.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}'),
                               ),
                               const SizedBox(height: 8),
                               OutlinedButton.icon(
@@ -1401,7 +1478,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<bool> _load() async {
     setState(() {
       _loading = true;
       _error = null;
@@ -1414,7 +1491,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
             .map((f) => Uri.file(f.path).toString())
             .toList();
         if (mounted) setState(() => _loading = false);
-        return;
+        return true;
       }
       final c =
           await IdjMedia(widget.plugin).content(widget.itemId, chapter.id);
@@ -1436,6 +1513,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
       _error = '$e';
     }
     if (mounted) setState(() => _loading = false);
+    return _error == null;
   }
 
   @override
@@ -1446,6 +1524,26 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
         title: Text(chapter.name,
             maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          IconButton(
+            tooltip: '听书',
+            icon: const Icon(Icons.headphones_outlined),
+            onPressed: _loading
+                ? null
+                : () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => TtsPlayerPage(
+                          plugin: widget.plugin,
+                          itemId: widget.itemId,
+                          title: widget.title,
+                          cover: widget.cover,
+                          chapters: widget.chapters,
+                          index: _index,
+                          localParagraphs: widget.localParagraphs,
+                        ),
+                      ),
+                    ),
+          ),
           if (widget.localParagraphs == null)
             IconButton(
               tooltip: '下载本章到离线缓存',
@@ -1521,7 +1619,8 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
               child: const Text('上一章'),
             ),
             Text('${_index + 1} / ${widget.chapters.length}',
-                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
             TextButton(
               onPressed: _index < widget.chapters.length - 1
                   ? () {

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/media_sources.dart';
 import '../services/store.dart';
+import 'audiobook_page.dart';
 import 'detail_page.dart';
 import 'home_page.dart';
 import 'live_page.dart';
@@ -57,7 +58,13 @@ class _ShellPageState extends State<ShellPage> {
           const _DiscoverPage(),
           const HomePage(),
           const SearchPage(),
-          _MorePage(key: ValueKey(_moreTick)),
+          _MorePage(
+            key: ValueKey(_moreTick),
+            onGoTab: (i) => setState(() {
+              _barCollapsed = false;
+              _index = i;
+            }),
+          ),
         ],
         ),
       ),
@@ -469,7 +476,8 @@ class _DiscoverPageState extends State<_DiscoverPage> {
 
 /// 更多：大色块卡片（仿映匣）。
 class _MorePage extends StatefulWidget {
-  const _MorePage({super.key});
+  final void Function(int index)? onGoTab;
+  const _MorePage({super.key, this.onGoTab});
 
   @override
   State<_MorePage> createState() => _MorePageState();
@@ -561,18 +569,18 @@ class _MorePageState extends State<_MorePage> {
         childAspectRatio: 1.28,
         children: [
           _card(
+            icon: Icons.movie,
+            iconColor: Colors.indigoAccent,
+            label: '影视',
+            gradient: const [Color(0xFF262E4A), Color(0xFF1C202A)],
+            onTap: () => widget.onGoTab?.call(2),
+          ),
+          _card(
             icon: Icons.music_note,
             iconColor: Colors.pinkAccent,
             label: '音乐',
             gradient: const [Color(0xFF4A2436), Color(0xFF2A1E24)],
             onTap: () => _push(const MediaHomePage(kind: MediaKind.music)),
-          ),
-          _card(
-            icon: Icons.sensors,
-            iconColor: Colors.deepOrangeAccent,
-            label: '直播',
-            gradient: const [Color(0xFF4A2E24), Color(0xFF2A201C)],
-            onTap: () => _push(const _LiveListPage()),
           ),
           _card(
             icon: Icons.menu_book,
@@ -587,6 +595,20 @@ class _MorePageState extends State<_MorePage> {
             label: '小说',
             gradient: const [Color(0xFF1E4034), Color(0xFF182A24)],
             onTap: () => _push(const MediaHomePage(kind: MediaKind.novel)),
+          ),
+          _card(
+            icon: Icons.sensors,
+            iconColor: Colors.deepOrangeAccent,
+            label: '直播',
+            gradient: const [Color(0xFF4A2E24), Color(0xFF2A201C)],
+            onTap: () => _push(const _LiveListPage()),
+          ),
+          _card(
+            icon: Icons.headphones,
+            iconColor: Colors.tealAccent,
+            label: '听书',
+            gradient: const [Color(0xFF1E3E3A), Color(0xFF182624)],
+            onTap: () => _push(const AudiobookPage()),
           ),
           _card(
             icon: Icons.history,
