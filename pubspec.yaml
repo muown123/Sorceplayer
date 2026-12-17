@@ -1,6 +1,7 @@
 name: sorce_player
 description: Muown Player - 支持 JSON 订阅 / M3U / TXT / JS 源的跨平台播放器（空壳，不内置任何源）
 publish_to: 'none'
+# workflow 用 run_number 自动迭代版本号（1.0.<run>+<run>），这里保持占位即可
 version: 1.0.11+11
 
 environment:
@@ -21,6 +22,10 @@ dependencies:
   crypto: ^3.0.6
   html: ^0.15.5
   webview_flutter: ^4.10.0
+  # py 源引擎：内嵌 CPython（iOS/Android/Windows），跑 app/src/main.py 本地服务。
+  # 精确 pin：该包大版本迭代快且有 breaking change，升级前先看 changelog。
+  # 2026-12-17 查证 pub.dev 最新稳定版 6.1.3（2026-11-01 发布）。
+  serious_python: 6.1.3
 
 dev_dependencies:
   flutter_test:
@@ -29,3 +34,10 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  # serious_python >= 5.0 的原生平台打包不走 Flutter assets：
+  # CI 里 `dart run serious_python:main package app/src -p <平台>` 把
+  # app/src 暂存到 SERIOUS_PYTHON_APP 目录，平台构建再塞进安装包，
+  # 所以这里不需要加 app/ 资产条目（加了只会多打包一份）。
+  # 仅当回退到 0.9.x 老版本时才需要：
+  # assets:
+  #   - app/app.zip
