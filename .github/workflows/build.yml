@@ -192,6 +192,41 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: 插件子工程 compileSdk 统一 36
+        run: |
+          python3 - <<'PY'
+          import glob, pathlib, re
+          # 1) root build.gradle.kts 追加 subprojects 统一 compileSdk 36（反射调用，避免类路径问题）
+          root = pathlib.Path('android/build.gradle.kts')
+          if root.exists():
+              block = '''
+          subprojects {
+              afterEvaluate {
+                  val androidExt = extensions.findByName("android")
+                  if (androidExt != null) {
+                      try {
+                          androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36)
+                      } catch (e: Exception) {}
+                      try {
+                          androidExt.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36)
+                      } catch (e: Exception) {}
+                  }
+              }
+          }
+          '''
+              text = root.read_text()
+              if 'setCompileSdkVersion' not in text:
+                  root.write_text(text + block)
+          # 2) pub cache 里插件的 build.gradle 写死的 compileSdk 34 改 36
+          for f in glob.glob(str(pathlib.Path.home() / '.pub-cache/hosted/pub.dev/*/android/build.gradle*')):
+              p = pathlib.Path(f)
+              t = p.read_text(errors='ignore')
+              nt = re.sub(r'(compileSdk(?:Version)?\s*=?\s*)34\b', r'\g<1>36', t)
+              if nt != t:
+                  p.write_text(nt)
+                  print('patched', f)
+          print('compileSdk patch done')
+          PY
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
       - name: 编译 APK
