@@ -26,6 +26,9 @@ dependencies:
   # 精确 pin：该包大版本迭代快且有 breaking change，升级前先看 changelog。
   # 2026-12-17 查证 pub.dev 最新稳定版 6.1.3（2026-11-01 发布）。
   serious_python: 6.1.3
+  # 导入本地 py 文件：文件选择 + App 文档目录
+  file_picker: ^8.1.2
+  path_provider: ^2.1.5
 
 dev_dependencies:
   flutter_test:
