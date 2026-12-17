@@ -583,7 +583,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
           children: [
             Text(title,
                 style:
-                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+                    TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
             const Spacer(),
             Icon(Icons.chevron_right,
                 color: Theme.of(context).colorScheme.onSurfaceVariant),
@@ -1115,14 +1115,14 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                                       fontSize: 20,
                                       fontWeight: FontWeight.w600)),
                               if (_author.isNotEmpty) ...[
-                                const SizedBox(height: 6),
+                                SizedBox(height: 6),
                                 Text(_author,
                                     style: TextStyle(
                                         color: Theme.of(context)
                                             .colorScheme
                                             .onSurfaceVariant)),
                               ],
-                              const SizedBox(height: 6),
+                              SizedBox(height: 6),
                               Text('共 ${_chapters.length} 章 · ${widget.plugin.name}',
                                   style:
                                       TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
@@ -1156,9 +1156,9 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                       ],
                     ),
                     if (_desc.isNotEmpty) ...[
-                      const SizedBox(height: 16),
+                      SizedBox(height: 16),
                       Text(_desc,
-                          style: const TextStyle(
+                          style: TextStyle(
                               color: Theme.of(context).colorScheme.onSurfaceVariant,
                               height: 1.5)),
                     ],
@@ -1416,7 +1416,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                       _load();
                     }
                   : null,
-              child: const Text('上一话'),
+              child: Text('上一话'),
             ),
             Text('${_index + 1} / ${widget.chapters.length}',
                 style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
@@ -1616,7 +1616,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
                       _load();
                     }
                   : null,
-              child: const Text('上一章'),
+              child: Text('上一章'),
             ),
             Text('${_index + 1} / ${widget.chapters.length}',
                 style: TextStyle(
@@ -1809,8 +1809,8 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style:
-                    const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 4),
+                    TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+            SizedBox(height: 4),
             Text('${_track['artist'] ?? ''}',
                 style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
             if (_error != null) ...[

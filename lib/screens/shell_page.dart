@@ -249,7 +249,7 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _history.isEmpty
-              ? const Center(
+              ? Center(
                   child: Text('还没有观看记录\n去点播源找一部开始看吧',
                       textAlign: TextAlign.center,
                       style: TextStyle(
@@ -457,8 +457,8 @@ class _DiscoverPageState extends State<_DiscoverPage> {
               ),
             ],
             if (_history.isEmpty && _favs.isEmpty)
-              const Padding(
-                padding: EdgeInsets.all(40),
+              Padding(
+                padding: const EdgeInsets.all(40),
                 child: Text('看过的和收藏的会出现在这里',
                     textAlign: TextAlign.center,
                     style: TextStyle(
@@ -706,7 +706,7 @@ class _LiveListPageState extends State<_LiveListPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('直播')),
       body: _lives.isEmpty
-          ? const Center(
+          ? Center(
               child: Text('还没有直播源\n在点播源页添加 M3U / TXT 直播源',
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -822,7 +822,7 @@ class _HistoryPageState extends State<_HistoryPage> {
           ),
           Expanded(
             child: list.isEmpty
-                ? const Center(
+                ? Center(
                     child: Text('暂无记录',
                         style: TextStyle(
                           color: Theme.of(context)
@@ -936,7 +936,7 @@ class _FavoritesPageState extends State<_FavoritesPage> {
           ),
           Expanded(
             child: list.isEmpty
-                ? const Center(
+                ? Center(
                     child: Text('暂无收藏',
                         style: TextStyle(
                           color: Theme.of(context)
