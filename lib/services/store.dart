@@ -265,6 +265,19 @@ class Store {
     await prefs.setBool(_incognitoKey, v);
   }
 
+  // ---- 听书语速（0.8/1.0/1.2/1.5，默认 1.0）----
+  static const _ttsRateKey = 'setting_tts_rate';
+
+  static Future<double> loadTtsRate() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getDouble(_ttsRateKey) ?? 1.0;
+  }
+
+  static Future<void> saveTtsRate(double v) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_ttsRateKey, v);
+  }
+
   // ---- 通用 JSON 列表存储（音乐/漫画/小说源、阅读进度、媒体收藏）----
   static Future<List<Map<String, dynamic>>> loadJsonList(String key) async {
     final prefs = await SharedPreferences.getInstance();
