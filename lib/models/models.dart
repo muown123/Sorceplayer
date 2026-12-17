@@ -3,12 +3,32 @@
 class Subscription {
   final String name;
   final String url;
-  const Subscription({required this.name, required this.url});
 
-  Map<String, dynamic> toJson() => {'name': name, 'url': url};
+  /// 源管理：置顶（排在未置顶之前）/ 启用（禁用后灰显、不可打开）。
+  final bool pinned;
+  final bool enabled;
+  const Subscription({
+    required this.name,
+    required this.url,
+    this.pinned = false,
+    this.enabled = true,
+  });
+
+  Subscription copyWith({String? name, String? url, bool? pinned, bool? enabled}) =>
+      Subscription(
+        name: name ?? this.name,
+        url: url ?? this.url,
+        pinned: pinned ?? this.pinned,
+        enabled: enabled ?? this.enabled,
+      );
+
+  Map<String, dynamic> toJson() =>
+      {'name': name, 'url': url, 'pinned': pinned, 'enabled': enabled};
   factory Subscription.fromJson(Map<String, dynamic> j) => Subscription(
         name: (j['name'] ?? '') as String,
         url: (j['url'] ?? '') as String,
+        pinned: j['pinned'] == true,
+        enabled: j['enabled'] != false,
       );
 }
 
@@ -43,6 +63,17 @@ class Site {
         searchable: j['searchable'] != 0 && j['searchable'] != false,
         quickSearch: j['quickSearch'] == 1 || j['quickSearch'] == true,
       );
+
+  /// 收藏里存站点快照，凭它能直接重开详情，不依赖订阅还在。
+  Map<String, dynamic> toJson() => {
+        'key': key,
+        'name': name,
+        'type': type,
+        'api': api,
+        'ext': ext,
+        'searchable': searchable ? 1 : 0,
+        'quickSearch': quickSearch ? 1 : 0,
+      };
 }
 
 class Category {
@@ -165,5 +196,47 @@ class WatchHistory {
         positionSec: (j['positionSec'] as num?)?.toInt() ?? 0,
         durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
         updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// 收藏/追剧一条：站点快照 + 影片标识，点开直达详情页。
+class Favorite {
+  final Site site;
+  final String vodId;
+  final String name;
+  final String pic;
+  final String remarks;
+  final int addedAtMs;
+
+  const Favorite({
+    required this.site,
+    required this.vodId,
+    required this.name,
+    this.pic = '',
+    this.remarks = '',
+    required this.addedAtMs,
+  });
+
+  /// 同一站点同一影片视为同一条。
+  String get key => '${site.key}|${site.api}|$vodId';
+
+  Vod toVod() => Vod(id: vodId, name: name, pic: pic, remarks: remarks);
+
+  Map<String, dynamic> toJson() => {
+        'site': site.toJson(),
+        'vodId': vodId,
+        'name': name,
+        'pic': pic,
+        'remarks': remarks,
+        'addedAtMs': addedAtMs,
+      };
+
+  factory Favorite.fromJson(Map<String, dynamic> j) => Favorite(
+        site: Site.fromJson((j['site'] as Map).cast<String, dynamic>()),
+        vodId: '${j['vodId'] ?? ''}',
+        name: (j['name'] ?? '') as String,
+        pic: (j['pic'] ?? '') as String,
+        remarks: (j['remarks'] ?? '') as String,
+        addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
       );
 }
