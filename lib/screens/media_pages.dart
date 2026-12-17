@@ -820,7 +820,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   bool _loading = true;
   String? _error;
   String _title = '';
-  String _cover = '';
+  String _coverUrl = '';
   String _desc = '';
   String _author = '';
   List<MediaChapter> _chapters = [];
@@ -834,7 +834,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   void initState() {
     super.initState();
     _title = widget.item.title;
-    _cover = widget.item.cover;
+    _coverUrl = widget.item.cover;
     _load();
   }
 
@@ -842,7 +842,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     try {
       final d = await IdjMedia(widget.plugin).detail(widget.item.id);
       _title = d.title.isNotEmpty ? d.title : _title;
-      _cover = d.cover.isNotEmpty ? d.cover : _cover;
+      _coverUrl = d.cover.isNotEmpty ? d.cover : _coverUrl;
       _desc = d.desc;
       _author = d.author;
       _chapters = d.chapters;
@@ -867,7 +867,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
         'kind': widget.kind.name,
         'itemId': widget.item.id,
         'title': _title,
-        'cover': _cover,
+        'cover': _coverUrl,
         'pluginName': widget.plugin.name,
         'plugin': widget.plugin.toJson(),
         'addedAtMs': DateTime.now().millisecondsSinceEpoch,
@@ -886,7 +886,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                 plugin: widget.plugin,
                 itemId: widget.item.id,
                 title: _title,
-                cover: _cover,
+                cover: _coverUrl,
                 chapters: _chapters,
                 index: index,
               )
@@ -894,7 +894,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                 plugin: widget.plugin,
                 itemId: widget.item.id,
                 title: _title,
-                cover: _cover,
+                cover: _coverUrl,
                 chapters: _chapters,
                 index: index,
               ),
@@ -937,7 +937,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                       children: [
                         ClipRRect(
                           borderRadius: BorderRadius.circular(12),
-                          child: _cover(_cover, width: 110, height: 148),
+                          child: _cover(_coverUrl, width: 110, height: 148),
                         ),
                         const SizedBox(width: 16),
                         Expanded(
