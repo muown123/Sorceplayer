@@ -88,4 +88,166 @@ class Store {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_historyKey);
   }
+
+  // ---- P0：收藏/搜索历史/设置/站点偏好 ----
+  static const _favKey = 'favorites';
+  static const _searchKey = 'search_history';
+  static const _searchCap = 30;
+  static const _themeKey = 'setting_theme_mode';
+  static const _speedKey = 'setting_default_speed';
+  static const _skipIntroKey = 'setting_skip_intro_sec';
+  static const _skipOutroKey = 'setting_skip_outro_sec';
+  static const _sitePrefsKey = 'site_prefs';
+
+  // ---- 收藏/追剧（最新在前）----
+  static Future<List<Favorite>> loadFavorites() async {
+    final prefs = await SharedPreferences.getInstance();
+    final list = <Favorite>[];
+    for (final item in prefs.getStringList(_favKey) ?? []) {
+      try {
+        list.add(Favorite.fromJson(jsonDecode(item) as Map<String, dynamic>));
+      } catch (_) {}
+    }
+    list.sort((a, b) => b.addedAtMs.compareTo(a.addedAtMs));
+    return list;
+  }
+
+  static Future<void> _saveFavorites(List<Favorite> list) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+        _favKey, list.map((f) => jsonEncode(f.toJson())).toList());
+  }
+
+  static Future<bool> isFavorite(String key) async =>
+      (await loadFavorites()).any((f) => f.key == key);
+
+  /// 切换收藏，返回切换后是否已收藏。
+  static Future<bool> toggleFavorite(Favorite fav) async {
+    final list = await loadFavorites();
+    final i = list.indexWhere((f) => f.key == fav.key);
+    if (i >= 0) {
+      list.removeAt(i);
+      await _saveFavorites(list);
+      return false;
+    }
+    list.insert(0, fav);
+    await _saveFavorites(list);
+    return true;
+  }
+
+  static Future<void> removeFavorite(String key) async {
+    final list = await loadFavorites()
+      ..removeWhere((f) => f.key == key);
+    await _saveFavorites(list);
+  }
+
+  static Future<void> clearFavorites() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_favKey);
+  }
+
+  // ---- 搜索历史（最新在前，去重，最多 30 条）----
+  static Future<List<String>> loadSearchHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getStringList(_searchKey) ?? [];
+  }
+
+  static Future<void> addSearchHistory(String keyword) async {
+    final k = keyword.trim();
+    if (k.isEmpty) return;
+    final list = await loadSearchHistory()
+      ..remove(k)
+      ..insert(0, k);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_searchKey, list.take(_searchCap).toList());
+  }
+
+  static Future<void> removeSearchHistory(String keyword) async {
+    final list = await loadSearchHistory()..remove(keyword);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(_searchKey, list);
+  }
+
+  static Future<void> clearSearchHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_searchKey);
+  }
+
+  // ---- 设置：主题（system/light/dark）、默认倍速 ----
+  static Future<String> loadThemeMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_themeKey) ?? 'dark';
+  }
+
+  static Future<void> saveThemeMode(String mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_themeKey, mode);
+  }
+
+  static Future<double> loadDefaultSpeed() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getDouble(_speedKey) ?? 1.0;
+  }
+
+  static Future<void> saveDefaultSpeed(double speed) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_speedKey, speed);
+  }
+
+  // ---- 跳片头/片尾（秒，0=不跳；片尾到点自动下一集）----
+  static Future<int> loadSkipIntro() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_skipIntroKey) ?? 0;
+  }
+
+  static Future<void> saveSkipIntro(int sec) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_skipIntroKey, sec);
+  }
+
+  static Future<int> loadSkipOutro() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_skipOutroKey) ?? 0;
+  }
+
+  static Future<void> saveSkipOutro(int sec) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_skipOutroKey, sec);
+  }
+
+  // ---- 站点置顶/禁用：键 = 订阅链接|站点key|api，值 {pinned, enabled} ----
+  static String sitePrefKey(String subUrl, Site site) =>
+      '$subUrl|${site.key}|${site.api}';
+
+  static Future<Map<String, ({bool pinned, bool enabled})>>
+      loadSitePrefs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_sitePrefsKey);
+    if (raw == null) return {};
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      return map.map((k, v) {
+        final m = (v as Map).cast<String, dynamic>();
+        return MapEntry(
+            k, (pinned: m['pinned'] == true, enabled: m['enabled'] != false));
+      });
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> saveSitePref(
+      String key, ({bool pinned, bool enabled}) pref) async {
+    final all = await loadSitePrefs();
+    if (!pref.pinned && pref.enabled) {
+      all.remove(key);
+    } else {
+      all[key] = pref;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        _sitePrefsKey,
+        jsonEncode(all.map((k, v) =>
+            MapEntry(k, {'pinned': v.pinned, 'enabled': v.enabled}))));
+  }
 }
