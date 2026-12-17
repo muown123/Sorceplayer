@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
 
-import 'screens/home_page.dart';
+import 'screens/shell_page.dart';
 import 'services/app_settings.dart';
 
 Future<void> main() async {
@@ -19,6 +19,17 @@ class SorceApp extends StatelessWidget {
           brightness: brightness,
         ),
         useMaterial3: true,
+        // 仿映匣黑底：深色模式纯黑背景、透明顶栏。
+        scaffoldBackgroundColor:
+            brightness == Brightness.dark ? Colors.black : null,
+        appBarTheme: brightness == Brightness.dark
+            ? const AppBarTheme(
+                backgroundColor: Colors.black,
+                foregroundColor: Colors.white,
+                elevation: 0,
+                centerTitle: true,
+              )
+            : null,
       );
 
   @override
@@ -31,7 +42,7 @@ class SorceApp extends StatelessWidget {
         theme: _theme(Brightness.light),
         darkTheme: _theme(Brightness.dark),
         themeMode: mode,
-        home: const HomePage(),
+        home: const ShellPage(),
       ),
     );
   }
