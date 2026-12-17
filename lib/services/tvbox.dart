@@ -97,6 +97,7 @@ class TvBox {
           .whereType<Map<String, dynamic>>()
           .map(Site.fromJson)
           .where((s) => s.api.isNotEmpty)
+          .map((s) => _resolveSite(s, subscriptionUrl))
           .toList();
     }
     if (data is! Map<String, dynamic>) throw Exception('订阅格式不正确');
@@ -104,6 +105,7 @@ class TvBox {
         .whereType<Map<String, dynamic>>()
         .map(Site.fromJson)
         .where((s) => s.api.isNotEmpty)
+        .map((s) => _resolveSite(s, subscriptionUrl))
         .toList();
     if (sites.isNotEmpty) return sites;
     // 多仓：逐个拉 urls 里的子订阅合并
@@ -121,6 +123,45 @@ class TvBox {
       throw Exception('多仓订阅的子链接都拉取失败');
     }
     return sites;
+  }
+
+
+  /// 把站点 api/ext 里的相对路径（./dr/lib/drpy2.min.js、./dr/js/xx.js、
+  /// ./xx.py 等）按订阅链接所在目录解析为绝对 URL；已是绝对 URL、
+  /// csp_ jar 名、或 ext 为 JSON/代码字符串时原样保留。
+  static Site _resolveSite(Site s, String subscriptionUrl) {
+    final base = Uri.parse(normalizeUrl(subscriptionUrl));
+    String resolve(String v) {
+      final t = v.trim();
+      if (t.isEmpty ||
+          t.startsWith('http://') ||
+          t.startsWith('https://') ||
+          t.startsWith('csp_')) {
+        return v;
+      }
+      if (t.startsWith('./') || t.startsWith('../') || t.startsWith('/')) {
+        return base.resolve(t).toString();
+      }
+      return v;
+    }
+
+    final ext = s.ext;
+    return Site(
+      key: s.key,
+      name: s.name,
+      type: s.type,
+      api: resolve(s.api),
+      // ext 只有长得像路径时才解析，避免误伤 JSON 参数/规则代码
+      ext: ext == null
+          ? null
+          : (ext.trim().startsWith('./') ||
+                  ext.trim().startsWith('../') ||
+                  ext.trim().startsWith('/'))
+              ? resolve(ext)
+              : ext,
+      searchable: s.searchable,
+      quickSearch: s.quickSearch,
+    );
   }
 
   static String _api(Site site, Map<String, String> params) {

@@ -1,0 +1,374 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show SocketException;
+
+import 'package:http/http.dart' as http;
+import 'package:serious_python/serious_python.dart';
+
+import '../models/models.dart';
+import 'spider.dart';
+
+/// py 源执行失败（源加载失败、宿主报错、运行时起不来等）。
+/// [message] 为可直接展示给用户的中文说明。
+class PySpiderException implements Exception {
+  final String message;
+  const PySpiderException(this.message);
+  @override
+  String toString() => message;
+}
+
+/// TVBox type=3 py 源（api 以 .py 结尾）的 Dart 侧接入。
+///
+/// 架构：serious_python 内嵌 CPython 在后台线程跑随包的 app/src/main.py，
+/// 它监听 127.0.0.1:18765 提供 JSON 接口；本类负责懒启动运行时、拉取
+/// .py 源码并 POST /load，再把 home/category/detail/search/play 转发过去。
+///
+/// 宿主是单 spider 全局状态：多个 PySpider 实例共享同一个 Python 进程，
+/// 因此所有调用都经静态队列串行化，且每次调用前核对当前加载的源标识，
+/// 不是本源就重新 /load（源码有静态缓存，切换回来不重新下载）。
+class PySpider implements Spider {
+  @override
+  final String name;
+
+  /// .py 源的绝对 URL（相对路径已由 tvbox 层解析）。
+  final String apiUrl;
+  String? _ext;
+
+  PySpider({required this.name, required this.apiUrl, String? ext})
+      : _ext = ext;
+
+  static const _base = 'http://127.0.0.1:18765';
+  static const _ua =
+      'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
+
+  /// 本源在宿主里的标识：同 api 不同 ext 视为不同源，需要重新 load。
+  String get _key => '$apiUrl\n${_ext ?? ''}';
+
+  // ---------- 静态串行队列（宿主单 spider 状态，必须串行） ----------
+
+  static Future<void> _tail = Future<void>.value();
+
+  static Future<T> _serialized<T>(Future<T> Function() task) {
+    final completer = Completer<T>();
+    _tail = _tail.then((_) async {
+      try {
+        completer.complete(await task());
+      } catch (e, s) {
+        completer.completeError(e, s);
+      }
+    });
+    return completer.future;
+  }
+
+  // ---------- Python 运行时懒启动（单例） ----------
+
+  static bool _runtimeReady = false;
+  static Future<void>? _runtimeStarting;
+  static Object? _runError;
+  static bool _runExited = false;
+
+  /// 可选预热：在 main 里首帧后调用可让首次打开 py 源少等几秒。
+  /// 失败静默（真正使用 py 源时还会再试并给出明确报错）。
+  static void prewarm() {
+    _ensureRuntime().then((_) {}, onError: (_) {});
+  }
+
+  static Future<void> _ensureRuntime() {
+    if (_runtimeReady) return Future<void>.value();
+    // 并发调用共用同一次启动；失败后清空，下次调用可重试。
+    return _runtimeStarting ??=
+        _startRuntime().whenComplete(() => _runtimeStarting = null);
+  }
+
+  static Future<void> _startRuntime() async {
+    if (await _healthOk()) {
+      _runtimeReady = true;
+      return;
+    }
+    _runError = null;
+    _runExited = false;
+    try {
+      // run() 在后台线程跑 app/src/main.py（阻塞的 HTTP 服务），
+      // 返回的 Future 要等 Python 程序退出才完成，绝不能 await。
+      SeriousPython.run(
+        environmentVariables: const {'SORCE_PY_PORT': '18765'},
+      ).then((_) {
+        _runExited = true;
+      }, onError: (Object e) {
+        _runError = e;
+        _runExited = true;
+      });
+    } catch (e) {
+      throw PySpiderException('Python 运行时启动失败：$e');
+    }
+    final deadline = DateTime.now().add(const Duration(seconds: 15));
+    while (DateTime.now().isBefore(deadline)) {
+      if (await _healthOk()) {
+        _runtimeReady = true;
+        return;
+      }
+      if (_runExited) break;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    final detail = _runError != null
+        ? '（$_runError）'
+        : (_runExited ? '（Python 程序已退出）' : '（15 秒内无响应）');
+    throw PySpiderException(
+        'Python 运行时启动失败$detail。可能是安装包里 Python 框架签名/完整性有问题，请重新安装最新版再试。');
+  }
+
+  static Future<bool> _healthOk() async {
+    try {
+      final resp = await http
+          .get(Uri.parse('$_base/health'))
+          .timeout(const Duration(milliseconds: 800));
+      if (resp.statusCode != 200) return false;
+      final data = jsonDecode(utf8.decode(resp.bodyBytes));
+      return data is Map && data['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ---------- 源加载（同源跳过，切换源重新 load） ----------
+
+  static String? _loadedKey;
+  static final Map<String, String> _codeCache = {};
+
+  Future<void> _ensureLoaded() async {
+    await _ensureRuntime();
+    if (_loadedKey == _key) return;
+    final code = _codeCache[apiUrl] ??= await _fetchCode();
+    await _post(
+      '/load',
+      {'name': name, 'code': code, 'ext': _ext ?? '', 'key': _key},
+      timeout: const Duration(seconds: 30),
+      what: '加载 py 源「$name」',
+    );
+    _loadedKey = _key;
+  }
+
+  Future<String> _fetchCode() async {
+    http.Response resp;
+    try {
+      resp = await http
+          .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      throw PySpiderException('下载 py 源「$name」超时，请检查网络/代理后重试。');
+    } catch (e) {
+      throw PySpiderException('下载 py 源「$name」失败：$e');
+    }
+    if (resp.statusCode != 200) {
+      throw PySpiderException(
+          '下载 py 源「$name」失败：HTTP ${resp.statusCode}（$apiUrl）');
+    }
+    final code = utf8.decode(resp.bodyBytes, allowMalformed: true);
+    if (!code.contains('class Spider')) {
+      throw PySpiderException('py 源「$name」内容异常：文件里没有 Spider 类，可能链接已失效。');
+    }
+    return code;
+  }
+
+  // ---------- 宿主接口调用 ----------
+
+  /// 串行执行一次宿主调用；若宿主报「尚未加载」（运行时重启过），
+  /// 清除已加载标记、重新 load 后自动重试一次。
+  Future<Map<String, dynamic>> _call(
+    String path,
+    Map<String, dynamic> body, {
+    required String what,
+    Duration timeout = const Duration(seconds: 30),
+  }) {
+    return _serialized(() async {
+      await _ensureLoaded();
+      try {
+        return await _post(path, body, timeout: timeout, what: what);
+      } on PySpiderException catch (e) {
+        if (!e.message.contains('尚未加载')) rethrow;
+        _loadedKey = null;
+        await _ensureLoaded();
+        return _post(path, body, timeout: timeout, what: what);
+      }
+    });
+  }
+
+  Future<Map<String, dynamic>> _post(
+    String path,
+    Map<String, dynamic> body, {
+    required Duration timeout,
+    required String what,
+  }) async {
+    http.Response resp;
+    try {
+      resp = await http
+          .post(
+            Uri.parse('$_base$path'),
+            headers: {'Content-Type': 'application/json; charset=utf-8'},
+            body: jsonEncode(body),
+          )
+          .timeout(timeout);
+    } on TimeoutException {
+      throw PySpiderException('$what超时（${timeout.inSeconds} 秒），源站可能较慢或需要代理。');
+    } on SocketException {
+      // 运行时进程没了（被系统回收/崩溃），下次调用重新拉起
+      _runtimeReady = false;
+      _loadedKey = null;
+      throw PySpiderException('$what失败：Python 运行时无响应，请重试一次。');
+    }
+    Map<String, dynamic> data;
+    try {
+      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+      data = decoded is Map
+          ? Map<String, dynamic>.from(decoded)
+          : <String, dynamic>{};
+    } catch (_) {
+      throw PySpiderException('$what失败：宿主返回了无法解析的内容（HTTP ${resp.statusCode}）。');
+    }
+    if (resp.statusCode != 200 || data['error'] != null) {
+      // 宿主 error 透传（含原生库缺失等明确提示）
+      throw PySpiderException('$what失败：${data['error'] ?? 'HTTP ${resp.statusCode}'}');
+    }
+    return data;
+  }
+
+  // ---------- 模型映射 ----------
+
+  static Vod _vod(Map raw) {
+    final j = <String, dynamic>{};
+    raw.forEach((k, v) {
+      // 部分源把 vod_id/vod_year 等写成数字，统一转字符串再进 Vod.fromJson
+      j['$k'] = (v == null || v is String) ? v : '$v';
+    });
+    return Vod.fromJson(j);
+  }
+
+  static List<Vod> _vodList(Map<String, dynamic> data) =>
+      ((data['list'] as List?) ?? [])
+          .whereType<Map>()
+          .map(_vod)
+          .where((v) => v.id.isNotEmpty || v.name.isNotEmpty)
+          .toList();
+
+  // ---------- Spider 接口 ----------
+
+  @override
+  Future<void> init(String? ext) async {
+    if (ext != null && ext.isNotEmpty) _ext = ext;
+    await _serialized(_ensureLoaded);
+  }
+
+  @override
+  Future<(List<Category>, List<Vod>)> home() async {
+    final data = await _call('/home', {}, what: 'py 源「$name」加载首页');
+    final cats = <Category>[];
+    for (final c in (data['class'] as List?) ?? []) {
+      if (c is Map) {
+        final id = '${c['type_id'] ?? ''}';
+        final catName = '${c['type_name'] ?? ''}';
+        if (id.isNotEmpty && catName.isNotEmpty) {
+          cats.add(Category(id: id, name: catName));
+        }
+      }
+    }
+    return (cats, _vodList(data));
+  }
+
+  @override
+  Future<List<Vod>> category(String typeId, int page) async {
+    final data = await _call(
+      '/category',
+      {'tid': typeId, 'pg': page},
+      what: 'py 源「$name」加载分类',
+    );
+    return _vodList(data);
+  }
+
+  @override
+  Future<Vod?> detail(String id) async {
+    final data = await _call('/detail', {'id': id}, what: 'py 源「$name」加载详情');
+    final list = _vodList(data);
+    return list.isEmpty ? null : list.first;
+  }
+
+  @override
+  Future<List<Vod>> search(String keyword) async {
+    final data = await _call(
+      '/search',
+      {'key': keyword, 'pg': 1},
+      what: 'py 源「$name」搜索',
+      timeout: const Duration(seconds: 45),
+    );
+    return _vodList(data);
+  }
+
+  @override
+  Future<({String url, bool parse, Map<String, String> headers})> play(
+      String flag, String id) async {
+    final data = await _call(
+      '/play',
+      {'flag': flag, 'id': id},
+      what: 'py 源「$name」解析播放地址',
+    );
+    final url = _playUrl(data['url']);
+    if (url.isEmpty) {
+      throw PySpiderException('py 源「$name」没有返回可播放地址。');
+    }
+    return (
+      url: url,
+      parse: _playParse(data['parse']),
+      headers: _playHeaders(data['header'] ?? data['headers']),
+    );
+  }
+
+  /// parse 可能是 0/1、bool 或 "0"/"1"/"true"。
+  static bool _playParse(dynamic v) {
+    if (v is bool) return v;
+    if (v is num) return v != 0;
+    if (v is String) {
+      final s = v.trim().toLowerCase();
+      return s == '1' || s == 'true';
+    }
+    return false;
+  }
+
+  /// url 可能是字符串，或列表（[url] 或 [名称, url] 交替形式）。
+  static String _playUrl(dynamic v) {
+    if (v is String) return v.trim();
+    if (v is List) {
+      final strs = v.map((e) => '$e'.trim()).where((e) => e.isNotEmpty).toList();
+      for (final s in strs) {
+        if (s.startsWith('http://') || s.startsWith('https://')) return s;
+      }
+      return strs.isEmpty ? '' : strs.first;
+    }
+    return v == null ? '' : '$v'.trim();
+  }
+
+  /// header 可能是 Map、JSON 字符串，或 "K: V" 多行文本。
+  static Map<String, String> _playHeaders(dynamic v) {
+    if (v is Map) {
+      return v.map((k, val) => MapEntry('$k', '$val'));
+    }
+    if (v is String && v.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(v);
+        if (decoded is Map) {
+          return decoded.map((k, val) => MapEntry('$k', '$val'));
+        }
+      } catch (_) {
+        // 不是 JSON，按多行 K: V 解析
+      }
+      final headers = <String, String>{};
+      for (final line in v.split(RegExp(r'[\r\n]+'))) {
+        final idx = line.indexOf(':');
+        if (idx > 0) {
+          headers[line.substring(0, idx).trim()] =
+              line.substring(idx + 1).trim();
+        }
+      }
+      return headers;
+    }
+    return const {};
+  }
+}

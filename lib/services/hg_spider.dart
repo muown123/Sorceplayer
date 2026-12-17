@@ -29,6 +29,33 @@ class HgSpider implements Spider {
     final network = (manifest['network'] ?? {}) as Map;
     final origins = (network['origins'] as List?) ?? [];
     return '''
+// iOS JavaScriptCore 没有 window 的 btoa/atob，插件和下面的
+// base64Encode/Decode 会用到，先补 polyfill（纯 JS 实现）。
+if (typeof btoa === 'undefined') {
+  var __B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var btoa = function(s) {
+    var out = '', i = 0;
+    while (i < s.length) {
+      var a = s.charCodeAt(i++), b = i < s.length ? s.charCodeAt(i++) : NaN,
+          c = i < s.length ? s.charCodeAt(i++) : NaN;
+      out += __B64[a >> 2] + __B64[((a & 3) << 4) | (isNaN(b) ? 0 : b >> 4)] +
+        (isNaN(b) ? '=' : __B64[((b & 15) << 2) | (isNaN(c) ? 0 : c >> 6)]) +
+        (isNaN(c) ? '=' : __B64[c & 63]);
+    }
+    return out;
+  };
+  var atob = function(s) {
+    s = String(s).replace(/=+$/, '');
+    var out = '', bits = 0, val = 0;
+    for (var i = 0; i < s.length; i++) {
+      var idx = __B64.indexOf(s[i]);
+      if (idx < 0) continue;
+      val = (val << 6) | idx; bits += 6;
+      if (bits >= 8) { bits -= 8; out += String.fromCharCode((val >> bits) & 255); }
+    }
+    return out;
+  };
+}
 var module = {exports: {}};
 var host = {
   info: {

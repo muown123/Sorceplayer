@@ -1,16 +1,37 @@
 import '../models/models.dart';
+import 'drpy_spider.dart';
 import 'hg_spider.dart';
+import 'py_spider.dart';
 import 'spider.dart';
 import 'webox_spider.dart';
 
-/// 按 Site.type 返回对应 Spider：5=HGhubX 插件，6=WeBox 明文。
-/// 其余类型返回 null（走 TvBox CMS 或二期提示）。
+/// 按 Site.type / api 返回对应 Spider：
+/// 5=HGhubX 插件，6=WeBox 明文，3=drpy JS / py 爬虫。
+/// type=3 但 api 是 csp_ jar 爬虫：iOS 跑不了 Java jar，
+/// 抛明确异常由界面提示（不静默跳过、不闪退）。
+/// 其余类型返回 null（走 TvBox CMS）。
 Spider? spiderFor(Site site) {
   switch (site.type) {
     case 5:
       return HgSpider.fromExt(site.ext ?? '{}');
     case 6:
       return WeBoxSpider(code: site.ext ?? '');
+    case 3:
+      final api = site.api.trim();
+      final lower = api.toLowerCase();
+      if (lower.contains('drpy') && lower.endsWith('.js')) {
+        return DrpySpider(
+            name: site.name, engineUrl: api, ext: site.ext ?? '');
+      }
+      if (lower.endsWith('.py')) {
+        return PySpider(name: site.name, apiUrl: api, ext: site.ext);
+      }
+      if (lower.startsWith('csp_')) {
+        throw Exception(
+            '「${site.name}」是 jar 爬虫源（$api），iOS 无法运行 Java jar，'
+            '该站跳过；同订阅里的 CMS/drpy/py 站可正常使用');
+      }
+      throw Exception('「${site.name}」爬虫源类型暂不支持（api=$api）');
     default:
       return null;
   }
