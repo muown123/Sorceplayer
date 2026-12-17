@@ -137,9 +137,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _addSubscription() async {
-    var sub = await _askSource('添加 JSON 订阅', '订阅链接（TVBox 格式）');
-    if (sub == null) return;
-    sub = await _withAutoName(sub);
+    final asked = await _askSource('添加 JSON 订阅', '订阅链接（TVBox 格式）');
+    if (asked == null) return;
+    var sub = await _withAutoName(asked);
     final key = _normKey(sub.url);
     final idx = _subs.indexWhere((s) => _normKey(s.url) == key);
     if (idx >= 0) {
@@ -242,9 +242,9 @@ class _HomePageState extends State<HomePage> {
 
   /// py 文件链接：以 .py 结尾（可带 ?query）的链接直接添加为一个站。
   Future<void> _addPyLink() async {
-    var sub = await _askSource('添加 py 文件链接', '以 .py 结尾的链接');
-    if (sub == null) return;
-    sub = await _withAutoName(sub);
+    final asked = await _askSource('添加 py 文件链接', '以 .py 结尾的链接');
+    if (asked == null) return;
+    var sub = await _withAutoName(asked);
     final path = Uri.tryParse(TvBox.normalizeUrl(sub.url))?.path ?? '';
     if (!path.toLowerCase().endsWith('.py')) {
       if (!mounted) return;
@@ -257,9 +257,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _addLive() async {
-    var live = await _askSource('添加直播源', 'M3U / TXT 链接');
-    if (live == null) return;
-    live = await _withAutoName(live);
+    final asked = await _askSource('添加直播源', 'M3U / TXT 链接');
+    if (asked == null) return;
+    var live = await _withAutoName(asked);
     final key = _normKey(live.url);
     final idx = _lives.indexWhere((s) => _normKey(s.url) == key);
     if (idx >= 0) {
