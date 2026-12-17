@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../services/source_router.dart';
 import '../services/tvbox.dart';
 import 'player_page.dart';
 
@@ -27,7 +28,10 @@ class _DetailPageState extends State<DetailPage> {
 
   Future<void> _load() async {
     try {
-      final d = await TvBox.detail(widget.site, widget.vod.id);
+      final spider = spiderFor(widget.site);
+      final d = spider != null
+          ? await spider.detail(widget.vod.id)
+          : await TvBox.detail(widget.site, widget.vod.id);
       if (!mounted) return;
       setState(() {
         _detail = d ?? widget.vod;
@@ -46,13 +50,27 @@ class _DetailPageState extends State<DetailPage> {
   bool _isDirect(String url) =>
       url.contains('.m3u8') || url.contains('.mp4') || url.contains('.flv');
 
-  void _play(String epName, String url) {
+  Future<void> _play(String epName, String url) async {
+    if (url.startsWith('hgplay://') || url.startsWith('wbplay://')) {
+      try {
+        final spider = spiderFor(widget.site)!;
+        final r = await spider.play('', url);
+        url = r.url;
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('获取播放地址失败：$e')));
+        }
+        return;
+      }
+    }
     if (!_isDirect(url)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能二期支持')),
       );
       return;
     }
+    if (!mounted) return;
     Navigator.push(
       context,
       MaterialPageRoute(

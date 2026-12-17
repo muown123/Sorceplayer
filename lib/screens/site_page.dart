@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../services/source_router.dart';
+import '../services/spider.dart';
 import '../services/tvbox.dart';
 import 'detail_page.dart';
 
@@ -20,6 +22,7 @@ class _SitePageState extends State<SitePage> {
   int _page = 1;
   bool _loading = true;
   String? _error;
+  Spider? _spider;
 
   @override
   void initState() {
@@ -36,7 +39,10 @@ class _SitePageState extends State<SitePage> {
       if (widget.site.type == 3) {
         throw Exception('该站点是爬虫源（JS/py），引擎二期支持');
       }
-      final (cats, vods) = await TvBox.home(widget.site);
+      _spider ??= spiderFor(widget.site);
+      final (cats, vods) = _spider != null
+          ? await _spider!.home()
+          : await TvBox.home(widget.site);
       if (!mounted) return;
       setState(() {
         _cats = cats;
@@ -62,7 +68,7 @@ class _SitePageState extends State<SitePage> {
       _page = 1;
     });
     try {
-      final vods = await TvBox.category(widget.site, cat.id, 1);
+      final vods = _spider != null ? await _spider!.category(cat.id, 1) : await TvBox.category(widget.site, cat.id, 1);
       if (!mounted) return;
       setState(() {
         _vods = vods;
@@ -81,7 +87,7 @@ class _SitePageState extends State<SitePage> {
     if (_currentCat == null) return;
     final next = _page + 1;
     try {
-      final vods = await TvBox.category(widget.site, _currentCat!, next);
+      final vods = _spider != null ? await _spider!.category(_currentCat!, next) : await TvBox.category(widget.site, _currentCat!, next);
       if (!mounted || vods.isEmpty) return;
       setState(() {
         _page = next;
@@ -120,7 +126,7 @@ class _SitePageState extends State<SitePage> {
       _currentCat = null;
     });
     try {
-      final vods = await TvBox.search(widget.site, keyword.trim());
+      final vods = _spider != null ? await _spider!.search(keyword.trim()) : await TvBox.search(widget.site, keyword.trim());
       if (!mounted) return;
       setState(() {
         _vods = vods;
