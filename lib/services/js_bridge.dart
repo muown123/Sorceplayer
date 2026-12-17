@@ -1,10 +1,14 @@
 import 'dart:convert';
+import 'dart:io' show GZipCodec;
+import 'dart:math' show Random;
+import 'dart:typed_data' show Uint8List;
 
 import 'package:crypto/crypto.dart' as cr;
 import 'package:flutter_js/flutter_js.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
+import 'package:pointycastle/export.dart' as pc;
 
 import 'crypto_host.dart';
 
@@ -190,6 +194,21 @@ try {
         return cr.sha1.convert(utf8.encode(a as String)).toString();
       case 'sha256':
         return cr.sha256.convert(utf8.encode(a as String)).toString();
+      case 'idjHttp':
+        return _idjHttp(a as Map);
+      case 'idjHash':
+        return _idjHash(a as Map);
+      case 'idjAes':
+        return _idjAes(a as Map);
+      case 'idjRandomHex':
+        final n = ((a as Map)['n'] as num?)?.toInt() ?? 16;
+        final rnd = Random.secure();
+        return List.generate(
+                n, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0'))
+            .join();
+      case 'idjGunzip':
+        final raw = base64.decode((a as Map)['data'] as String);
+        return utf8.decode(GZipCodec().decode(raw), allowMalformed: true);
       default:
         throw Exception('未知宿主请求 $kind');
     }
@@ -203,17 +222,28 @@ try {
     (a['headers'] as Map?)?.forEach((k, v) => headers['$k'] = '$v');
     headers.putIfAbsent('User-Agent',
         () => 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36');
-    final req = http.Request(method, uri)
-      ..headers.addAll(headers)
-      ..body = (a['body'] ?? '') as String;
-    // drpy req 的 redirect:0 表示不跟随重定向（个别规则要拿 302 头）
-    if (a['redirect'] == 0 || a['redirect'] == false) {
+    // iDuanju: cookies 对象拼 Cookie 头
+    final cookies = a['cookies'] as Map?;
+    if (cookies != null && cookies.isNotEmpty) {
+      headers['Cookie'] =
+          cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
+    }
+    final req = http.Request(method, uri)..headers.addAll(headers);
+    if (a['bodyType'] == 'base64' && a['body'] is String) {
+      req.bodyBytes = base64.decode(a['body'] as String);
+    } else {
+      req.body = (a['body'] ?? '') as String;
+    }
+    // drpy req 的 redirect:0 / iDuanju redirect:'manual' 表示不跟随重定向
+    if (a['redirect'] == 0 ||
+        a['redirect'] == false ||
+        a['redirect'] == 'manual') {
       req.followRedirects = false;
     }
     final client = http.Client();
     try {
       final resp = await client.send(req).timeout(
-          Duration(milliseconds: (a['timeoutMs'] as num?)?.toInt() ?? 15000));
+          Duration(milliseconds: ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 15000));
       final bytes = await resp.stream.toBytes();
       final hdrs = <String, String>{};
       resp.headers.forEach((k, v) => hdrs[k.toLowerCase()] = v);
@@ -251,6 +281,67 @@ try {
       // 抛错会中断整条链且被引擎 catch 吞掉后更难定位
       return {'content': '', 'headers': <String, String>{}, 'code': 0};
     }
+  }
+
+
+  /// iDuanju host.http.request：{status, body, headers, url}，
+  /// responseType=base64 时 body 为 base64，否则 UTF-8 容错文本。
+  /// 最终 URL 拿不到重定向落点时回请求 URL（插件主要用 body/status）。
+  Future<Map<String, dynamic>> _idjHttp(Map a) async {
+    final r = await _fetchBytes(a);
+    return {
+      'status': r.status,
+      'body': a['responseType'] == 'base64'
+          ? base64.encode(r.bytes)
+          : utf8.decode(r.bytes, allowMalformed: true),
+      'headers': r.headers,
+      'url': '${a['url'] ?? ''}',
+    };
+  }
+
+  /// iDuanju crypto.md5/sha*：入参 base64，返回 base64 摘要。
+  String _idjHash(Map a) {
+    final bytes = base64.decode(a['data'] as String);
+    final digest = switch (a['alg']) {
+      'md5' => cr.md5.convert(bytes),
+      'sha1' => cr.sha1.convert(bytes),
+      'sha512' => cr.sha512.convert(bytes),
+      _ => cr.sha256.convert(bytes),
+    };
+    return base64.encode(digest.bytes);
+  }
+
+  /// iDuanju crypto.aes：{op,mode:cbc|gcm,key/iv/aad/data 均 base64,
+  /// padding:'none'} → base64。CBC 无填充逐块处理（数据须 16 对齐，
+  /// 不齐时尾部零填充）；GCM 密文含末尾 16B tag。
+  String _idjAes(Map a) {
+    final encrypt = a['op'] == 'encrypt';
+    final key = base64.decode(a['key'] as String);
+    final data = base64.decode(a['data'] as String);
+    final iv = a['iv'] != null ? base64.decode(a['iv'] as String) : null;
+    if (a['mode'] == 'gcm') {
+      final cipher = pc.GCMBlockCipher(pc.AESEngine())
+        ..init(
+            encrypt,
+            pc.AEADParameters(pc.KeyParameter(key), 128,
+                iv ?? Uint8List(12),
+                a['aad'] != null
+                    ? base64.decode(a['aad'] as String)
+                    : Uint8List(0)));
+      return base64.encode(cipher.process(data));
+    }
+    final cipher = pc.CBCBlockCipher(pc.AESEngine())
+      ..init(
+          encrypt,
+          pc.ParametersWithIV(
+              pc.KeyParameter(key), iv ?? Uint8List(16)));
+    final padded = Uint8List(((data.length + 15) ~/ 16) * 16)
+      ..setAll(0, data);
+    final out = Uint8List(padded.length);
+    for (var i = 0; i < padded.length; i += 16) {
+      cipher.processBlock(padded, i, out, i);
+    }
+    return base64.encode(out);
   }
 
   List<Map<String, dynamic>> _htmlQuery(String html, String selector) {

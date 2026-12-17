@@ -50,9 +50,90 @@ class TvBox {
     return jsonDecode(text);
   }
 
+  /// 导入时自动备注名：订阅 JSON name / 插件 manifest name /
+  /// iDuanju 订阅 name / WeBox name / py 文件名 / m3u 标题，
+  /// 取不到用文件名，再取不到用域名。拉取失败不抛错，走兜底。
+  static Future<String> suggestName(String url) async {
+    String fallback() {
+      final uri = Uri.tryParse(normalizeUrl(url));
+      final seg = uri?.pathSegments.where((s) => s.isNotEmpty).toList() ?? [];
+      if (seg.isNotEmpty) {
+        var f = Uri.decodeComponent(seg.last);
+        f = f.replaceAll(
+            RegExp(r'\.(json|py|m3u8?|txt|js)$', caseSensitive: false), '');
+        if (f.isNotEmpty) return f;
+      }
+      return uri?.host ?? url;
+    }
+
+    final path = Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
+    if (path.endsWith('.py')) return fallback();
+    try {
+      final resp = await http
+          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) return fallback();
+      final text = utf8.decode(resp.bodyBytes, allowMalformed: true).trim();
+      if (text.contains('WeBox.define')) {
+        final m = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(text);
+        if (m != null) return m.group(1)!;
+      }
+      if (text.startsWith('#EXTM3U')) {
+        final m = RegExp(r'(?:name|tvg-name)="([^"]+)"').firstMatch(text);
+        if (m != null && m.group(1)!.trim().isNotEmpty) {
+          return m.group(1)!.trim();
+        }
+        return fallback();
+      }
+      var t = text;
+      if (t.startsWith('\uFEFF')) t = t.substring(1);
+      t = t
+          .split('\n')
+          .map((l) => l.trimLeft().startsWith('//') ? '' : l)
+          .join('\n');
+      final data = jsonDecode(t);
+      if (data is Map) {
+        final n = '${data['name'] ?? ''}'.trim();
+        if (n.isNotEmpty) return n;
+        if (data['manifest'] is Map) {
+          final mn = '${(data['manifest'] as Map)['name'] ?? ''}'.trim();
+          if (mn.isNotEmpty) return mn;
+        }
+        final urls = data['urls'];
+        if (urls is List && urls.length == 1 && urls.first is Map) {
+          final un = '${(urls.first as Map)['name'] ?? ''}'.trim();
+          if (un.isNotEmpty) return un;
+        }
+      }
+    } catch (_) {}
+    return fallback();
+  }
+
   /// 拉取订阅 JSON，返回站点列表。支持单仓 {sites:[]} 与多仓 {urls:[{name,url}]}。
   static Future<List<Site>> fetchSites(String subscriptionUrl,
       {int depth = 0}) async {
+    // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
+    final subPath =
+        Uri.tryParse(normalizeUrl(subscriptionUrl))?.path.toLowerCase() ?? '';
+    if (subscriptionUrl.startsWith('file://') || subPath.endsWith('.py')) {
+      final seg = Uri.tryParse(subscriptionUrl)
+              ?.pathSegments
+              .where((s) => s.isNotEmpty)
+              .toList() ??
+          [];
+      final name = seg.isEmpty
+          ? 'py源'
+          : Uri.decodeComponent(seg.last)
+              .replaceAll(RegExp(r'\.py$', caseSensitive: false), '');
+      return [
+        Site(
+            key: name,
+            name: name,
+            type: 3,
+            api: subscriptionUrl,
+            ext: null)
+      ];
+    }
     // HGhubX 插件 / WeBox 明文源：先拉原文识别，不是 TVBox 订阅结构。
     final rawResp = await http
         .get(Uri.parse(normalizeUrl(subscriptionUrl)),
@@ -77,8 +158,62 @@ class TvBox {
             ext: rawText)
       ];
     }
-    final data = await _getJson(subscriptionUrl);
-    // HGhubX 插件格式 {manifest, code}：作为一个站点加入，ext 存原文。
+    // 用已拉到的原文解析，避免二次请求：带 ticket 的插件链接
+    // （hub 类分发）二次拉取可能被限流/失效，且省一轮往返。
+    dynamic data;
+    try {
+      var t = rawText;
+      if (t.startsWith('\uFEFF')) t = t.substring(1);
+      if (t.startsWith('<')) {
+        throw Exception('链接返回的是网页不是 JSON，检查链接是否完整');
+      }
+      t = t
+          .split('\n')
+          .map((l) => l.trimLeft().startsWith('//') ? '' : l)
+          .join('\n');
+      data = jsonDecode(t);
+    } on FormatException {
+      data = await _getJson(subscriptionUrl);
+    }
+    // iDuanju 插件订阅 {name, plugins:[{id,name,manifest,type,...}]}：
+    // video/shortdrama 转 type=7 站点（api=manifest 链接，ext=type），
+    // music/comic/novel/live 暂不支持，跳过不报错。
+    if (data is Map<String, dynamic> && data['plugins'] is List) {
+      final sites = <Site>[];
+      for (final p in (data['plugins'] as List).whereType<Map>()) {
+        final type = '${p['type'] ?? ''}';
+        if (type != 'video' && type != 'shortdrama') continue;
+        final manifest = '${p['manifest'] ?? ''}';
+        if (manifest.isEmpty) continue;
+        sites.add(Site(
+          key: '${p['id'] ?? manifest}',
+          name: '${p['name'] ?? 'iDuanju插件'}',
+          type: 7,
+          api: manifest,
+          ext: type,
+        ));
+      }
+      if (sites.isEmpty) {
+        throw Exception('iDuanju 订阅里没有 video/shortdrama 插件');
+      }
+      return sites;
+    }
+    // 单个 iDuanju 插件链接 {manifest, files:{main.js}}：一个站点。
+    if (data is Map<String, dynamic> &&
+        data['manifest'] is Map &&
+        data['files'] is Map) {
+      final m = data['manifest'] as Map;
+      return [
+        Site(
+            key: '${m['id'] ?? 'idj'}',
+            name: '${m['name'] ?? 'iDuanju插件'}',
+            type: 7,
+            api: subscriptionUrl,
+            ext: '${m['type'] ?? 'video'}')
+      ];
+    }
+    // HGhubX 同族插件格式 {schemaVersion, manifest, code, updateUrls}
+    // （含 hub 分发的带 ticket 链接）：作为一个站点加入，ext 存原文。
     if (data is Map<String, dynamic> &&
         data['manifest'] is Map &&
         data['code'] is String) {

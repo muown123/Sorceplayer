@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../models/models.dart';
+import 'cover_proxy.dart';
 import 'js_bridge.dart';
 import 'spider.dart';
 
@@ -11,7 +12,15 @@ class HgSpider implements Spider {
   final String name;
   final Map<String, dynamic> manifest;
   final String code;
-  final JsBridge _bridge = JsBridge();
+  // 性能：spider 每页重建，bridge/storage 必须静态共享，否则插件
+  // session（handshake 结果）每页丢失，home/detail/play 各多一次
+  // 握手请求+ECDH。按插件 id 分桶。
+  static final _bridges = <String, JsBridge>{};
+  static final _detailCache = <String, Vod>{};
+  static final _playCache =
+      <String, ({String url, Map<String, String> headers, DateTime at})>{};
+  JsBridge get _bridge =>
+      _bridges.putIfAbsent('${manifest['id'] ?? name}', () => JsBridge());
 
   HgSpider({required this.name, required this.manifest, required this.code});
 
@@ -45,7 +54,7 @@ if (typeof btoa === 'undefined') {
     return out;
   };
   var atob = function(s) {
-    s = String(s).replace(/=+\$/, '');
+    s = String(s).replace(/=+$/, '');
     var out = '', bits = 0, val = 0;
     for (var i = 0; i < s.length; i++) {
       var idx = __B64.indexOf(s[i]);
@@ -95,7 +104,9 @@ function __call(method, args){ return module.exports[method](args); }
       cats.add(Category(id: '${s['id']}', name: '${s['label']}'));
     }
     for (final c in (catalog['channels'] as List?) ?? []) {
-      if (c['kind'] == 'video') {
+      // 同族变体（如红果吃瓜）的 channels 没有 kind 字段，全部收；
+      // 有 kind 时只收 video（post 类是图文帖）。
+      if (c['kind'] == null || c['kind'] == 'video') {
         cats.add(Category(id: '${c['id']}', name: '${c['label']}'));
       }
     }
@@ -105,12 +116,22 @@ function __call(method, args){ return module.exports[method](args); }
   Vod _vod(Map j) => Vod(
         id: '${j['id'] ?? j['video_id'] ?? ''}',
         name: (j['title'] ?? '') as String,
-        pic: (j['cover'] ?? '') as String,
-        remarks: j['total_episodes'] != null
-            ? '全${j['total_episodes']}集'
-            : (j['score'] != null ? '${j['score']}分' : ''),
+        pic: _cover((j['cover'] ?? '') as String),
+        remarks: (j['remark'] as String?)?.isNotEmpty == true
+            ? j['remark'] as String
+            : (j['total_episodes'] != null
+                ? '全${j['total_episodes']}集'
+                : (j['score'] != null && j['score'] != 0
+                    ? '${j['score']}分'
+                    : '')),
         content: j['description'] as String?,
       );
+
+  String _cover(String url) {
+    final dec = ((manifest['media'] ?? {}) as Map)['imageDecrypt'] as Map?;
+    if (dec == null || url.isEmpty) return url;
+    return CoverProxy.wrap(url, '${dec['key']}', '${dec['iv']}');
+  }
 
   List<Vod> _items(dynamic r) => (((r as Map?)?['items'] as List?) ?? [])
       .whereType<Map>()
@@ -119,17 +140,19 @@ function __call(method, args){ return module.exports[method](args); }
 
   @override
   Future<void> init(String? ext) async {
-    await _invoke('init', {});
+    await CoverProxy.ensureStarted();
   }
 
   @override
   Future<(List<Category>, List<Vod>)> home() async {
+    await CoverProxy.ensureStarted();
     final r = await _invoke('home', {'page': 1, 'size': 24});
     return (_cats, _items(r));
   }
 
   @override
   Future<List<Vod>> category(String typeId, int page) async {
+    await CoverProxy.ensureStarted();
     final r = await _invoke(
         'category', {'cate': typeId, 'page': page, 'size': 24});
     return _items(r);
@@ -137,6 +160,7 @@ function __call(method, args){ return module.exports[method](args); }
 
   @override
   Future<List<Vod>> search(String keyword) async {
+    await CoverProxy.ensureStarted();
     final r = await _invoke(
         'search', {'q': keyword, 'page': 1, 'size': 24, 'kind': 'video'});
     return _items(r);
@@ -144,6 +168,9 @@ function __call(method, args){ return module.exports[method](args); }
 
   @override
   Future<Vod?> detail(String id) async {
+    await CoverProxy.ensureStarted();
+    final cached = _detailCache[id];
+    if (cached != null) return cached;
     final r = await _invoke('detail', {'id': int.tryParse(id) ?? id});
     if (r is! Map) return null;
     final eps = ((r['episodes'] as List?) ?? [])
@@ -152,7 +179,12 @@ function __call(method, args){ return module.exports[method](args); }
             '第${e['ep_num']}集\$hgplay://$id/${e['ep_num']}')
         .join('#');
     final base = _vod(Map<String, dynamic>.from(r));
-    return Vod(
+    // 预取第 1 集播放地址（不阻塞详情页），点播放时直接命中缓存，
+    // 省掉 playback 的握手+请求往返，这是起播慢的大头。
+    // ignore: unawaited_futures
+    play('', 'hgplay://$id/1').catchError((_) =>
+        (url: '', parse: false, headers: const <String, String>{}));
+    final vod = Vod(
       id: base.id,
       name: base.name,
       pic: base.pic,
@@ -161,6 +193,8 @@ function __call(method, args){ return module.exports[method](args); }
       playFrom: '播放',
       playUrl: eps,
     );
+    _detailCache[id] = vod;
+    return vod;
   }
 
   /// flag/id 约定：id = hgplay://<videoId>/<ep>
@@ -169,6 +203,11 @@ function __call(method, args){ return module.exports[method](args); }
       String flag, String id) async {
     final m = RegExp(r'hgplay://([^/]+)/(\d+)').firstMatch(id);
     if (m == null) throw Exception('播放标识无效');
+    final hit = _playCache[id];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 10)) {
+      return (url: hit.url, parse: false, headers: hit.headers);
+    }
     final r = await _invoke('playback', {
       'id': int.tryParse(m.group(1)!) ?? m.group(1),
       'ep': int.parse(m.group(2)!),
@@ -176,6 +215,11 @@ function __call(method, args){ return module.exports[method](args); }
     final streams = (r['streams'] ?? {}) as Map;
     final url = (streams['main'] ?? r['video_url'] ?? '') as String;
     if (url.isEmpty) throw Exception('未获取到播放地址');
-    return (url: url, parse: false, headers: const <String, String>{});
+    // 同族变体的 playback 带 headers（Referer/UA），透传给播放器。
+    final headers = <String, String>{};
+    ((r['headers'] ?? {}) as Map)
+        .forEach((k, v) => headers['$k'] = '$v');
+    _playCache[id] = (url: url, headers: headers, at: DateTime.now());
+    return (url: url, parse: false, headers: headers);
   }
 }

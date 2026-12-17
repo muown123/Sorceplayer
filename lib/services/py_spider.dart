@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show SocketException;
+import 'dart:io' show File, SocketException;
 
 import 'package:http/http.dart' as http;
 import 'package:serious_python/serious_python.dart';
@@ -30,7 +30,7 @@ class PySpider implements Spider {
   @override
   final String name;
 
-  /// .py 源的绝对 URL（相对路径已由 tvbox 层解析）。
+  /// .py 源的绝对 URL，或本地文件 file:// 路径（导入的 py 文件）。
   final String apiUrl;
   String? _ext;
 
@@ -149,6 +149,22 @@ class PySpider implements Spider {
   }
 
   Future<String> _fetchCode() async {
+    // 本地导入的 py 文件：直接读文件，不走网络。
+    if (apiUrl.startsWith('file://') || apiUrl.startsWith('/')) {
+      final path = apiUrl.startsWith('file://')
+          ? Uri.parse(apiUrl).toFilePath()
+          : apiUrl;
+      String code;
+      try {
+        code = await File(path).readAsString();
+      } catch (e) {
+        throw PySpiderException('读取本地 py 源「$name」失败：$e（文件可能已被删除，请重新导入）');
+      }
+      if (!code.contains('class Spider')) {
+        throw PySpiderException('py 源「$name」内容异常：文件里没有 Spider 类。');
+      }
+      return code;
+    }
     http.Response resp;
     try {
       resp = await http

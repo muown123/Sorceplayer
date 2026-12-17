@@ -1,12 +1,13 @@
 import '../models/models.dart';
 import 'drpy_spider.dart';
 import 'hg_spider.dart';
+import 'idj_spider.dart';
 import 'py_spider.dart';
 import 'spider.dart';
 import 'webox_spider.dart';
 
 /// 按 Site.type / api 返回对应 Spider：
-/// 5=HGhubX 插件，6=WeBox 明文，3=drpy JS / py 爬虫。
+/// 5=HGhubX 插件，6=WeBox 明文，7=iDuanju 插件，3=drpy JS / py 爬虫。
 /// type=3 但 api 是 csp_ jar 爬虫：iOS 跑不了 Java jar，
 /// 抛明确异常由界面提示（不静默跳过、不闪退）。
 /// 其余类型返回 null（走 TvBox CMS）。
@@ -16,6 +17,8 @@ Spider? spiderFor(Site site) {
       return HgSpider.fromExt(site.ext ?? '{}');
     case 6:
       return WeBoxSpider(code: site.ext ?? '');
+    case 7:
+      return IdjSpider(name: site.name, manifestUrl: site.api);
     case 3:
       final api = site.api.trim();
       final lower = api.toLowerCase();
