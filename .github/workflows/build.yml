@@ -161,6 +161,30 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name sorce_player --no-overwrite .
+      - name: PiP Android 注入
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re
+          for kt in pathlib.Path('android/app/src/main/kotlin').rglob('MainActivity.kt'):
+              s = kt.read_text()
+              s = s.replace('import io.flutter.embedding.android.FlutterActivity',
+                            'import io.flutter.embedding.android.FlutterFragmentActivity')
+              s = s.replace(': FlutterActivity()', ': FlutterFragmentActivity()')
+              kt.write_text(s)
+          mf = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          s = mf.read_text()
+          if 'supportsPictureInPicture' not in s:
+              s = s.replace('android:name=".MainActivity"',
+                            'android:name=".MainActivity"\n            android:supportsPictureInPicture="true"', 1)
+              mf.write_text(s)
+          for gradle in [pathlib.Path('android/app/build.gradle.kts'),
+                         pathlib.Path('android/app/build.gradle')]:
+              if gradle.exists():
+                  s = gradle.read_text()
+                  s = s.replace('minSdk = flutter.minSdkVersion', 'minSdk = 26')
+                  s = s.replace('minSdkVersion flutter.minSdkVersion', 'minSdkVersion 26')
+                  gradle.write_text(s)
+          EOF
       - name: 安卓 TTS 查询注入
         run: |
           python3 - <<'PY'
