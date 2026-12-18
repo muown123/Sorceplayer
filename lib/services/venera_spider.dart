@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import 'js_bridge.dart';
+import 'tvbox.dart';
 
 /// Venera 漫画源引擎（class X extends ComicSource 的 .js 源）。
 ///
@@ -42,7 +43,7 @@ class VeneraSpider {
     final origin = id.startsWith('venera:') ? id.substring(7) : id;
     String code;
     if (origin.startsWith('file://')) {
-      code = await File(Uri.parse(origin).toFilePath()).readAsString();
+      code = await File(TvBox.filePath(origin)).readAsString();
     } else {
       final resp = await http.get(Uri.parse(origin), headers: const {
         'User-Agent':

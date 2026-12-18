@@ -39,20 +39,26 @@ class MediaSourceEntry {
   final String format;
   final int addedAtMs;
 
+  /// 导入时解析到的版本号（解析不到为空，旧数据无此字段）。
+  final String version;
+
   const MediaSourceEntry({
     required this.kind,
     required this.name,
     required this.origin,
     required this.format,
     required this.addedAtMs,
+    this.version = '',
   });
 
-  MediaSourceEntry copyWith({String? name}) => MediaSourceEntry(
+  MediaSourceEntry copyWith({String? name, String? version, String? format}) =>
+      MediaSourceEntry(
         kind: kind,
         name: name ?? this.name,
         origin: origin,
-        format: format,
+        format: format ?? this.format,
         addedAtMs: addedAtMs,
+        version: version ?? this.version,
       );
 
   bool get isFile => origin.startsWith('file://');
@@ -64,6 +70,7 @@ class MediaSourceEntry {
         'origin': origin,
         'format': format,
         'addedAtMs': addedAtMs,
+        'version': version,
       };
 
   factory MediaSourceEntry.fromJson(Map<String, dynamic> j) =>
@@ -74,6 +81,7 @@ class MediaSourceEntry {
         origin: '${j['origin'] ?? ''}',
         format: '${j['format'] ?? ''}',
         addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
+        version: '${j['version'] ?? ''}',
       );
 }
 
@@ -161,7 +169,7 @@ class MediaSources {
   /// 拉取链接或读取本地文件原文。
   static Future<String> fetchText(String origin) async {
     if (origin.startsWith('file://')) {
-      return File(Uri.parse(origin).toFilePath()).readAsString();
+      return File(TvBox.filePath(origin)).readAsString();
     }
     final resp = await http
         .get(Uri.parse(TvBox.normalizeUrl(origin)),
@@ -270,16 +278,54 @@ class MediaSources {
             .toList() ??
         [];
     if (seg.isNotEmpty) {
-      final f = Uri.decodeComponent(seg.last)
+      final f = TvBox.safeDecode(seg.last)
           .replaceAll(RegExp(r'\.(json|js|idjplugin)$'), '');
       if (f.isNotEmpty) return f;
     }
     return Uri.tryParse(origin)?.host ?? origin;
   }
 
+  /// 重新识别一条源的格式并回写保存（存量迁移/手动重试共用）。
+  /// 识别结果与现 format 相同或仍未知时返回原条目。
+  static Future<MediaSourceEntry> redetect(MediaSourceEntry entry) async {
+    final text = await fetchText(entry.origin);
+    final detected = detectFormat(text);
+    if (detected == entry.format || detected == 'unknown') return entry;
+    final fixed = entry.copyWith(format: detected);
+    await _persistFormat(fixed);
+    return fixed;
+  }
+
+  static Future<void> _persistFormat(MediaSourceEntry fixed) async {
+    try {
+      final list = await load(fixed.kind);
+      final i = list.indexWhere((e) => e.origin == fixed.origin);
+      if (i < 0) return;
+      list[i] = list[i].copyWith(format: fixed.format);
+      await save(fixed.kind, list);
+    } catch (_) {}
+  }
+
   /// 把一条源展开成可运行插件列表（按 kind 过滤 iDuanju type）。
+  /// 存量迁移：旧版本误识别的 format（如 MusicFree 订阅被存成
+  /// iDuanju 订阅）展开为空/报错时，用已拉到的原文重新识别，
+  /// 修正 format 并回写保存后重试一次；链接源与本地文件源都覆盖。
   static Future<List<MediaPlugin>> expand(MediaSourceEntry entry) async {
     final text = await fetchText(entry.origin);
+    try {
+      return await _expandAs(entry, text);
+    } catch (e) {
+      final detected = detectFormat(text);
+      if (detected == entry.format || detected == 'unknown') rethrow;
+      final fixed = entry.copyWith(format: detected);
+      final plugins = await _expandAs(fixed, text);
+      await _persistFormat(fixed);
+      return plugins;
+    }
+  }
+
+  static Future<List<MediaPlugin>> _expandAs(
+      MediaSourceEntry entry, String text) async {
     if (entry.format == 'venera') {
       if (!text.contains('extends ComicSource')) {
         throw Exception('不是 Venera 漫画源（缺少 extends ComicSource）');

@@ -31,7 +31,21 @@ class LegadoSpider {
   bool get isAudio => (source['bookSourceType'] as num?)?.toInt() == 1;
 
   Map<String, String> get _sourceHeaders {
-    final headers = _sourceHeaders;
+    final headers = <String, String>{
+      'User-Agent': _ua,
+      if (_base.isNotEmpty) 'Referer': _base,
+    };
+    final raw = source['header'];
+    Map? extra;
+    if (raw is Map) {
+      extra = raw;
+    } else if (raw is String && raw.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) extra = decoded;
+      } catch (_) {}
+    }
+    extra?.forEach((k, v) => headers['$k'] = '$v');
     return headers;
   }
   Map<String, dynamic> _rule(String key) =>
@@ -471,7 +485,9 @@ class _RuleEngine {
     return list.join('\n');
   }
 
-  static List<String> getStringList(dynamic ctx, String rule, String baseUrl) {
+  static List<String> getStringList(dynamic ctx, String rule, String baseUrl,
+      [int depth = 0]) {
+    if (depth > 50) throw Exception('书源规则递归过深（>50），已中止: $rule');
     var r = rule.trim();
     if (r.isEmpty) return [];
     // {{规则}} 模板（含字面文本混合）
@@ -480,7 +496,7 @@ class _RuleEngine {
         var inner = m.group(1)!.trim();
         if (inner.startsWith('@@')) inner = inner.substring(2);
         if (inner == 'key' || inner == 'page') return m.group(0)!;
-        return getString(ctx, inner, baseUrl);
+        return getStringList(ctx, inner, baseUrl, depth + 1).join('\n');
       });
       return [out];
     }
@@ -488,7 +504,7 @@ class _RuleEngine {
     final combo = _splitCombo(r);
     if (combo != null) {
       final (op, parts) = combo;
-      final lists = [for (final p in parts) getStringList(ctx, p, baseUrl)];
+      final lists = [for (final p in parts) getStringList(ctx, p, baseUrl, depth + 1)];
       switch (op) {
         case '||':
           for (final l in lists) {
@@ -609,7 +625,9 @@ class _RuleEngine {
     return [for (final el in elements) _text(el)];
   }
 
-  static List<dom.Element> getElements(dynamic ctx, String rule) {
+  static List<dom.Element> getElements(dynamic ctx, String rule,
+      [int depth = 0]) {
+    if (depth > 50) throw Exception('书源规则递归过深（>50），已中止: $rule');
     var r = rule.trim();
     if (r.startsWith('@@')) r = r.substring(2);
     if (r.startsWith('@js:') ||
@@ -622,7 +640,7 @@ class _RuleEngine {
     final combo = _splitCombo(r);
     if (combo != null) {
       final (op, parts) = combo;
-      final lists = [for (final p in parts) getElements(ctx, p)];
+      final lists = [for (final p in parts) getElements(ctx, p, depth + 1)];
       if (op == '||') {
         for (final l in lists) {
           if (l.isNotEmpty) return l;

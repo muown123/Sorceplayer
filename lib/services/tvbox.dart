@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
@@ -12,6 +13,9 @@ class TvBox {
   /// 规范化用户粘贴的订阅链接：补 https://，截掉 .json 后粘连的中文注释。
   static String normalizeUrl(String raw) {
     var u = raw.trim();
+    // 本地文件 URI 原样返回：走 http 那套（补 https:// + encodeFull）
+    // 会把中文文件名的 %XX 二次编码/校验，报 Illegal percent encoding。
+    if (u.startsWith('file://')) return u;
     final m = RegExp(r"https?://[^\s']+|[^\s']+\.json[^\s']*")
         .firstMatch(u);
     if (m != null) u = m.group(0)!;
@@ -30,6 +34,32 @@ class TvBox {
       u = 'https://$u';
     }
     return Uri.encodeFull(u);
+  }
+
+  /// 安全解码一个 URI 组件：已解码的中文/裸 % 不抛错，原样返回。
+  static String safeDecode(String s) {
+    try {
+      return Uri.decodeComponent(s);
+    } catch (_) {
+      return s;
+    }
+  }
+
+  /// file:// URI → 本地路径。存量条目可能存坏（二次编码 %25XX、
+  /// 裸中文未编码、% 后非十六进制），逐级兜底自愈，不抛
+  /// Illegal percent encoding。
+  static String filePath(String uri) {
+    try {
+      return Uri.parse(uri).toFilePath();
+    } catch (_) {}
+    var p = uri.replaceFirst(RegExp(r'^file://'), '');
+    // 二次编码：%25E7%259C%258B -> %E7%9C%8B -> 中文
+    for (var i = 0; i < 2 && p.contains('%'); i++) {
+      final d = safeDecode(p);
+      if (d == p) break;
+      p = d;
+    }
+    return p;
   }
 
   static Future<dynamic> _getJson(String url) async {
@@ -60,7 +90,7 @@ class TvBox {
       final uri = Uri.tryParse(normalizeUrl(url));
       final seg = uri?.pathSegments.where((s) => s.isNotEmpty).toList() ?? [];
       if (seg.isNotEmpty) {
-        var f = Uri.decodeComponent(seg.last);
+        var f = safeDecode(seg.last);
         f = f.replaceAll(
             RegExp(r'\.(json|py|m3u8?|txt|js)$', caseSensitive: false), '');
         if (f.isNotEmpty) return f;
@@ -111,8 +141,108 @@ class TvBox {
     return fallback();
   }
 
+
+  /// 从源原文解析版本号：JSON 的 manifest.version / version /
+  /// bookSourceVersion、Venera 仓库/Legado 数组首项、JS/py 的
+  /// version = 'x' / version: 'x' / @version。解析不到返回 null。
+  static String? parseVersion(String text) {
+    String? clean(dynamic v) {
+      final s = '${v ?? ''}'.trim();
+      if (s.isEmpty || s.length > 30 || s.contains(' ')) return null;
+      return RegExp(r'^v?\d').hasMatch(s) ? s : null;
+    }
+
+    try {
+      var t = text.trim();
+      if (t.startsWith('\uFEFF')) t = t.substring(1);
+      final data = jsonDecode(t);
+      if (data is Map) {
+        final m = data['manifest'];
+        if (m is Map) {
+          final v = clean(m['version']);
+          if (v != null) return v;
+        }
+        return clean(data['version']) ?? clean(data['bookSourceVersion']);
+      }
+      if (data is List) {
+        for (final e in data.whereType<Map>()) {
+          final v = clean(e['version']) ?? clean(e['bookSourceVersion']);
+          if (v != null) return v;
+        }
+        return null;
+      }
+    } catch (_) {}
+    for (final re in [
+      RegExp(r'@version\s+([^\s*]+)'),
+      RegExp(r"bookSourceVersion[\"']?\s*[:=]\s*[\"']?([^\"',\s}]+)"),
+      RegExp(r"(?<![A-Za-z])version[\"']?\s*[:=]\s*[\"']([^\"']+)[\"']",
+          caseSensitive: false),
+    ]) {
+      final v = clean(re.firstMatch(text)?.group(1));
+      if (v != null) return v;
+    }
+    return null;
+  }
+
+  static String _v(String? v) {
+    final s = (v ?? '').trim();
+    if (s.isEmpty) return '';
+    return s.toLowerCase().startsWith('v') ? s : 'v$s';
+  }
+
+  /// 覆盖弹窗的版本文案：旧→新；旧未知只显示新；新未知显示版本未知。
+  static String versionLine(String? oldVersion, String? newVersion) {
+    final o = _v(oldVersion), n = _v(newVersion);
+    if (o.isNotEmpty && n.isNotEmpty) {
+      return o == n ? '当前 $o，覆盖更新至 $n（版本相同）。' : '当前 $o，覆盖更新至 $n。';
+    }
+    if (n.isNotEmpty) return '覆盖更新至 $n。';
+    if (o.isNotEmpty) return '当前 $o，新版本未知。';
+    return '新版本未知。';
+  }
+
+  /// 拉取链接/读取本地文件并解析版本，失败返回 null（不抛错）。
+  static Future<String?> fetchVersion(String url) async {
+    try {
+      if (url.startsWith('file://')) {
+        return parseVersion(
+            await File(filePath(url)).readAsString());
+      }
+      final resp = await http
+          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) return null;
+      return parseVersion(utf8.decode(resp.bodyBytes, allowMalformed: true));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 订阅站点列表内存缓存：点开订阅不再每次重拉（插件类订阅含
+  // 整份代码，ticket 链接经代理节点拉取很慢）。10 分钟 TTL，
+  // 「全部更新」走 forceRefresh 绕过。
+  static final _sitesCache =
+      <String, ({List<Site> sites, DateTime at})>{};
+
   /// 拉取订阅 JSON，返回站点列表。支持单仓 {sites:[]} 与多仓 {urls:[{name,url}]}。
   static Future<List<Site>> fetchSites(String subscriptionUrl,
+      {int depth = 0, bool forceRefresh = false}) async {
+    if (depth == 0 && !forceRefresh) {
+      final hit = _sitesCache[subscriptionUrl];
+      if (hit != null &&
+          DateTime.now().difference(hit.at) <
+              const Duration(minutes: 10)) {
+        return hit.sites;
+      }
+    }
+    final sites = await _fetchSitesRaw(subscriptionUrl, depth: depth);
+    if (depth == 0) {
+      _sitesCache[subscriptionUrl] = (sites: sites, at: DateTime.now());
+    }
+    return sites;
+  }
+
+  static Future<List<Site>> _fetchSitesRaw(String subscriptionUrl,
       {int depth = 0}) async {
     // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
     final subPath =
@@ -125,7 +255,7 @@ class TvBox {
           [];
       final name = seg.isEmpty
           ? 'py源'
-          : Uri.decodeComponent(seg.last)
+          : safeDecode(seg.last)
               .replaceAll(RegExp(r'\.py$', caseSensitive: false), '');
       return [
         Site(

@@ -54,7 +54,29 @@ class JsBridge {
   static const _maxCacheBytes = 16 * 1024 * 1024;
   static const _maxPump = 100;
 
+  // 同一 bridge 的 call 串行执行：detail 预取与用户点播并发跑同一
+  // 插件会互相覆盖 storage 快照、重复握手，服务端还可能限流，
+  // 表现为获取播放链接失败。排队后预取先完成，点播命中缓存。
+  Future<void> _queue = Future.value();
+
   Future<dynamic> call({
+    required String bootstrap,
+    required String pluginCode,
+    required String method,
+    required Map<String, dynamic> args,
+    bool freshRuntimePerRound = false,
+  }) {
+    final run = _queue.then((_) => _callInner(
+        bootstrap: bootstrap,
+        pluginCode: pluginCode,
+        method: method,
+        args: args,
+        freshRuntimePerRound: freshRuntimePerRound));
+    _queue = run.then((_) {}, onError: (_) {});
+    return run;
+  }
+
+  Future<dynamic> _callInner({
     required String bootstrap,
     required String pluginCode,
     required String method,
@@ -80,6 +102,53 @@ function __hostCall(kind, a) {
   var e = new Error('__need');
   e.__need = __pendingNeed;
   throw e;
+}
+// iOS JavaScriptCore 无 atob/btoa，桥层统一注入（所有引擎共用）。
+// btoa：二进制字符串（全 <=255）按标准语义；含中文等 >255 时先 UTF-8 编码。
+// atob：标准二进制解码；结果是合法 UTF-8 且含多字节时还原为文本。
+if (typeof globalThis.atob === 'undefined' || typeof globalThis.btoa === 'undefined') {
+  var __b64c = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  globalThis.btoa = function (s) {
+    s = String(s);
+    var bin = s;
+    for (var i = 0; i < s.length; i++) {
+      if (s.charCodeAt(i) > 255) {
+        bin = unescape(encodeURIComponent(s));
+        break;
+      }
+    }
+    var out = '';
+    for (var j = 0; j < bin.length; j += 3) {
+      var a = bin.charCodeAt(j),
+          b = j + 1 < bin.length ? bin.charCodeAt(j + 1) : 0,
+          c = j + 2 < bin.length ? bin.charCodeAt(j + 2) : 0;
+      out += __b64c.charAt(a >> 2) + __b64c.charAt(((a & 3) << 4) | (b >> 4)) +
+        (j + 1 < bin.length ? __b64c.charAt(((b & 15) << 2) | (c >> 6)) : '=') +
+        (j + 2 < bin.length ? __b64c.charAt(c & 63) : '=');
+    }
+    return out;
+  };
+  globalThis.atob = function (s) {
+    s = String(s).replace(/[^A-Za-z0-9+/=]/g, '');
+    var out = '';
+    for (var i = 0; i < s.length; i += 4) {
+      var a = __b64c.indexOf(s.charAt(i)), b = __b64c.indexOf(s.charAt(i + 1));
+      var c = s.charAt(i + 2) === '=' ? -1 : __b64c.indexOf(s.charAt(i + 2));
+      var d = s.charAt(i + 3) === '=' ? -1 : __b64c.indexOf(s.charAt(i + 3));
+      if (a < 0 || b < 0) break;
+      out += String.fromCharCode((a << 2) | (b >> 4));
+      if (c >= 0) out += String.fromCharCode(((b & 15) << 4) | (c >> 2));
+      if (d >= 0) out += String.fromCharCode(((c & 3) << 6) | d);
+    }
+    var hasHigh = false;
+    for (var k = 0; k < out.length; k++) {
+      if (out.charCodeAt(k) >= 128) { hasHigh = true; break; }
+    }
+    if (hasHigh) {
+      try { return decodeURIComponent(escape(out)); } catch (e) {}
+    }
+    return out;
+  };
 }
 $bootstrap
 $pluginCode

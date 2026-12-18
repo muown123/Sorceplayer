@@ -233,7 +233,8 @@ class HlsProxy {
   }
 
   /// 预处理：拉 playlist、去广告、缓存。返回 (播放地址, 去掉的广告秒数)。
-  /// 任何失败回退原地址、秒数 0。
+  /// 只有真去掉广告段才返回本地代理地址；无广告/任何失败都回退
+  /// 原地址直连、秒数 0。
   static Future<({String url, double strippedSeconds})> prepare(
       String url, Map<String, String> headers) async {
     if (!isHls(url)) return (url: url, strippedSeconds: 0.0);
@@ -252,6 +253,10 @@ class HlsProxy {
           } catch (_) {}
         }
       }
+      // 没去掉广告就不走代理：直连原地址（Build #22 回归修复，
+      // AVPlayer 连 127.0.0.1 本地代理会被 ATS 拦，绝大多数源
+      // 本来就没有前置广告段，没必要冒这个险）。
+      if (stripped <= 0) return (url: url, strippedSeconds: 0.0);
       return (url: _wrap(url, headers), strippedSeconds: stripped);
     } catch (_) {
       return (url: url, strippedSeconds: 0.0);
