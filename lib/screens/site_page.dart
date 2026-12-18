@@ -7,6 +7,7 @@ import '../services/spider.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
 import 'detail_page.dart';
+import 'source_config_page.dart';
 
 /// 站点页：分类 chips + 影片网格 + 搜索（type=1 CMS）。
 class SitePage extends StatefulWidget {
@@ -307,6 +308,20 @@ class _SitePageState extends State<SitePage> {
       appBar: AppBar(
         title: Text(widget.site.name),
         actions: [
+          IconButton(
+            tooltip: '源配置',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => SourceConfigPage(
+                  title: widget.site.name,
+                  configKey: widget.site.api,
+                  isServer: widget.site.type == 9,
+                ),
+              ),
+            ),
+            icon: const Icon(Icons.tune),
+          ),
           IconButton(onPressed: _search, icon: const Icon(Icons.search)),
           IconButton(
               onPressed: () => _loadHome(force: true),

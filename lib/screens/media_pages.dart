@@ -7,18 +7,21 @@ import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:video_player/video_player.dart';
 
 import '../services/favorites.dart';
+import '../services/plugin_registry.dart';
 import '../services/file_pick.dart';
 import '../services/media_sources.dart';
+import '../services/music_player_service.dart';
 import '../services/tvbox.dart';
 import '../services/offline.dart';
 import '../services/zip_import.dart';
 import '../services/store.dart';
+import '../widgets/glass.dart';
 import 'audiobook_page.dart';
 import 'group_picker.dart';
 import 'name_remark_dialog.dart';
+import 'source_config_page.dart';
 
 /// 音乐 / 漫画 / 小说页面：源管理（链接+文件）、浏览、搜索、
 /// 详情、漫画/小说阅读器、音乐播放器。排版仿映匣：
@@ -65,6 +68,39 @@ Widget _cover(String url, {double? width, double? height}) {
       child: const Icon(Icons.broken_image_outlined, color: Colors.white38),
     ),
   );
+}
+
+/// 所有分类源统一菜单（订阅/直播/音乐/漫画/小说/听书同款）：
+/// 复制链接/改名备注/置顶/上移/下移/禁用/移动到分组/删除。
+List<PopupMenuEntry<String>> sourceMenuItems(
+        {required bool pinned, required bool enabled, bool redetect = false}) =>
+    [
+      const PopupMenuItem(value: 'copy', child: Text('复制链接')),
+      const PopupMenuItem(value: 'rename', child: Text('改名 / 备注')),
+      PopupMenuItem(value: 'pin', child: Text(pinned ? '取消置顶' : '置顶')),
+      const PopupMenuItem(value: 'up', child: Text('上移')),
+      const PopupMenuItem(value: 'down', child: Text('下移')),
+      PopupMenuItem(value: 'toggle', child: Text(enabled ? '禁用' : '启用')),
+      const PopupMenuItem(value: 'group', child: Text('移动到分组')),
+      if (redetect)
+        const PopupMenuItem(value: 'redetect', child: Text('重新识别')),
+      const PopupMenuItem(value: 'config', child: Text('源配置')),
+      const PopupMenuItem(value: 'delete', child: Text('删除')),
+    ];
+
+/// 长按源条目弹同款菜单（位置取屏幕中部偏右，与三点菜单一致）。
+Future<void> showSourceMenu(
+    BuildContext context,
+    List<PopupMenuEntry<String>> items,
+    Future<void> Function(String) onSelected) async {
+  final size = MediaQuery.sizeOf(context);
+  final v = await showMenu<String>(
+    context: context,
+    position: RelativeRect.fromLTRB(
+        size.width * 0.45, size.height * 0.32, 24, 0),
+    items: items,
+  );
+  if (v != null) await onSelected(v);
 }
 
 /// 添加源：链接 / 文件，识别格式后保存。返回是否成功。
@@ -187,11 +223,14 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
               group: old.group,
               remark: old.remark,
               name: old.userNamed ? old.name : entry.name,
-              userNamed: old.userNamed));
+              userNamed: old.userNamed,
+              pinned: old.pinned,
+              enabled: old.enabled));
         } else {
           entries.add(entry);
         }
         await MediaSources.save(MediaKind.audiobook, entries);
+        MediaSources.invalidateCaches();
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text('已导入听书插件「${zip.name}」，到「听书」页使用')));
         return true;
@@ -238,16 +277,15 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     // 格式与页面类别对不上时指路，不乱存。
     final expect = switch (format) {
       'venera' || 'venera-repo' => MediaKind.comic,
-      'legado' => MediaKind.novel,
+      // Legado 按 bookSourceType 路由（压缩包先解码再判类型）
+      'legado' => MediaSources.legadoKindOf(text),
       'lx' => MediaKind.music,
       'ctts' => MediaKind.audiobook,
       _ => kind,
     };
-    // 听书页添加 Legado 书源：存小说名下，听书页书架/源列表会一并读取。
-    final targetKind =
-        (kind == MediaKind.audiobook && format == 'legado')
-            ? MediaKind.novel
-            : kind;
+    // Legado 直接存到它自己的分类（在漫画页加漫画书源、小说页加
+    // 小说书源、听书页加音频源都对得上；对不上时下方指路）。
+    final targetKind = format == 'legado' ? expect : kind;
     if (expect != kind && targetKind == kind) {
       toast('这是${expect.label}源，请到「${expect.label}」页添加');
       return false;
@@ -282,7 +320,9 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
           group: old.group,
           remark: old.remark,
           name: old.userNamed && manualName.isEmpty ? old.name : entry.name,
-          userNamed: old.userNamed || entry.userNamed);
+          userNamed: old.userNamed || entry.userNamed,
+          pinned: old.pinned,
+          enabled: old.enabled);
     }
     var updated = false;
     if (idx >= 0) {
@@ -311,6 +351,8 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     }
     await writeFile?.call();
     await MediaSources.save(targetKind, entries);
+    // 覆盖更新后清代码缓存，下次展开强制拉新代码立即生效。
+    MediaSources.invalidateCaches();
     final vText = version.isEmpty
         ? ''
         : ' v${version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}';
@@ -363,6 +405,77 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
     await MediaSources.save(widget.kind, _entries);
     await _load();
   }
+
+  /// 与点播源同款菜单动作（复制/改名/置顶/上下移/禁用/分组/重新识别/删除）。
+  Future<void> _menuAction(int i, String v) async {
+    final e = _entries[i];
+    switch (v) {
+      case 'copy':
+        await Clipboard.setData(ClipboardData(text: e.origin));
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('链接已复制')));
+        }
+      case 'rename':
+        await _rename(i);
+      case 'pin':
+        _entries[i] = e.copyWith(pinned: !e.pinned);
+        await MediaSources.save(widget.kind, _entries);
+        await _load();
+      case 'toggle':
+        _entries[i] = e.copyWith(enabled: !e.enabled);
+        await MediaSources.save(widget.kind, _entries);
+        await _load();
+      case 'up':
+        if (i > 0) {
+          _entries.insert(i - 1, _entries.removeAt(i));
+          await MediaSources.save(widget.kind, _entries);
+          await _load();
+        }
+      case 'down':
+        if (i < _entries.length - 1) {
+          _entries.insert(i + 1, _entries.removeAt(i));
+          await MediaSources.save(widget.kind, _entries);
+          await _load();
+        }
+      case 'group':
+        final picked = await pickGroup(context, current: e.group);
+        if (picked == null) return;
+        _entries[i] = e.copyWith(group: picked);
+        await MediaSources.save(widget.kind, _entries);
+        await _load();
+      case 'redetect':
+        try {
+          final fixed = await MediaSources.redetect(e);
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(fixed.format == e.format
+                    ? '格式无变化：${MediaSources.formatLabel(e.format)}'
+                    : '已重新识别为 ${MediaSources.formatLabel(fixed.format)}')));
+          }
+        } catch (err) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('重新识别失败：$err')));
+          }
+        }
+        await _load();
+      case 'config':
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) =>
+                SourceConfigPage(title: e.name, configKey: e.origin),
+          ),
+        );
+      case 'delete':
+        _entries.removeAt(i);
+        await MediaSources.save(widget.kind, _entries);
+        MediaSources.invalidateCaches();
+        await _load();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -390,68 +503,30 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                         leading: Icon(e.isFile
                             ? Icons.insert_drive_file_outlined
                             : Icons.link),
-                        title: Text(e.name),
+                        title: Text(e.name,
+                            style: e.enabled
+                                ? null
+                                : TextStyle(
+                                    color: Theme.of(ctx)
+                                        .colorScheme
+                                        .onSurfaceVariant)),
                         subtitle: Text(withRemark(
                             '${MediaSources.formatLabel(e.format)}${e.version.isEmpty ? '' : ' · v${e.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}',
                             e.remark)),
-                        onLongPress: () async {
-                          await Clipboard.setData(
-                              ClipboardData(text: e.origin));
-                          if (ctx.mounted) {
-                            ScaffoldMessenger.of(ctx).showSnackBar(
-                                const SnackBar(content: Text('链接已复制')));
-                          }
-                        },
+                        onLongPress: () => showSourceMenu(
+                            ctx,
+                            sourceMenuItems(
+                                pinned: e.pinned,
+                                enabled: e.enabled,
+                                redetect: true),
+                            (v) => _menuAction(i, v)),
                         trailing: PopupMenuButton<String>(
                           icon: const Icon(Icons.more_vert),
-                          onSelected: (v) async {
-                            if (v == 'rename') {
-                              await _rename(i);
-                            } else if (v == 'copy') {
-                              await Clipboard.setData(
-                                  ClipboardData(text: e.origin));
-                              if (ctx.mounted) {
-                                ScaffoldMessenger.of(ctx).showSnackBar(
-                                    const SnackBar(
-                                        content: Text('链接已复制')));
-                              }
-                            } else if (v == 'redetect') {
-                              try {
-                                final fixed =
-                                    await MediaSources.redetect(e);
-                                if (ctx.mounted) {
-                                  ScaffoldMessenger.of(ctx).showSnackBar(
-                                      SnackBar(
-                                          content: Text(fixed.format ==
-                                                  e.format
-                                              ? '格式无变化：${MediaSources.formatLabel(e.format)}'
-                                              : '已重新识别为 ${MediaSources.formatLabel(fixed.format)}')));
-                                }
-                              } catch (err) {
-                                if (ctx.mounted) {
-                                  ScaffoldMessenger.of(ctx).showSnackBar(
-                                      SnackBar(
-                                          content: Text('重新识别失败：$err')));
-                                }
-                              }
-                              await _load();
-                            } else if (v == 'delete') {
-                              _entries.removeAt(i);
-                              await MediaSources.save(
-                                  widget.kind, _entries);
-                              await _load();
-                            }
-                          },
-                          itemBuilder: (ctx) => [
-                            const PopupMenuItem(
-                                value: 'rename', child: Text('改名 / 备注')),
-                            const PopupMenuItem(
-                                value: 'copy', child: Text('复制链接')),
-                            const PopupMenuItem(
-                                value: 'redetect', child: Text('重新识别')),
-                            const PopupMenuItem(
-                                value: 'delete', child: Text('删除')),
-                          ],
+                          onSelected: (v) => _menuAction(i, v),
+                          itemBuilder: (ctx) => sourceMenuItems(
+                              pinned: e.pinned,
+                              enabled: e.enabled,
+                              redetect: true),
                         ),
                       ),
                     );
@@ -468,6 +543,155 @@ String _emptyHint(MediaKind kind) => switch (kind) {
       MediaKind.audiobook => '可导入听书插件 zip，或添加 Legado 书源',
     };
 
+
+/// 仓库/订阅/源包的源列表页：点仓库先看源列表（名称/版本/描述），
+/// 点单个源才加载其代码进浏览；只处理当前条目，不牵连其他源。
+class RepoSourceListPage extends StatefulWidget {
+  final MediaKind kind;
+  final MediaSourceEntry entry;
+  final bool audiobook;
+  const RepoSourceListPage(
+      {super.key,
+      required this.kind,
+      required this.entry,
+      this.audiobook = false});
+
+  @override
+  State<RepoSourceListPage> createState() => _RepoSourceListPageState();
+}
+
+class _RepoSourceListPageState extends State<RepoSourceListPage> {
+  List<MediaPlugin> _plugins = [];
+  bool _loading = true;
+  String? _error;
+  final _searchCtl = TextEditingController();
+  String _query = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _searchCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      _plugins = await MediaSources.expand(widget.entry);
+    } catch (e) {
+      _error = '$e';
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final shown = _query.isEmpty
+        ? _plugins
+        : _plugins
+            .where((p) =>
+                p.name.toLowerCase().contains(_query.toLowerCase()) ||
+                p.description.toLowerCase().contains(_query.toLowerCase()))
+            .toList();
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(widget.entry.name),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: '刷新源列表',
+            onPressed: () {
+              MediaSources.invalidateCaches();
+              _load();
+            },
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: TextField(
+              controller: _searchCtl,
+              decoration: InputDecoration(
+                hintText: '搜索源（共 ${_plugins.length} 个）',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(28)),
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _query = v.trim()),
+            ),
+          ),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _error != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Text('源列表加载失败：$_error',
+                              textAlign: TextAlign.center),
+                        ),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.only(bottom: 32),
+                        itemCount: shown.length,
+                        itemBuilder: (ctx, i) {
+                          final plugin = shown[i];
+                          final sub = [
+                            if (plugin.version.isNotEmpty)
+                              'v${plugin.version}',
+                            if (plugin.description.isNotEmpty)
+                              plugin.description,
+                          ].join(' · ');
+                          return ListTile(
+                            leading: Icon(
+                              switch (widget.kind) {
+                                MediaKind.music => Icons.music_note,
+                                MediaKind.comic => Icons.menu_book,
+                                MediaKind.novel => Icons.book,
+                                MediaKind.audiobook => Icons.headphones,
+                              },
+                              color: cs.primary,
+                            ),
+                            title: Text(plugin.name),
+                            subtitle: sub.isEmpty
+                                ? null
+                                : Text(sub,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => MediaHomePage(
+                                  kind: widget.kind,
+                                  audiobook: widget.audiobook,
+                                  initialPlugin: plugin,
+                                  onlyEntry: widget.entry,
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// 音乐/漫画/小说主页（仿映匣漫画页排版）。
 class MediaHomePage extends StatefulWidget {
   final MediaKind kind;
@@ -479,12 +703,17 @@ class MediaHomePage extends StatefulWidget {
   /// 从点播源页点某个源条目进来时带上，默认选中该条目展开的第一个插件
   /// （仓库/订阅展开多个时定位到被点的那个源，不总是列表第一个）。
   final MediaSourceEntry? initialEntry;
+
+  /// 只加载这一个条目（从点播源点某个源/仓库列表点单个源进来）：
+  /// 不牵连展开其他已导入条目。
+  final MediaSourceEntry? onlyEntry;
   const MediaHomePage(
       {super.key,
       required this.kind,
       this.audiobook = false,
       this.initialPlugin,
-      this.initialEntry});
+      this.initialEntry,
+      this.onlyEntry});
 
   @override
   State<MediaHomePage> createState() => _MediaHomePageState();
@@ -531,10 +760,12 @@ class _MediaHomePageState extends State<MediaHomePage> {
     setState(() {
       _loading = true;
       _error = null;
-      _step = '读取源列表…';
+      _step = '';
     });
     try {
-      _entries = await MediaSources.load(kind);
+      _entries = widget.onlyEntry != null
+          ? [widget.onlyEntry!]
+          : await MediaSources.load(kind);
       _progress = (await _loadProgress())
           .where((e) => e['kind'] == kind.name)
           .toList();
@@ -546,10 +777,13 @@ class _MediaHomePageState extends State<MediaHomePage> {
           .toList();
       _plugins = [];
       final pluginOrigins = <String>[];
-      for (final e in _entries) {
-        if (mounted) setState(() => _step = '展开源：${e.name}…');
+      // 插件页停用的插件不进浏览（注册表禁用名单）
+      final disabled = await PluginRegistry.disabledManifests();
+      for (final e in _entries.where((e) => e.enabled)) {
         try {
-          final expanded = await MediaSources.expand(e);
+          final expanded = (await MediaSources.expand(e))
+              .where((pl) => !disabled.contains(pl.manifestUrl))
+              .toList();
           _plugins.addAll(expanded);
           pluginOrigins.addAll(List.filled(expanded.length, e.origin));
         } catch (_) {}
@@ -833,6 +1067,8 @@ class _MediaHomePageState extends State<MediaHomePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
+      floatingActionButton: _isMusic ? const _MusicFab() : null,
+      floatingActionButtonLocation: const _RightMiddleFabLocation(),
       appBar: AppBar(
         title: Text(_label),
         actions: [
@@ -979,7 +1215,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                           Text(
                               _entries.isEmpty
                                   ? '还没有$_label源\n${_emptyHint(kind)}'
-                                  : '已保存 ${_entries.length} 个源，但暂时没能展开\n${_emptyHint(kind)}\n可在源管理里点「重新识别」重试',
+                                  : '已保存 ${_entries.length} 个源，但暂时加载失败\n${_emptyHint(kind)}\n可在源管理里点「重新识别」重试',
                               textAlign: TextAlign.center,
                               style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                           const SizedBox(height: 16),
@@ -1842,97 +2078,72 @@ class MusicPlayerPage extends StatefulWidget {
 }
 
 class _MusicPlayerPageState extends State<MusicPlayerPage> {
-  late int _index = widget.index;
-  VideoPlayerController? _player;
-  bool _loading = true;
-  String? _error;
-  String _quality = '320k';
+  final _svc = MusicPlayerService.instance;
   bool _showLyrics = false;
   bool _fav = false;
-  List<({int sec, String text})> _lyrics = [];
+  int _favIndex = -1;
+  final _lyricScroll = ScrollController();
+  int _lastLyricLine = -2;
 
-  Map<String, dynamic> get _track => widget.tracks[_index];
+  Map<String, dynamic> get _track => _svc.track ?? widget.tracks[widget.index];
 
   @override
   void initState() {
     super.initState();
-    _play();
+    _svc.addListener(_onSvc);
+    // 返回不停止：播放器在全局服务里。同一队列（悬浮按钮回来/点正在播的歌）
+    // 不重新解析；新队列才开播。
+    if (!_svc.isSameQueue(widget.plugin, widget.tracks, widget.index)) {
+      _svc.playQueue(widget.plugin, widget.tracks, widget.index);
+    }
+    _refreshFav();
   }
 
   @override
   void dispose() {
-    _player?.dispose();
+    // 只摘监听，不 dispose 播放器——音乐继续播，列表页悬浮按钮接管。
+    _svc.removeListener(_onSvc);
+    _lyricScroll.dispose();
     super.dispose();
   }
 
-  Future<void> _refreshFav() async {
-    if (widget.plugin.audio) return; // 有声书章节不按歌曲收藏
-    final fav = await Favorites.isMediaFav(
-        Favorites.musicKey(widget.plugin, _track));
-    if (mounted) setState(() => _fav = fav);
-  }
-
-  Future<void> _play() async {
-    _refreshFav();
-    setState(() {
-      _loading = true;
-      _error = null;
-      _lyrics = [];
-    });
-    try {
-      final media = IdjMedia(widget.plugin);
-      final r = await media.playTrack(_track, _quality);
-      await _player?.dispose();
-      final player = VideoPlayerController.networkUrl(Uri.parse(r.url),
-          httpHeaders: r.headers);
-      _player = player;
-      await player.initialize();
-      player.addListener(_onTick);
-      await player.play();
-      final ly = await media.lyrics(_track);
-      _lyrics = _parseLrc(ly.lrc);
-    } catch (e) {
-      _error = '播放失败：$e\n音乐源后端不稳定，可换个源或音质重试';
-    }
-    if (mounted) setState(() => _loading = false);
-  }
-
-  void _onTick() {
-    final p = _player;
-    if (p == null || !mounted) return;
-    if (p.value.isCompleted && _index < widget.tracks.length - 1) {
-      _index++;
-      _play();
-      return;
-    }
+  void _onSvc() {
+    if (!mounted) return;
+    if (_svc.index != _favIndex) _refreshFav();
     setState(() {});
   }
 
-  List<({int sec, String text})> _parseLrc(String lrc) {
-    final out = <({int sec, String text})>[];
-    final re = RegExp(r'\[(\d+):(\d+)(?:\.\d+)?\](.*)');
-    for (final line in lrc.split('\n')) {
-      final m = re.firstMatch(line.trim());
-      if (m == null) continue;
-      final text = m.group(3)!.trim();
-      if (text.isEmpty) continue;
-      out.add((
-        sec: int.parse(m.group(1)!) * 60 + int.parse(m.group(2)!),
-        text: text
-      ));
-    }
-    return out;
+  Future<void> _refreshFav() async {
+    _favIndex = _svc.index;
+    if (widget.plugin.audio) return; // 有声书章节不按歌曲收藏
+    final fav = await Favorites.isMediaFav(
+        Favorites.musicKey(_svc.plugin ?? widget.plugin, _track));
+    if (mounted) setState(() => _fav = fav);
   }
 
   @override
   Widget build(BuildContext context) {
-    final player = _player;
+    final player = _svc.player;
     final pos = player?.value.position ?? Duration.zero;
     final dur = player?.value.duration ?? Duration.zero;
     final playing = player?.value.isPlaying ?? false;
     var currentLyric = -1;
-    for (var i = 0; i < _lyrics.length; i++) {
-      if (_lyrics[i].sec <= pos.inSeconds) currentLyric = i;
+    for (var i = 0; i < _svc.lyrics.length; i++) {
+      final sec = _svc.lyrics[i].sec;
+      if (sec >= 0 && sec <= pos.inSeconds) currentLyric = i;
+    }
+    // 当前行变化时把歌词滚到中间（行高固定 44，与 itemExtent 一致）。
+    if (_showLyrics && currentLyric >= 0 && currentLyric != _lastLyricLine) {
+      _lastLyricLine = currentLyric;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_lyricScroll.hasClients) return;
+        final viewH = _lyricScroll.position.viewportDimension;
+        final target = (currentLyric * 44 - viewH / 2 + 22)
+            .clamp(0.0, _lyricScroll.position.maxScrollExtent);
+        _lyricScroll.animateTo(target,
+            duration: const Duration(milliseconds: 350),
+            curve: Curves.easeOut);
+      });
     }
     return Scaffold(
       appBar: AppBar(
@@ -1963,7 +2174,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                 '${track['title'] ?? ''}',
                 (onProgress) async {
                   final r =
-                      await IdjMedia(widget.plugin).playTrack(track, _quality);
+                      await IdjMedia(widget.plugin).playTrack(track, _svc.quality);
                   return Offline.downloadMedia(
                     kind: 'music',
                     title: '${track['title'] ?? '未知歌曲'}',
@@ -1984,36 +2195,62 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
         padding: const EdgeInsets.all(24),
         child: Column(
           children: [
-            if (_showLyrics && _lyrics.isNotEmpty)
+            if (_showLyrics)
+              // 点歌词必切到歌词区：有歌词滚动显示，加载中/无歌词
+              // 也明说，不再只变按钮文字、界面不动。
               Expanded(
-                child: ListView.builder(
-                  itemCount: _lyrics.length,
-                  itemBuilder: (ctx, i) => Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    child: Text(
-                      _lyrics[i].text,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: i == currentLyric ? 18 : 15,
-                        color: i == currentLyric
-                            ? Theme.of(context).colorScheme.onSurface
-                            : Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant,
-                        fontWeight: i == currentLyric
-                            ? FontWeight.w600
-                            : FontWeight.normal,
+                child: _svc.lyrics.isEmpty
+                    ? Center(
+                        child: _svc.lyricsLoading
+                            ? const Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  CircularProgressIndicator(),
+                                  SizedBox(height: 12),
+                                  Text('歌词加载中…'),
+                                ],
+                              )
+                            : Text('暂无歌词',
+                                style: TextStyle(
+                                    color: Theme.of(context)
+                                        .colorScheme
+                                        .onSurfaceVariant)),
+                      )
+                    : ListView.builder(
+                        controller: _lyricScroll,
+                        itemExtent: 44,
+                        padding: const EdgeInsets.symmetric(vertical: 16),
+                        itemCount: _svc.lyrics.length,
+                        itemBuilder: (ctx, i) => Center(
+                          child: Text(
+                            _svc.lyrics[i].text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: i == currentLyric ? 18 : 15,
+                              color: i == currentLyric
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                              fontWeight: i == currentLyric
+                                  ? FontWeight.w600
+                                  : FontWeight.normal,
+                            ),
+                          ),
+                        ),
                       ),
-                    ),
-                  ),
-                ),
               )
             else ...[
               const Spacer(),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(20),
-                child: _cover('${_track['cover'] ?? ''}',
-                    width: 260, height: 260),
+              GestureDetector(
+                onTap: () => setState(() => _showLyrics = true),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(20),
+                  child: _cover('${_track['cover'] ?? ''}',
+                      width: 260, height: 260),
+                ),
               ),
               const Spacer(),
             ],
@@ -2025,9 +2262,9 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
             SizedBox(height: 4),
             Text('${_track['artist'] ?? ''}',
                 style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
-            if (_error != null) ...[
+            if (_svc.error != null) ...[
               const SizedBox(height: 12),
-              Text(_error!,
+              Text(_svc.error!,
                   textAlign: TextAlign.center,
                   style: const TextStyle(color: Colors.orangeAccent)),
             ],
@@ -2052,77 +2289,235 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
                     style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
               ],
             ),
+            // 毛玻璃圆钮：主播放钮大一号，上下首小一号。
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                IconButton(
-                  iconSize: 36,
-                  icon: const Icon(Icons.skip_previous),
-                  onPressed: _index > 0
-                      ? () {
-                          _index--;
-                          _play();
-                        }
-                      : null,
+                GlassCircleButton(
+                  icon: Icons.skip_previous,
+                  size: 48,
+                  iconSize: 24,
+                  tooltip: '上一首',
+                  onPressed: _svc.hasPrev ? () => _svc.prev() : null,
                 ),
-                const SizedBox(width: 16),
-                _loading
+                const SizedBox(width: 20),
+                _svc.loading
                     ? const SizedBox(
-                        width: 64,
-                        height: 64,
-                        child: CircularProgressIndicator())
-                    : IconButton(
-                        iconSize: 64,
-                        icon: Icon(playing
-                            ? Icons.pause_circle_filled
-                            : Icons.play_circle_filled),
-                        onPressed: player == null
-                            ? _play
-                            : () {
-                                if (playing) {
-                                  player.pause();
-                                } else {
-                                  player.play();
-                                }
-                              },
+                        width: 72,
+                        height: 72,
+                        child: Padding(
+                          padding: EdgeInsets.all(18),
+                          child: CircularProgressIndicator(strokeWidth: 3),
+                        ))
+                    : GlassCircleButton(
+                        icon: playing ? Icons.pause : Icons.play_arrow,
+                        size: 72,
+                        iconSize: 36,
+                        tooltip: playing ? '暂停' : '播放',
+                        onPressed: () => _svc.toggle(),
                       ),
-                const SizedBox(width: 16),
-                IconButton(
-                  iconSize: 36,
-                  icon: const Icon(Icons.skip_next),
-                  onPressed: _index < widget.tracks.length - 1
-                      ? () {
-                          _index++;
-                          _play();
-                        }
-                      : null,
+                const SizedBox(width: 20),
+                GlassCircleButton(
+                  icon: Icons.skip_next,
+                  size: 48,
+                  iconSize: 24,
+                  tooltip: '下一首',
+                  onPressed: _svc.hasNext ? () => _svc.next() : null,
                 ),
               ],
             ),
+            const SizedBox(height: 14),
             Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 for (final q in ['128k', '320k', 'flac'])
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: ChoiceChip(
-                      label: Text(q),
-                      selected: _quality == q,
-                      onSelected: (_) {
-                        _quality = q;
-                        _play();
-                      },
+                    child: GlassPillButton(
+                      label: q,
+                      selected: _svc.quality == q,
+                      onPressed: () => _svc.setQuality(q),
                     ),
                   ),
                 const SizedBox(width: 12),
-                TextButton(
+                GlassPillButton(
+                  label: _showLyrics ? '封面' : '歌词',
                   onPressed: () =>
                       setState(() => _showLyrics = !_showLyrics),
-                  child: Text(_showLyrics ? '封面' : '歌词'),
                 ),
               ],
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 音乐列表页悬浮按钮：唱片旋转（播放时转、暂停停转），
+/// 点按回音乐播放详情页，长按菜单 暂停/继续、停止、上一首、下一首；
+/// 停止后队列清空，按钮自动隐藏。
+/// 悬浮按钮位置：最右边贴边、垂直约 65%（中间偏下一点），不挡列表主要操作。
+class _RightMiddleFabLocation extends FloatingActionButtonLocation {
+  const _RightMiddleFabLocation();
+
+  @override
+  Offset getOffset(ScaffoldPrelayoutGeometry scaffoldGeometry) {
+    final fabSize = scaffoldGeometry.floatingActionButtonSize;
+    final scaffoldSize = scaffoldGeometry.scaffoldSize;
+    return Offset(
+      scaffoldSize.width - fabSize.width - 12,
+      scaffoldSize.height * 0.65 - fabSize.height / 2,
+    );
+  }
+}
+
+class _MusicFab extends StatefulWidget {
+  const _MusicFab();
+
+  @override
+  State<_MusicFab> createState() => _MusicFabState();
+}
+
+class _MusicFabState extends State<_MusicFab>
+    with SingleTickerProviderStateMixin {
+  final _svc = MusicPlayerService.instance;
+  late final AnimationController _spin =
+      AnimationController(vsync: this, duration: const Duration(seconds: 8));
+
+  @override
+  void initState() {
+    super.initState();
+    _svc.addListener(_sync);
+    _sync();
+  }
+
+  @override
+  void dispose() {
+    _svc.removeListener(_sync);
+    _spin.dispose();
+    super.dispose();
+  }
+
+  void _sync() {
+    if (_svc.isPlaying) {
+      if (!_spin.isAnimating) _spin.repeat();
+    } else {
+      _spin.stop(); // 停在当前角度，不跳回
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _openPlayer() {
+    final plugin = _svc.plugin;
+    if (plugin == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MusicPlayerPage(
+            plugin: plugin, tracks: _svc.tracks, index: _svc.index),
+      ),
+    );
+  }
+
+  void _menu() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.skip_previous),
+              title: const Text('上一首'),
+              enabled: _svc.hasPrev,
+              onTap: () {
+                Navigator.pop(ctx);
+                _svc.prev();
+              },
+            ),
+            ListTile(
+              leading:
+                  Icon(_svc.isPlaying ? Icons.pause : Icons.play_arrow),
+              title: Text(_svc.isPlaying ? '暂停' : '继续播放'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _svc.toggle();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.skip_next),
+              title: const Text('下一首'),
+              enabled: _svc.hasNext,
+              onTap: () {
+                Navigator.pop(ctx);
+                _svc.next();
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.stop_circle_outlined),
+              title: const Text('停止'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _svc.stop(); // 清队列，悬浮按钮随之关掉
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_svc.showFab) return const SizedBox.shrink();
+    final cover = '${_svc.track?['cover'] ?? ''}';
+    return GestureDetector(
+      onTap: _openPlayer,
+      onLongPress: _menu,
+      child: Container(
+        width: 58,
+        height: 58,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          boxShadow: const [
+            BoxShadow(color: Colors.black38, blurRadius: 8, offset: Offset(0, 3)),
+          ],
+          border: Border.all(color: Colors.white24, width: 2),
+        ),
+        child: RotationTransition(
+          turns: _spin,
+          child: ClipOval(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                if (cover.isNotEmpty)
+                  Image.network(cover,
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => const ColoredBox(
+                          color: Color(0xFF2A2A2E),
+                          child: Icon(Icons.music_note,
+                              color: Colors.white54)))
+                else
+                  const ColoredBox(
+                      color: Color(0xFF2A2A2E),
+                      child:
+                          Icon(Icons.music_note, color: Colors.white54)),
+                Center(
+                  child: Container(
+                    width: 14,
+                    height: 14,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: Theme.of(context).scaffoldBackgroundColor,
+                      border:
+                          Border.all(color: Colors.black26, width: 1),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

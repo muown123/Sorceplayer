@@ -5,13 +5,16 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/favorites.dart';
 import '../services/media_sources.dart';
+import '../services/plugin_registry.dart';
 import '../services/store.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
 import 'home_page.dart';
+import 'library_pages.dart';
 import 'live_page.dart';
 import 'media_pages.dart';
 import 'offline_page.dart';
+import 'plugin_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
 import 'settings_page.dart';
@@ -25,8 +28,29 @@ class ShellPage extends StatefulWidget {
   State<ShellPage> createState() => _ShellPageState();
 }
 
-class _ShellPageState extends State<ShellPage> {
+class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   int _index = 2; // 默认点播源，保持老习惯
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // 插件自动更新：启动静默检查（6 小时节流在注册表内）
+    PluginRegistry.maybeAutoCheck();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      PluginRegistry.maybeAutoCheck();
+    }
+  }
   int _moreTick = 0;
   bool _barCollapsed = false; // 滑动时收起底栏（仿映匣）
 
@@ -84,12 +108,16 @@ class _ShellPageState extends State<ShellPage> {
         ),
       ),
       bottomNavigationBar: SafeArea(
+        top: false,
+        // 不吃底部安全区（约34），否则胶囊被顶得太高挡内容；
+        // 靠 margin 离底约24悬浮，home 指示条在胶囊下方不冲突。
+        bottom: false,
         child: _barCollapsed
             ? Align(
                 alignment: Alignment.centerLeft,
                 heightFactor: 1,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 0, 8),
+                  padding: const EdgeInsets.fromLTRB(16, 4, 0, 24),
                   child: GestureDetector(
                     onTap: () => setState(() => _barCollapsed = false),
                     child: ClipOval(
@@ -113,7 +141,7 @@ class _ShellPageState extends State<ShellPage> {
               )
             : Container(
                 // 收窄一丢丢：左右边距 14→20、上下 6/10→4/8。
-                margin: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                margin: const EdgeInsets.fromLTRB(20, 4, 20, 24),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(32),
                   child: BackdropFilter(
@@ -349,7 +377,8 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
               : RefreshIndicator(
                   onRefresh: _load,
                   child: GridView.builder(
-                    padding: const EdgeInsets.all(16),
+                    // 底部留白：底栏高+边距，滑到底最后一行不被遮。
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
                     gridDelegate:
                         const SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: 3,
@@ -565,7 +594,7 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                               .colorScheme
                               .onSurfaceVariant)),
               ),
-            const SizedBox(height: 24),
+            const SizedBox(height: 100),
           ],
         ),
       ),
@@ -671,7 +700,7 @@ class _MorePageState extends State<_MorePage> {
       appBar: AppBar(title: const Text('更多')),
       body: GridView.count(
         crossAxisCount: 2,
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
         mainAxisSpacing: 14,
         crossAxisSpacing: 14,
         childAspectRatio: 1.28,
@@ -735,6 +764,27 @@ class _MorePageState extends State<_MorePage> {
             onTap: () => _push(const _FavoritesPage()),
           ),
           _card(
+            icon: Icons.bookmark_border,
+            iconColor: Colors.tealAccent,
+            label: '待看',
+            gradient: const [Color(0xFF1E3E3A), Color(0xFF182624)],
+            onTap: () => _push(const WatchlistPage()),
+          ),
+          _card(
+            icon: Icons.calendar_month_outlined,
+            iconColor: Colors.lightGreenAccent,
+            label: '追剧',
+            gradient: const [Color(0xFF2A4020), Color(0xFF1E2A18)],
+            onTap: () => _push(const FollowPage()),
+          ),
+          _card(
+            icon: Icons.bar_chart,
+            iconColor: Colors.cyanAccent,
+            label: '观影统计',
+            gradient: const [Color(0xFF1E3440), Color(0xFF182228)],
+            onTap: () => _push(const StatsPage()),
+          ),
+          _card(
             icon: Icons.download_for_offline,
             iconColor: Colors.lightBlueAccent,
             label: '离线缓存',
@@ -761,6 +811,13 @@ class _MorePageState extends State<_MorePage> {
             gradient: const [Color(0xFF45301E), Color(0xFF2A2018)],
             onTap: () => _push(const _PlaceholderPage(
                 title: '消息', message: '暂无消息。')),
+          ),
+          _card(
+            icon: Icons.extension,
+            iconColor: Colors.limeAccent,
+            label: '插件',
+            gradient: const [Color(0xFF33401E), Color(0xFF222A18)],
+            onTap: () => _push(const PluginPage()),
           ),
           _card(
             icon: Icons.settings,
@@ -868,11 +925,16 @@ class _HistoryPageState extends State<_HistoryPage> {
 
   @override
   Widget build(BuildContext context) {
-    final list = _filter == '音乐'
-        ? <WatchHistory>[]
-        : _all
-            .where((h) => h.title.contains(_query))
-            .toList();
+    bool isSeries(WatchHistory h) =>
+        h.episode.contains('集') || h.episode.contains('EP');
+    final list = _all
+        .where((h) => h.title.contains(_query))
+        .where((h) => switch (_filter) {
+              '剧集' => isSeries(h),
+              '电影' => !isSeries(h),
+              _ => true,
+            })
+        .toList();
     return Scaffold(
       appBar: AppBar(
         title: const Text('播放历史'),
@@ -908,7 +970,7 @@ class _HistoryPageState extends State<_HistoryPage> {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Row(
               children: [
-                for (final f in ['全部', '视频', '音乐'])
+                for (final f in ['全部', '剧集', '电影'])
                   Padding(
                     padding: const EdgeInsets.only(right: 10),
                     child: ChoiceChip(
@@ -975,7 +1037,7 @@ class _HistoryPageState extends State<_HistoryPage> {
                                         .colorScheme
                                         .onSurfaceVariant)),
                             Text(
-                                '从 ${_fmt(h.positionSec)} 继续',
+                                '${_dateLabel(h.updatedAtMs)} · 从 ${_fmt(h.positionSec)} 继续',
                                 style: TextStyle(
                                     fontSize: 12,
                                     color: Theme.of(context)
@@ -994,6 +1056,18 @@ class _HistoryPageState extends State<_HistoryPage> {
 
   String _fmt(int sec) =>
       '${(sec ~/ 60).toString().padLeft(2, '0')}:${(sec % 60).toString().padLeft(2, '0')}';
+
+  String _dateLabel(int ms) {
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(d.year, d.month, d.day);
+    final diff = today.difference(day).inDays;
+    if (diff == 0) return '今天';
+    if (diff == 1) return '昨天';
+    if (diff < 7) return '$diff 天前';
+    return '${d.month}/${d.day}';
+  }
 }
 
 /// 收藏（仿映匣：分类页签横向滚动 + 网格，长按取消收藏）。

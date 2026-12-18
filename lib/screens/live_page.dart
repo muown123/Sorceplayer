@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../services/favorites.dart';
+import '../services/angellive_spider.dart';
 import '../services/live.dart';
 import 'player_page.dart';
 
@@ -107,11 +108,26 @@ class _LivePageState extends State<LivePage> {
                                 onPressed: () => _toggleFav(ch),
                               ),
                               onLongPress: () => _toggleFav(ch),
+                              subtitle: ch.urls.length > 1
+                                  ? Text('${ch.urls.length} 条线路')
+                                  : null,
                               onTap: () => Navigator.push(
                                 context,
                                 MaterialPageRoute(
                                   builder: (_) => PlayerPage(
-                                      title: ch.name, url: ch.url, record: false),
+                                    title: ch.name,
+                                    url: ch.url,
+                                    record: false,
+                                    // 同名多线路：播放页右上切线路
+                                    lines: [
+                                      for (var i = 0; i < ch.urls.length; i++)
+                                        ('线路${i + 1}', [(ch.name, ch.urls[i])])
+                                    ],
+                                    resolver: (line, ep, raw) async =>
+                                        raw.startsWith('angellive://')
+                                            ? AngelLiveSpider.resolvePlay(raw)
+                                            : (url: raw, headers: const {}),
+                                  ),
                                 ),
                               ),
                             ),

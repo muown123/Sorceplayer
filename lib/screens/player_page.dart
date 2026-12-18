@@ -12,6 +12,7 @@ import '../models/models.dart';
 import '../services/hls_proxy.dart';
 import '../services/offline.dart';
 import '../services/store.dart';
+import '../widgets/glass.dart';
 
 /// 一集地址解析器：详情页注入，爬虫源经 spider.play，直链原样返回。
 typedef EpisodeResolver = Future<({String url, Map<String, String> headers})?>
@@ -25,8 +26,8 @@ typedef EpisodeResolver = Future<({String url, Map<String, String> headers})?>
 /// 选集抽屉 / 下一集 / 切线路靠 [lines]+[resolver] 播放上下文，
 /// 直播与历史直达不传上下文时自动隐藏相关按钮。
 /// 清晰度：m3u8 主清单解析多码率档位切换（保进度/倍速）。
-/// record=true 时记观看历史，有上次进度先弹窗问是否继续播放；
-/// 直播传 record=false。
+/// record=true 时记观看历史，有上次进度直接从头播、进度条附近
+/// 浮小胶囊问是否从记忆播放（4 秒消失）；直播传 record=false。
 class PlayerPage extends StatefulWidget {
   final String title;
   final String episode;
@@ -97,6 +98,8 @@ class _PlayerPageState extends State<PlayerPage> {
   double _adsStrippedSec = 0; // 本次播放去掉的前置广告秒数（>0 显示提示）
   bool _downloading = false;
   bool _seeking = false; // seek 后等缓冲，显示指示
+  int? _resumeHintSec; // 续播小胶囊显示的记忆位置（秒），null 不显示
+  Timer? _resumeHintTimer;
   Timer? _tapSeekTimer;
   Duration? _tapSeekTarget;
 
@@ -205,30 +208,39 @@ class _PlayerPageState extends State<PlayerPage> {
           if (preparedQualities.isNotEmpty) _qualities = preparedQualities;
         });
       }
-      var resumedAt = 0;
+      // 切集/切清晰度先撤掉上一集的续播胶囊
+      _resumeHintTimer?.cancel();
+      _resumeHintSec = null;
+      int? pendingResumeSec;
+      // 历史进度是保存那次的时间轴：那次去掉了广告、这次没去掉
+      // （探测失败/代理回退直连）时，续播和跳片头都要把广告段
+      // 加回来，否则落回广告里；反之减掉。胶囊本身不影响
+      // prepare 去广告，只是从头播把广告暴露出来。
+      var adOffsetSec = 0;
       final duration = c.value.duration.inSeconds;
       if (seekTo != null) {
         await c.seekTo(seekTo);
       } else if (resume) {
         final saved = await Store.historyFor(url);
-        if (saved != null &&
-            saved.positionSec > 10 &&
-            (duration == 0 || saved.positionSec < duration - 15)) {
-          // 不直接续播：先停在开头弹窗问，选「继续播放」才 seek
-          // 到上次进度（不跳片头），选「从头播放」走下面的跳片头。
-          final cont = await _askResume(saved.positionSec);
-          if (!mounted) {
-            c.dispose();
-            return;
+        if (saved != null) {
+          if (saved.adsStrippedSec > 0 && stripped <= 0) {
+            adOffsetSec = saved.adsStrippedSec;
+          } else if (saved.adsStrippedSec == 0 && stripped > 0) {
+            adOffsetSec = -stripped.round();
           }
-          if (cont) {
-            resumedAt = saved.positionSec;
-            await c.seekTo(Duration(seconds: resumedAt));
+          final target = saved.positionSec + adOffsetSec;
+          if (saved.positionSec > 10 &&
+              target > 0 &&
+              (duration == 0 || target < duration - 15)) {
+            // 直接从头播（跳片头照常），开播后进度条附近浮小胶囊
+            // 问是否从记忆播放，不挡播放、4 秒自动消失。
+            pendingResumeSec = target;
           }
         }
       }
-      if (resumedAt == 0 && seekTo == null && applySkipIntro && _skipIntro > 0) {
-        await c.seekTo(Duration(seconds: _skipIntro));
+      if (seekTo == null && applySkipIntro) {
+        final startSec = _skipIntro + (adOffsetSec > 0 ? adOffsetSec : 0);
+        if (startSec > 0) await c.seekTo(Duration(seconds: startSec));
       }
       if (_speed != 1.0) await c.setPlaybackSpeed(_speed);
       await c.setVolume(_volume);
@@ -245,7 +257,14 @@ class _PlayerPageState extends State<PlayerPage> {
         _adsStrippedSec = stripped;
         _error = null;
         _autoNextFired = false;
+        _resumeHintSec = pendingResumeSec;
       });
+      if (pendingResumeSec != null) {
+        _resumeHintTimer?.cancel();
+        _resumeHintTimer = Timer(const Duration(seconds: 4), () {
+          if (mounted) setState(() => _resumeHintSec = null);
+        });
+      }
       _save();
       // PiP 原生播放器提前备好（切后台自动 PiP 要求进后台前已 init）；
       // 异步不挡播放，失败只隐藏按钮不打扰。
@@ -263,33 +282,32 @@ class _PlayerPageState extends State<PlayerPage> {
             bypassProxy: true);
         return;
       }
-      if (mounted) setState(() => _error = '$e');
+      // 直播多线路：一条失败自动切下一条（flv 在 iOS AVPlayer
+      // 不支持、线路失效都走这里），全失败才报错。
+      if (!widget.record &&
+          _hasContext &&
+          _lineIdx + 1 < widget.lines.length &&
+          mounted) {
+        await _switchLine(_lineIdx + 1);
+        return;
+      }
+      if (mounted) {
+        setState(() => _error = url.toLowerCase().contains('.flv')
+            ? 'FLV 直播流在 iOS 上不支持播放（AVPlayer 限制），已试完全部线路；'
+                '换带 m3u8 线路的直播源可播。\n$e'
+            : '$e');
+      }
     }
   }
 
-  /// 断点续播询问：有上次进度时弹窗，返回 true=继续播放，
-  /// false=从头播放。点框外不关闭，必须选一个。
-  Future<bool> _askResume(int positionSec) async {
-    if (!mounted) return false;
-    final cont = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Text('继续播放？'),
-        content: Text('上次看到 ${_fmt(positionSec)}，是否继续播放？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('从头播放'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('继续播放'),
-          ),
-        ],
-      ),
-    );
-    return cont ?? false;
+  /// 点续播胶囊：seek 到记忆位置（不跳片头），胶囊随即消失。
+  void _tapResumeHint() {
+    final sec = _resumeHintSec;
+    if (sec == null) return;
+    _resumeHintTimer?.cancel();
+    setState(() => _resumeHintSec = null);
+    _seekTo(Duration(seconds: sec));
+    _armHideTimer();
   }
 
   /// 每帧回调：刷新进度条、片尾自动下一集、播完自动下一集。
@@ -518,7 +536,13 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _save() async {
     final video = _video;
-    if (!widget.record || video == null || !video.value.isInitialized) return;
+    // 续播胶囊还在时不存进度，免得从头播的位置覆盖记忆位置
+    if (!widget.record ||
+        video == null ||
+        !video.value.isInitialized ||
+        _resumeHintSec != null) {
+      return;
+    }
     final pos = video.value.position.inSeconds;
     if (pos < 3 || pos == _lastSavedSec) return;
     _lastSavedSec = pos;
@@ -530,6 +554,7 @@ class _PlayerPageState extends State<PlayerPage> {
       positionSec: pos,
       durationSec: video.value.duration.inSeconds,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      adsStrippedSec: _adsStrippedSec.round(),
     ));
   }
 
@@ -538,6 +563,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _saveTimer?.cancel();
     _hideTimer?.cancel();
     _tapSeekTimer?.cancel();
+    _resumeHintTimer?.cancel();
     _save();
     _pipSub?.cancel();
     if (Platform.isIOS || Platform.isAndroid) {
@@ -965,25 +991,33 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                   Row(
                     children: [
-                      IconButton(
-                        icon: Icon(
-                            v.value.isPlaying
-                                ? Icons.pause
-                                : Icons.play_arrow,
-                            color: Colors.white),
+                      const SizedBox(width: 8),
+                      GlassCircleButton(
+                        icon: v.value.isPlaying
+                            ? Icons.pause
+                            : Icons.play_arrow,
+                        size: 44,
+                        iconSize: 24,
+                        overlay: true,
+                        tooltip: v.value.isPlaying ? '暂停' : '播放',
                         onPressed: () {
                           v.value.isPlaying ? v.pause() : v.play();
                           _armHideTimer();
                         },
                       ),
-                      if (_hasNext)
-                        IconButton(
+                      if (_hasNext) ...[
+                        const SizedBox(width: 8),
+                        GlassCircleButton(
+                          icon: Icons.skip_next,
+                          size: 38,
+                          iconSize: 20,
+                          overlay: true,
                           tooltip: '下一集',
-                          icon: const Icon(Icons.skip_next,
-                              color: Colors.white),
                           onPressed: () =>
                               _playEpisode(_lineIdx, _epIdx + 1),
                         ),
+                      ],
+                      const SizedBox(width: 10),
                       Text(
                         '${_fmt(pos.inSeconds)} / ${_fmt(dur.inSeconds)}',
                         style: const TextStyle(color: Colors.white),
@@ -1018,6 +1052,27 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
           ),
         ],
+        // 续播小胶囊：进度条上方左侧，不随控制栏显隐，4 秒自动消失
+        if (_resumeHintSec != null)
+          Positioned(
+            left: 16,
+            bottom: 92,
+            child: GlassCapsule(
+              onTap: _tapResumeHint,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.history, size: 15, color: Colors.white),
+                  const SizedBox(width: 5),
+                  Text(
+                    '上次看到 ${_fmt(_resumeHintSec!)} · 继续播放',
+                    style:
+                        const TextStyle(color: Colors.white, fontSize: 12.5),
+                  ),
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }

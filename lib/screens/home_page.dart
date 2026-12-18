@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 import '../services/file_pick.dart';
+import '../services/emby_spider.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/media_sources.dart';
@@ -21,6 +22,7 @@ import 'live_page.dart';
 import 'media_pages.dart';
 import 'name_remark_dialog.dart';
 import 'settings_page.dart';
+import 'source_config_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
 import 'site_page.dart';
@@ -171,9 +173,107 @@ class _HomePageState extends State<HomePage> {
     return out;
   }
 
+  /// 一个入口粘贴任意链接：拉原文识别格式后分流——
+  /// 媒体类（音乐/漫画/小说/听书）进对应分类，直播类
+  /// （M3U/TXT/AngelLive）进直播源，其余（TVBox/HG/iDuanju/
+  /// Rex/py/js/AList/RSS）进点播订阅。识别/拉取失败时按
+  /// 后缀兜底（.py/.m3u），再不行走原订阅流程不阻断添加。
   Future<void> _addSubscription() async {
-    final asked = await _askSource('添加 JSON 订阅', '订阅链接（TVBox 格式）');
+    final asked = await _askSource('添加链接', '粘贴任意源链接，自动识别');
     if (asked == null) return;
+    final lowerPath =
+        (Uri.tryParse(TvBox.normalizeUrl(asked.url))?.path ?? '')
+            .toLowerCase();
+    if (lowerPath.endsWith('.db') || lowerPath.endsWith('.sqlite')) {
+      // SQLite 是二进制：下载到本地再作本地源库打开
+      try {
+        final docs = await getApplicationDocumentsDirectory();
+        final dir = Directory('${docs.path}/imported_files');
+        await dir.create(recursive: true);
+        final fileName = lowerPath.split('/').last;
+        final dest = File('${dir.path}/$fileName');
+        final client = HttpClient();
+        try {
+          final req = await client
+              .getUrl(Uri.parse(TvBox.normalizeUrl(asked.url)));
+          final resp = await req.close();
+          if (resp.statusCode != 200) {
+            throw Exception('HTTP ${resp.statusCode}');
+          }
+          await resp.pipe(dest.openWrite());
+        } finally {
+          client.close(force: true);
+        }
+        await _saveSub(Subscription(
+          name: asked.userNamed
+              ? asked.name
+              : fileName.replaceAll(
+                  RegExp(r'\.(db|sqlite)$', caseSensitive: false), ''),
+          url: Uri.file(dest.path).toString(),
+          group: asked.group,
+          userNamed: asked.userNamed,
+        ));
+        await _load();
+        _toast('已导入 SQLite 本地源库');
+      } catch (e) {
+        _toast('源库下载失败：$e');
+      }
+      return;
+    }
+    try {
+      final text = await MediaSources.fetchText(asked.url);
+      final detected = SourceDetect.detect(text);
+      final mediaKind = switch (detected.target) {
+        'music' => MediaKind.music,
+        'comic' => MediaKind.comic,
+        'novel' => MediaKind.novel,
+        'audiobook' => MediaKind.audiobook,
+        _ => null,
+      };
+      if (mediaKind != null && detected.format != 'unknown') {
+        final entry = MediaSourceEntry(
+          kind: mediaKind,
+          name: asked.userNamed
+              ? asked.name
+              : MediaSources.suggestName(asked.url, text, detected.format),
+          origin: asked.url,
+          format: detected.format,
+          addedAtMs: DateTime.now().millisecondsSinceEpoch,
+          group: asked.group,
+          userNamed: asked.userNamed,
+        );
+        final entries = await MediaSources.load(mediaKind);
+        final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
+        if (oldIdx >= 0) {
+          final old = entries[oldIdx];
+          entries[oldIdx] = entry.copyWith(
+              group: old.group,
+              remark: old.remark,
+              name: old.userNamed ? old.name : entry.name,
+              userNamed: old.userNamed,
+              pinned: old.pinned,
+              enabled: old.enabled);
+        } else {
+          entries.add(entry);
+        }
+        await MediaSources.save(mediaKind, entries);
+        MediaSources.invalidateCaches();
+        await _load();
+        _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
+        return;
+      }
+      if (detected.target == 'live') {
+        await _saveLive(asked);
+        _toast('已导入${detected.label}，到直播源打开');
+        return;
+      }
+    } catch (_) {
+      // 拉取/识别失败按后缀兜底，再不行走原订阅流程
+      if (lowerPath.endsWith('.m3u')) {
+        await _saveLive(asked);
+        return;
+      }
+    }
     var sub = await _withAutoName(asked);
     final key = _normKey(sub.url);
     final idx = _subs.indexWhere((s) => _normKey(s.url) == key);
@@ -181,7 +281,6 @@ class _HomePageState extends State<HomePage> {
       final overwrite =
           await _askDuplicate(_subs[idx], newVersion: sub.version);
       if (overwrite != true) return;
-      // 覆盖：更新已有条目的名称/链接并重新打开刷新。
       sub = sub.copyWith(
           pinned: _subs[idx].pinned,
           enabled: _subs[idx].enabled,
@@ -198,7 +297,8 @@ class _HomePageState extends State<HomePage> {
     await Store.saveSubscriptions(_subs);
   }
 
-  /// 添加源菜单：订阅链接 / 导入 py 文件 / py 文件链接。
+  /// 添加源菜单：一个链接入口自动识别全格式分流 + 导入文件
+  /// + Emby/Jellyfin 服务器（需账号密码，单独入口）。
   Future<void> _showAddMenu() async {
     final v = await showModalBottomSheet<String>(
       context: context,
@@ -208,27 +308,22 @@ class _HomePageState extends State<HomePage> {
           children: [
             ListTile(
               leading: const Icon(Icons.link),
-              title: const Text('添加订阅链接'),
-              subtitle: const Text('TVBox / HG / iDuanju 等订阅链接'),
+              title: const Text('添加链接'),
+              subtitle: const Text(
+                  '粘贴任意链接自动识别：TVBox/HG/iDuanju/Rex/py/M3U/TXT直播/Venera/Legado/MusicFree/LX/AList/AngelLive/RSS'),
               onTap: () => Navigator.pop(ctx, 'sub'),
             ),
             ListTile(
               leading: const Icon(Icons.file_upload_outlined),
               title: const Text('导入文件'),
-              subtitle: const Text('.py/.js/.json/.m3u/.txt/.zip 自动识别'),
+              subtitle: const Text('.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别'),
               onTap: () => Navigator.pop(ctx, 'pyfile'),
             ),
             ListTile(
-              leading: const Icon(Icons.sensors),
-              title: const Text('添加直播源'),
-              subtitle: const Text('M3U / TXT 链接'),
-              onTap: () => Navigator.pop(ctx, 'live'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.code),
-              title: const Text('py 文件链接'),
-              subtitle: const Text('链接以 .py 结尾可直接添加，无需订阅'),
-              onTap: () => Navigator.pop(ctx, 'pylink'),
+              leading: const Icon(Icons.dns_outlined),
+              title: const Text('添加 Emby / Jellyfin 服务器'),
+              subtitle: const Text('服务器地址 + 账号密码登录'),
+              onTap: () => Navigator.pop(ctx, 'emby'),
             ),
           ],
         ),
@@ -236,8 +331,7 @@ class _HomePageState extends State<HomePage> {
     );
     if (v == 'sub') await _addSubscription();
     if (v == 'pyfile') await _importFile();
-    if (v == 'pylink') await _addPyLink();
-    if (v == 'live') await _addLive();
+    if (v == 'emby') await _addEmby();
   }
 
   Future<void> _saveSub(Subscription sub) async {
@@ -304,11 +398,11 @@ class _HomePageState extends State<HomePage> {
 
   /// 导入文件（全格式）：.py/.js/.json/.m3u/.txt/.zip 内容自动识别，
   /// 按目标分流到点播/直播/音乐/漫画/小说/听书；引擎未接入的
-  /// （LX/RSS/AList/AngelLive/猫源）明确提示并保存，不静默失败。
+  /// 猫源等引擎未接入的明确提示并保存，不静默失败。
   Future<void> _importFile() async {
     final result = await FilePick.pick(
       type: FileType.custom,
-      allowedExtensions: ['py', 'js', 'json', 'm3u', 'txt', 'zip'],
+      allowedExtensions: ['py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'zip'],
       withData: true,
     );
     final f = result?.files.single;
@@ -340,11 +434,14 @@ class _HomePageState extends State<HomePage> {
                 group: old.group,
                 remark: old.remark,
                 name: old.userNamed ? old.name : entry.name,
-                userNamed: old.userNamed));
+                userNamed: old.userNamed,
+                pinned: old.pinned,
+                enabled: old.enabled));
           } else {
             entries.add(entry);
           }
           await MediaSources.save(MediaKind.audiobook, entries);
+          MediaSources.invalidateCaches();
           await _load();
           _toast('已导入听书插件「${zip.name}」，到「听书」页展开使用');
           return;
@@ -366,7 +463,7 @@ class _HomePageState extends State<HomePage> {
         }
         // 普通 zip：取包内第一个源文件按内容识别
         final inner = zip.files.firstWhere(
-            (e) => RegExp(r'\.(py|js|json|m3u|txt)$', caseSensitive: false)
+            (e) => RegExp(r'\.(py|js|json|m3u|txt|xml)$', caseSensitive: false)
                 .hasMatch(e),
             orElse: () => '');
         if (inner.isEmpty) {
@@ -392,7 +489,7 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final baseName = fileName.replaceAll(
-        RegExp(r'\.(py|js|json|m3u|txt|zip)$', caseSensitive: false), '');
+        RegExp(r'\.(py|js|json|m3u|txt|xml|db|zip)$', caseSensitive: false), '');
     final version = TvBox.parseVersion(text) ?? '';
 
     // 媒体类：存到对应 kind（听书独立 audiobook，不再混进小说）
@@ -427,11 +524,14 @@ class _HomePageState extends State<HomePage> {
             group: old.group,
             remark: old.remark,
             name: old.userNamed ? old.name : entry.name,
-            userNamed: old.userNamed));
+            userNamed: old.userNamed,
+            pinned: old.pinned,
+            enabled: old.enabled));
       } else {
         entries.add(entry);
       }
       await MediaSources.save(mediaKind, entries);
+      MediaSources.invalidateCaches();
       await _load();
       _toast(detected.engineReady
           ? '已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用'
@@ -445,8 +545,14 @@ class _HomePageState extends State<HomePage> {
     await dir.create(recursive: true);
     final dest = File('${dir.path}/$fileName');
     await dest.writeAsBytes(bytes, flush: true);
+    // 单插件（HG/iDuanju）用 manifest.name 作源名，不用文件名
+    var displayName = baseName;
+    if (detected.format == 'hg' || detected.format == 'idj-plugin') {
+      displayName =
+          MediaSources.suggestName(fileName, text, detected.format);
+    }
     final sub = Subscription(
-      name: baseName,
+      name: displayName,
       url: Uri.file(dest.path).toString(),
       version: version,
       group: group,
@@ -473,29 +579,93 @@ class _HomePageState extends State<HomePage> {
     }
     await _load();
     _toast(detected.engineReady
-        ? '已导入${detected.label}「$baseName」'
+        ? '已导入${detected.label}「$displayName」'
         : '已识别${detected.label}并保存，引擎待接入');
   }
 
-  /// py 文件链接：以 .py 结尾（可带 ?query）的链接直接添加为一个站。
-  Future<void> _addPyLink() async {
-    final asked = await _askSource('添加 py 文件链接', '以 .py 结尾的链接');
-    if (asked == null) return;
-    var sub = await _withAutoName(asked);
-    final path = Uri.tryParse(TvBox.normalizeUrl(sub.url))?.path ?? '';
-    if (!path.toLowerCase().endsWith('.py')) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('链接不是以 .py 结尾，请检查；订阅链接请用「添加订阅链接」')),
-      );
+  /// 添加 Emby/Jellyfin 服务器：地址+账号密码，登录成功存 token
+  /// 到源配置，订阅条目 url 形如 emby://http://host:8096。
+  Future<void> _addEmby() async {
+    final nameCtl = TextEditingController();
+    final serverCtl = TextEditingController();
+    final userCtl = TextEditingController();
+    final passCtl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('添加 Emby / Jellyfin 服务器'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtl,
+                decoration:
+                    const InputDecoration(labelText: '名称（可空）'),
+              ),
+              TextField(
+                controller: serverCtl,
+                decoration: const InputDecoration(
+                    labelText: '服务器地址',
+                    hintText: 'http://192.168.1.10:8096'),
+                keyboardType: TextInputType.url,
+              ),
+              TextField(
+                controller: userCtl,
+                decoration: const InputDecoration(labelText: '用户名'),
+              ),
+              TextField(
+                controller: passCtl,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: '密码'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('登录并添加')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    var server = serverCtl.text.trim().replaceAll(RegExp(r'/+$'), '');
+    if (server.isEmpty || userCtl.text.trim().isEmpty) {
+      _toast('服务器地址和用户名不能为空');
       return;
     }
-    await _saveSub(sub);
+    if (!server.startsWith('http://') && !server.startsWith('https://')) {
+      server = 'http://$server';
+    }
+    try {
+      final serverName = await EmbySpider.login(
+        server: server,
+        username: userCtl.text.trim(),
+        password: passCtl.text,
+      );
+      final name = nameCtl.text.trim().isNotEmpty
+          ? nameCtl.text.trim()
+          : (serverName.isNotEmpty
+              ? serverName
+              : (Uri.tryParse(server)?.host ?? server));
+      await _saveSub(Subscription(
+        name: name,
+        url: 'emby://$server',
+        userNamed: nameCtl.text.trim().isNotEmpty,
+      ));
+      await _load();
+      _toast('已添加服务器「$name」');
+    } catch (e) {
+      _toast('登录失败：$e');
+    }
   }
 
-  Future<void> _addLive() async {
-    final asked = await _askSource('添加直播源', 'M3U / TXT 链接');
-    if (asked == null) return;
+  /// 保存直播源条目（统一链接入口分流进来，含重复覆盖提示）。
+  Future<void> _saveLive(Subscription asked) async {
     var live = await _withAutoName(asked);
     final key = _normKey(live.url);
     final idx = _lives.indexWhere((s) => _normKey(s.url) == key);
@@ -512,11 +682,6 @@ class _HomePageState extends State<HomePage> {
           userNamed: _lives[idx].userNamed || live.userNamed);
       setState(() => _lives = [..._lives]..[idx] = live);
       await Store.saveLiveSources(_lives);
-      if (!mounted) return;
-      await Navigator.push(
-        context,
-        MaterialPageRoute(builder: (_) => LivePage(source: live)),
-      );
       return;
     }
     setState(() => _lives = [..._lives, live]);
@@ -651,16 +816,118 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  List<PopupMenuEntry<String>> _manageItems(Subscription sub) => [
-        const PopupMenuItem(value: 'rename', child: Text('改名 / 备注')),
-        PopupMenuItem(
-            value: 'pin', child: Text(sub.pinned ? '取消置顶' : '置顶')),
-        const PopupMenuItem(value: 'up', child: Text('上移')),
-        const PopupMenuItem(value: 'down', child: Text('下移')),
-        PopupMenuItem(
-            value: 'toggle', child: Text(sub.enabled ? '禁用' : '启用')),
-        const PopupMenuItem(value: 'group', child: Text('移动到分组')),
-      ];
+  /// 订阅/直播菜单动作（长按与三点共用同一套菜单）。
+  Future<void> _subMenuAction(int i, bool isLive, String v) async {
+    final list = isLive ? _lives : _subs;
+    if (v == 'config') {
+      final url = list[i].url;
+      final isServer =
+          url.startsWith('emby://') || url.startsWith('jellyfin://');
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => SourceConfigPage(
+            title: list[i].name,
+            configKey: isServer
+                ? url.replaceFirst(RegExp(r'^(emby|jellyfin)://'), '')
+                : url,
+            isServer: isServer,
+          ),
+        ),
+      );
+      return;
+    }
+    if (v == 'copy') {
+      await _copyLink(list[i]);
+    } else if (v == 'rename') {
+      await _renameSource(i, isLive);
+    } else if (v == 'group') {
+      await _moveToGroup(i, isLive);
+    } else if (v == 'delete') {
+      final next = [...list]..removeAt(i);
+      setState(() {
+        if (isLive) {
+          _lives = next;
+        } else {
+          _subs = next;
+        }
+      });
+      if (isLive) {
+        await Store.saveLiveSources(next);
+      } else {
+        await Store.saveSubscriptions(next);
+      }
+    } else {
+      await _manageSource(list, i, v, isLive);
+    }
+  }
+
+  /// 音乐/漫画/小说/听书菜单动作，与订阅同款。
+  Future<void> _mediaMenuAction(
+      MediaKind kind, MediaSourceEntry entry, String v) async {
+    if (v == 'config') {
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => SourceConfigPage(
+              title: entry.name, configKey: entry.origin),
+        ),
+      );
+      return;
+    }
+    if (v == 'copy') {
+      await Clipboard.setData(ClipboardData(text: entry.origin));
+      _toast('链接已复制');
+      return;
+    }
+    if (v == 'rename') {
+      final r = await showNameRemarkDialog(context,
+          name: entry.name, remark: entry.remark);
+      if (r == null) return;
+      final entries = await MediaSources.load(kind);
+      final idx = entries.indexWhere((x) => x.origin == entry.origin);
+      if (idx < 0) return;
+      entries[idx] = entries[idx]
+          .copyWith(name: r.name, remark: r.remark, userNamed: true);
+      await MediaSources.save(kind, entries);
+      await _load();
+      return;
+    }
+    if (v == 'group') {
+      final picked = await pickGroup(context, current: entry.group);
+      if (picked == null) return;
+      final entries = await MediaSources.load(kind);
+      final idx = entries.indexWhere((x) => x.origin == entry.origin);
+      if (idx < 0) return;
+      entries[idx] = entries[idx].copyWith(group: picked);
+      await MediaSources.save(kind, entries);
+      await _load();
+      return;
+    }
+    final entries = await MediaSources.load(kind);
+    final idx = entries.indexWhere((x) => x.origin == entry.origin);
+    if (idx < 0) return;
+    switch (v) {
+      case 'pin':
+        entries[idx] = entries[idx].copyWith(pinned: !entries[idx].pinned);
+      case 'toggle':
+        entries[idx] =
+            entries[idx].copyWith(enabled: !entries[idx].enabled);
+      case 'up':
+        if (idx == 0) return;
+        entries.insert(idx - 1, entries.removeAt(idx));
+      case 'down':
+        if (idx >= entries.length - 1) return;
+        entries.insert(idx + 1, entries.removeAt(idx));
+      case 'delete':
+        entries.removeAt(idx);
+        MediaSources.invalidateCaches();
+      default:
+        return;
+    }
+    await MediaSources.save(kind, entries);
+    await _load();
+  }
 
   void _disabledToast() {
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1041,7 +1308,7 @@ class _HomePageState extends State<HomePage> {
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 112), // 底栏留白
                 children: [
                   Container(
                     padding: const EdgeInsets.all(18),
@@ -1190,36 +1457,24 @@ class _HomePageState extends State<HomePage> {
                         onTap: () => _subs[i].enabled
                             ? _openSubscription(_subs[i])
                             : _disabledToast(),
-                        onLongPress: () => _copyLink(_subs[i]),
+                        onLongPress: () => showSourceMenu(
+                            context,
+                            sourceMenuItems(
+                                pinned: _subs[i].pinned,
+                                enabled: _subs[i].enabled),
+                            (v) => _subMenuAction(i, false, v)),
                         menu: PopupMenuButton<String>(
-                          onSelected: (v) async {
-                            if (v == 'copy') {
-                              await _copyLink(_subs[i]);
-                            } else if (v == 'rename') {
-                              await _renameSource(i, false);
-                            } else if (v == 'group') {
-                              await _moveToGroup(i, false);
-                            } else if (v == 'delete') {
-                              setState(() => _subs = [..._subs]..removeAt(i));
-                              await Store.saveSubscriptions(_subs);
-                            } else {
-                              await _manageSource(_subs, i, v, false);
-                            }
-                          },
-                          itemBuilder: (ctx) => [
-                            const PopupMenuItem(
-                                value: 'copy', child: Text('复制链接')),
-                            ..._manageItems(_subs[i]),
-                            const PopupMenuItem(
-                                value: 'delete', child: Text('删除')),
-                          ],
+                          onSelected: (v) => _subMenuAction(i, false, v),
+                          itemBuilder: (ctx) => sourceMenuItems(
+                              pinned: _subs[i].pinned,
+                              enabled: _subs[i].enabled),
                         ),
                       ),
                     ],
                   ],
                   if (show('直播')) ...[
                     _sectionHead('直播  ${_lives.length}',
-                        action: '+ 添加', onAction: _addLive),
+                        action: '+ 添加', onAction: _addSubscription),
                     for (final (gname, gidxs) in groupSections(
                         List.generate(_lives.length, (i) => i),
                         _groups,
@@ -1253,30 +1508,17 @@ class _HomePageState extends State<HomePage> {
                                         LivePage(source: _lives[i])),
                               )
                             : _disabledToast(),
-                        onLongPress: () => _copyLink(_lives[i]),
+                        onLongPress: () => showSourceMenu(
+                            context,
+                            sourceMenuItems(
+                                pinned: _lives[i].pinned,
+                                enabled: _lives[i].enabled),
+                            (v) => _subMenuAction(i, true, v)),
                         menu: PopupMenuButton<String>(
-                          onSelected: (v) async {
-                            if (v == 'copy') {
-                              await _copyLink(_lives[i]);
-                            } else if (v == 'rename') {
-                              await _renameSource(i, true);
-                            } else if (v == 'group') {
-                              await _moveToGroup(i, true);
-                            } else if (v == 'delete') {
-                              setState(
-                                  () => _lives = [..._lives]..removeAt(i));
-                              await Store.saveLiveSources(_lives);
-                            } else {
-                              await _manageSource(_lives, i, v, true);
-                            }
-                          },
-                          itemBuilder: (ctx) => [
-                            const PopupMenuItem(
-                                value: 'copy', child: Text('复制链接')),
-                            ..._manageItems(_lives[i]),
-                            const PopupMenuItem(
-                                value: 'delete', child: Text('删除')),
-                          ],
+                          onSelected: (v) => _subMenuAction(i, true, v),
+                          itemBuilder: (ctx) => sourceMenuItems(
+                              pinned: _lives[i].pinned,
+                              enabled: _lives[i].enabled),
                         ),
                       ),
                     ],
@@ -1299,7 +1541,7 @@ class _HomePageState extends State<HomePage> {
                         _gridCard(icon, color, name, '登录',
                             () => _soon('$name 登录')),
                       _gridCard(Icons.add, cs.onSurfaceVariant, '添加服务器',
-                          '', () => _soon('添加服务器')),
+                          'Emby/Jellyfin', _addEmby),
                     ]),
                     Padding(
                       padding: const EdgeInsets.only(top: 10),
@@ -1342,7 +1584,18 @@ class _HomePageState extends State<HomePage> {
                               await _load();
                             }
                           }),
-                      for (final e in _media[kind] ?? [])
+                      for (final e in () {
+                        final list = (_media[kind] ?? [])
+                            .where((e) => _showDisabled || e.enabled)
+                            .toList();
+                        final order = List.generate(list.length, (i) => i)
+                          ..sort((a, b) {
+                            final pa = list[a].pinned ? 0 : 1;
+                            final pb = list[b].pinned ? 0 : 1;
+                            return pa != pb ? pa - pb : a - b;
+                          });
+                        return [for (final i in order) list[i]];
+                      }())
                         _rowCard(
                           icon: switch (kind) {
                             MediaKind.music => Icons.music_note,
@@ -1360,56 +1613,34 @@ class _HomePageState extends State<HomePage> {
                           subtitle: withRemark(
                               '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎待接入'}${e.group.isEmpty ? '' : ' · ${e.group}'}',
                               e.remark),
+                          dim: !e.enabled,
+                          onLongPress: () => showSourceMenu(
+                              context,
+                              sourceMenuItems(
+                                  pinned: e.pinned, enabled: e.enabled),
+                              (v) => _mediaMenuAction(kind, e, v)),
                           menu: PopupMenuButton<String>(
-                            onSelected: (v) async {
-                              if (v == 'rename') {
-                                final r = await showNameRemarkDialog(context,
-                                    name: e.name, remark: e.remark);
-                                if (r == null) return;
-                                final entries =
-                                    await MediaSources.load(kind);
-                                final idx = entries
-                                    .indexWhere((x) => x.origin == e.origin);
-                                if (idx >= 0) {
-                                  entries[idx] = entries[idx].copyWith(
-                                      name: r.name,
-                                      remark: r.remark,
-                                      userNamed: true);
-                                  await MediaSources.save(kind, entries);
-                                  await _load();
-                                }
-                              } else if (v == 'group') {
-                                final picked = await pickGroup(context,
-                                    current: e.group);
-                                if (picked == null) return;
-                                final entries =
-                                    await MediaSources.load(kind);
-                                final idx = entries
-                                    .indexWhere((x) => x.origin == e.origin);
-                                if (idx >= 0) {
-                                  entries[idx] =
-                                      entries[idx].copyWith(group: picked);
-                                  await MediaSources.save(kind, entries);
-                                  await _load();
-                                }
-                              }
-                            },
-                            itemBuilder: (_) => const [
-                              PopupMenuItem(
-                                  value: 'rename', child: Text('改名 / 备注')),
-                              PopupMenuItem(
-                                  value: 'group', child: Text('移动到分组')),
-                            ],
+                            onSelected: (v) => _mediaMenuAction(kind, e, v),
+                            itemBuilder: (_) => sourceMenuItems(
+                                pinned: e.pinned, enabled: e.enabled),
                           ),
                           // 听书源直接进独立听书页，不落小说页。
-                          onTap: () => Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                                builder: (_) => kind == MediaKind.audiobook
-                                    ? AudiobookPage(initialEntry: e)
-                                    : MediaHomePage(
-                                        kind: kind, initialEntry: e)),
-                          ).then((_) => _load()),
+                          onTap: () => e.enabled
+                              ? Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) =>
+                                          kind == MediaKind.audiobook
+                                              ? AudiobookPage(initialEntry: e)
+                                              : e.isRepo
+                                                  ? RepoSourceListPage(
+                                                      kind: kind, entry: e)
+                                                  : MediaHomePage(
+                                                      kind: kind,
+                                                      initialEntry: e,
+                                                      onlyEntry: e)),
+                                ).then((_) => _load())
+                              : _disabledToast(),
                         ),
                       if ((_media[kind] ?? []).isEmpty)
                         _rowCard(
@@ -1632,6 +1863,8 @@ class _SiteListPageState extends State<_SiteListPage> {
       } else if (site.type == 5 ||
           site.type == 6 ||
           site.type == 7 ||
+          site.type == 8 ||
+          site.type == 9 ||
           site.type == 3) {
         jsQ.add(i);
       } else {

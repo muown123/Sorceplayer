@@ -23,6 +23,7 @@ class _DetailPageState extends State<DetailPage> {
   bool _loading = true;
   String? _error;
   bool _fav = false;
+  bool _watch = false;
 
   Favorite get _favorite => Favorite(
         site: widget.site,
@@ -39,6 +40,9 @@ class _DetailPageState extends State<DetailPage> {
     _load();
     Store.isFavorite(_favorite.key).then((v) {
       if (mounted) setState(() => _fav = v);
+    });
+    Store.isInWatchlist(_favorite.key).then((v) {
+      if (mounted) setState(() => _watch = v);
     });
   }
 
@@ -123,7 +127,7 @@ class _DetailPageState extends State<DetailPage> {
         return null;
       }
     }
-    if (!_isDirect(url)) {
+    if (spider == null && !_isDirect(url)) {
       if (!quiet && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
@@ -131,6 +135,7 @@ class _DetailPageState extends State<DetailPage> {
       }
       return null;
     }
+    if (!url.startsWith('http')) return null;
     _resolveCache[cacheKey] =
         (url: url, headers: headers, at: DateTime.now());
     return (url: url, headers: headers);
@@ -168,6 +173,18 @@ class _DetailPageState extends State<DetailPage> {
       appBar: AppBar(
         title: Text(vod.name),
         actions: [
+          IconButton(
+            tooltip: _watch ? '移出待看' : '加入待看',
+            icon: Icon(_watch ? Icons.bookmark : Icons.bookmark_border,
+                color: _watch ? Colors.tealAccent : null),
+            onPressed: () async {
+              final now = await Store.toggleWatchlist(_favorite);
+              if (!mounted) return;
+              setState(() => _watch = now);
+              ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text(now ? '已加入待看' : '已移出待看')));
+            },
+          ),
           IconButton(
             tooltip: _fav ? '取消收藏' : '收藏/追剧',
             icon: Icon(_fav ? Icons.star : Icons.star_border,
@@ -245,8 +262,51 @@ class _DetailPageState extends State<DetailPage> {
                   ),
                   const SizedBox(height: 20),
                 ],
-                if (vod.episodes.isEmpty)
+                if (vod.episodes.isEmpty && vod.backdrops.isEmpty)
                   const Text('暂无可播放选集'),
+                if (vod.backdrops.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text('剧照（${vod.backdrops.length}）',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 140,
+                      childAspectRatio: 0.75,
+                      crossAxisSpacing: 8,
+                      mainAxisSpacing: 8,
+                    ),
+                    itemCount: vod.backdrops.length,
+                    itemBuilder: (ctx, i) => InkWell(
+                      onTap: () => showDialog<void>(
+                        context: context,
+                        builder: (dctx) => Dialog(
+                          insetPadding: const EdgeInsets.all(12),
+                          child: InteractiveViewer(
+                            child: Image.network(vod.backdrops[i],
+                                fit: BoxFit.contain),
+                          ),
+                        ),
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: CoverImage(
+                          url: vod.backdrops[i],
+                          headers: vod.picHeaders,
+                          width: double.infinity,
+                          fit: BoxFit.cover,
+                          placeholder: Container(
+                              color: Colors.white10,
+                              width: double.infinity,
+                              child: const Icon(Icons.image_outlined)),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
     );

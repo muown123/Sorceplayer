@@ -5,6 +5,7 @@ import 'package:flutter_tts/flutter_tts.dart';
 
 import '../services/media_sources.dart';
 import '../services/store.dart';
+import '../widgets/glass.dart';
 import 'media_pages.dart';
 
 /// 听书：继续听 / 我的书架（小说收藏+阅读历史）/ 听书源，
@@ -98,7 +99,7 @@ class _AudiobookPageState extends State<AudiobookPage> {
       ];
       _plugins = [];
       _pluginOrigins.clear();
-      for (final e in _entries) {
+      for (final e in _entries.where((e) => e.enabled)) {
         try {
           final expanded = await MediaSources.expand(e);
           _plugins.addAll(expanded);
@@ -640,27 +641,34 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
                       child: Row(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
-                          IconButton(
-                            iconSize: 34,
-                            icon: const Icon(Icons.skip_previous),
+                          GlassCircleButton(
+                            icon: Icons.skip_previous,
+                            size: 46,
+                            iconSize: 23,
+                            tooltip: '上一章',
                             onPressed: _index > 0
                                 ? () => _gotoChapter(_index - 1)
                                 : null,
                           ),
-                          IconButton(
-                            iconSize: 56,
-                            icon: Icon(_playing
-                                ? Icons.pause_circle_filled
-                                : Icons.play_circle_filled),
+                          const SizedBox(width: 18),
+                          GlassCircleButton(
+                            icon: _playing ? Icons.pause : Icons.play_arrow,
+                            size: 66,
+                            iconSize: 33,
+                            tooltip: _playing ? '暂停' : '播放',
                             onPressed: () => _playing ? _pause() : _play(),
                           ),
-                          IconButton(
-                            iconSize: 34,
-                            icon: const Icon(Icons.skip_next),
+                          const SizedBox(width: 18),
+                          GlassCircleButton(
+                            icon: Icons.skip_next,
+                            size: 46,
+                            iconSize: 23,
+                            tooltip: '下一章',
                             onPressed: _index < widget.chapters.length - 1
                                 ? () => _gotoChapter(_index + 1)
                                 : null,
                           ),
+                          const SizedBox(width: 10),
                           TextButton(
                             onPressed: _cycleRate,
                             child: Text('${_rate}x',
