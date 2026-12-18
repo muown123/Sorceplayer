@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'ctts_spider.dart';
 import 'idj_spider.dart';
 import 'legado_spider.dart';
 import 'musicfree_spider.dart';
@@ -42,6 +43,15 @@ class MediaSourceEntry {
   /// 导入时解析到的版本号（解析不到为空，旧数据无此字段）。
   final String version;
 
+  /// 所属分组名（空 = 未分组，旧数据无此字段）。
+  final String group;
+
+  /// 用户备注（空 = 无备注，旧数据无此字段），显示在副标题。
+  final String remark;
+
+  /// 名字是用户手填/改的：覆盖更新时不被自动名覆盖。
+  final bool userNamed;
+
   const MediaSourceEntry({
     required this.kind,
     required this.name,
@@ -49,9 +59,18 @@ class MediaSourceEntry {
     required this.format,
     required this.addedAtMs,
     this.version = '',
+    this.group = '',
+    this.remark = '',
+    this.userNamed = false,
   });
 
-  MediaSourceEntry copyWith({String? name, String? version, String? format}) =>
+  MediaSourceEntry copyWith(
+          {String? name,
+          String? version,
+          String? format,
+          String? group,
+          String? remark,
+          bool? userNamed}) =>
       MediaSourceEntry(
         kind: kind,
         name: name ?? this.name,
@@ -59,6 +78,9 @@ class MediaSourceEntry {
         format: format ?? this.format,
         addedAtMs: addedAtMs,
         version: version ?? this.version,
+        group: group ?? this.group,
+        remark: remark ?? this.remark,
+        userNamed: userNamed ?? this.userNamed,
       );
 
   bool get isFile => origin.startsWith('file://');
@@ -71,6 +93,9 @@ class MediaSourceEntry {
         'format': format,
         'addedAtMs': addedAtMs,
         'version': version,
+        'group': group,
+        'remark': remark,
+        'userNamed': userNamed,
       };
 
   factory MediaSourceEntry.fromJson(Map<String, dynamic> j) =>
@@ -82,6 +107,9 @@ class MediaSourceEntry {
         format: '${j['format'] ?? ''}',
         addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
         version: '${j['version'] ?? ''}',
+        group: '${j['group'] ?? ''}',
+        remark: '${j['remark'] ?? ''}',
+        userNamed: j['userNamed'] == true,
       );
 }
 
@@ -235,9 +263,14 @@ class MediaSources {
         'venera' => 'Venera 漫画源',
         'venera-repo' => 'Venera 仓库',
         'legado' => 'Legado 书源',
-        'lx' => 'LX 音源',
         'musicfree' => 'MusicFree 音乐源',
         'musicfree-sub' => 'MusicFree 订阅',
+        'ctts' => '听书插件',
+        'cat' => '猫源',
+        'lx' => 'LX Music 源',
+        'rss' => 'RSS 订阅',
+        'alist' => 'AList 网盘',
+        'angellive' => 'AngelLive 直播源',
         _ => '未知格式',
       };
 
@@ -249,7 +282,8 @@ class MediaSources {
       format == 'venera-repo' ||
       format == 'musicfree' ||
       format == 'musicfree-sub' ||
-      format == 'legado';
+      format == 'legado' ||
+      format == 'ctts';
 
   /// 自动备注名：订阅 name / 插件 manifest name / 书源名 / 文件名。
   static String suggestName(String origin, String text, String format) {
@@ -311,6 +345,23 @@ class MediaSources {
   /// iDuanju 订阅）展开为空/报错时，用已拉到的原文重新识别，
   /// 修正 format 并回写保存后重试一次；链接源与本地文件源都覆盖。
   static Future<List<MediaPlugin>> expand(MediaSourceEntry entry) async {
+    if (entry.format == 'ctts') {
+      // origin 是解压目录的 file:// URI，展开为插件内全部听书源
+      final dir = TvBox.filePath(entry.origin);
+      final list = await CttsSpider(dir: dir).invokeRaw('list', {});
+      final plugins = <MediaPlugin>[];
+      for (final item in ((list as List?) ?? []).whereType<Map>()) {
+        plugins.add(MediaPlugin(
+          name: '${item['name'] ?? '听书源'}',
+          manifestUrl: 'ctts:$dir#${item['id']}',
+          type: 'novel',
+          format: 'ctts',
+          audio: true,
+        ));
+      }
+      if (plugins.isEmpty) throw Exception('听书插件里没有注册任何源');
+      return plugins;
+    }
     final text = await fetchText(entry.origin);
     try {
       return await _expandAs(entry, text);
@@ -479,12 +530,34 @@ class IdjMedia {
 
   bool get _isLegado => plugin.format == 'legado';
 
+  bool get _isCtts => plugin.format == 'ctts';
+
+  Future<dynamic> _invokeCtts(String method, Map<String, dynamic> args) {
+    final rest = plugin.manifestUrl.substring(5); // ctts:<dir>#<sourceId>
+    final hash = rest.lastIndexOf('#');
+    final dir = hash >= 0 ? rest.substring(0, hash) : rest;
+    final sourceId = hash >= 0 ? rest.substring(hash + 1) : '';
+    final mapped = Map<String, dynamic>.from(args);
+    if (method == 'category') mapped['categoryId'] = args['id'];
+    return CttsSpider(dir: dir)
+        .invokeRaw(method, {...mapped, 'sourceId': sourceId});
+  }
+
   /// 有声书源：章节内容是音频地址。
   bool get isAudio => plugin.audio;
 
   /// 有声书章节音频地址（Legado type=1）。
   Future<({String url, Map<String, String> headers})> audioUrl(
       String bookId, String chapterId) async {
+    if (_isCtts) {
+      final r = await _invokeCtts('audio', {'id': chapterId});
+      if (r is! Map || '${r['url'] ?? ''}'.isEmpty) {
+        throw Exception('未解析到音频地址');
+      }
+      final headers = <String, String>{};
+      ((r['headers'] as Map?) ?? {}).forEach((k, v) => headers['$k'] = '$v');
+      return (url: '${r['url']}', headers: headers);
+    }
     final r =
         await _invoke('content', {'bookId': bookId, 'chapterId': chapterId});
     if (r is! Map) throw Exception('音频地址获取失败');
@@ -506,11 +579,13 @@ class IdjMedia {
   }
 
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) =>
-      _isLegado
-          ? _legado.invokeRaw(method, args)
-          : _isVenera
-              ? _venera.invokeRaw(method, args)
-              : _spider.invokeRaw(method, args);
+      _isCtts
+          ? _invokeCtts(method, args)
+          : _isLegado
+              ? _legado.invokeRaw(method, args)
+              : _isVenera
+                  ? _venera.invokeRaw(method, args)
+                  : _spider.invokeRaw(method, args);
 
   MediaItem _item(Map j) => MediaItem(
         id: '${j['id'] ?? ''}',

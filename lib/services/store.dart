@@ -216,11 +216,13 @@ class Store {
     await prefs.setInt(_skipOutroKey, sec);
   }
 
-  // ---- 站点置顶/禁用：键 = 订阅链接|站点key|api，值 {pinned, enabled} ----
+  // ---- 站点置顶/禁用/改名/备注：键 = 订阅链接|站点key|api，
+  // 值 {pinned, enabled, name(显示名覆盖，空=原名), remark} ----
   static String sitePrefKey(String subUrl, Site site) =>
       '$subUrl|${site.key}|${site.api}';
 
-  static Future<Map<String, ({bool pinned, bool enabled})>>
+  static Future<
+      Map<String, ({bool pinned, bool enabled, String name, String remark})>>
       loadSitePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_sitePrefsKey);
@@ -229,18 +231,25 @@ class Store {
       final map = jsonDecode(raw) as Map<String, dynamic>;
       return map.map((k, v) {
         final m = (v as Map).cast<String, dynamic>();
-        return MapEntry(
-            k, (pinned: m['pinned'] == true, enabled: m['enabled'] != false));
+        return MapEntry(k, (
+          pinned: m['pinned'] == true,
+          enabled: m['enabled'] != false,
+          name: '${m['name'] ?? ''}',
+          remark: '${m['remark'] ?? ''}'
+        ));
       });
     } catch (_) {
       return {};
     }
   }
 
-  static Future<void> saveSitePref(
-      String key, ({bool pinned, bool enabled}) pref) async {
+  static Future<void> saveSitePref(String key,
+      ({bool pinned, bool enabled, String name, String remark}) pref) async {
     final all = await loadSitePrefs();
-    if (!pref.pinned && pref.enabled) {
+    if (!pref.pinned &&
+        pref.enabled &&
+        pref.name.isEmpty &&
+        pref.remark.isEmpty) {
       all.remove(key);
     } else {
       all[key] = pref;
@@ -248,8 +257,12 @@ class Store {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
         _sitePrefsKey,
-        jsonEncode(all.map((k, v) =>
-            MapEntry(k, {'pinned': v.pinned, 'enabled': v.enabled}))));
+        jsonEncode(all.map((k, v) => MapEntry(k, {
+              'pinned': v.pinned,
+              'enabled': v.enabled,
+              'name': v.name,
+              'remark': v.remark
+            }))));
   }
 
   // ---- 无痕模式（开启后不记观看/搜索历史）----
@@ -276,6 +289,94 @@ class Store {
   static Future<void> saveTtsRate(double v) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(_ttsRateKey, v);
+  }
+
+  // ---- 源分组（共用名单；条目 group 字段记分组名）----
+  static const _groupsKey = 'source_groups';
+
+  static Future<List<SourceGroup>> loadGroups() async {
+    final list = (await loadJsonList(_groupsKey))
+        .map(SourceGroup.fromJson)
+        .where((g) => g.name.isNotEmpty)
+        .toList();
+    return list;
+  }
+
+  static Future<void> saveGroups(List<SourceGroup> groups) async {
+    await saveJsonList(_groupsKey, groups.map((g) => g.toJson()).toList());
+  }
+
+  /// 新建分组（重名不重复建），返回是否新建。
+  static Future<bool> addGroup(String name) async {
+    final n = name.trim();
+    if (n.isEmpty) return false;
+    final groups = await loadGroups();
+    if (groups.any((g) => g.name == n)) return false;
+    groups.add(SourceGroup(name: n));
+    await saveGroups(groups);
+    return true;
+  }
+
+  /// 删除分组：组内条目回到未分组（订阅/直播/媒体源一并处理）。
+  static Future<void> deleteGroup(String name) async {
+    final groups = await loadGroups()..removeWhere((g) => g.name == name);
+    await saveGroups(groups);
+    await _regroup(name, '');
+  }
+
+  /// 重命名分组：条目 group 字段同步改名。
+  static Future<void> renameGroup(String oldName, String newName) async {
+    final n = newName.trim();
+    if (n.isEmpty || n == oldName) return;
+    final groups = await loadGroups();
+    final i = groups.indexWhere((g) => g.name == oldName);
+    if (i >= 0) {
+      groups[i] = SourceGroup(name: n);
+      await saveGroups(groups);
+    } else {
+      await addGroup(n);
+    }
+    await _regroup(oldName, n);
+  }
+
+  static Future<void> _regroup(String from, String to) async {
+    final subs = await loadSubscriptions();
+    if (subs.any((s) => s.group == from)) {
+      await saveSubscriptions([
+        for (final s in subs) s.group == from ? s.copyWith(group: to) : s
+      ]);
+    }
+    final lives = await loadLiveSources();
+    if (lives.any((s) => s.group == from)) {
+      await saveLiveSources([
+        for (final s in lives) s.group == from ? s.copyWith(group: to) : s
+      ]);
+    }
+    // 媒体源条目是 JSON 列表，直接改 group 字段（避免与 media_sources 循环依赖）
+    for (final kind in ['music', 'comic', 'novel']) {
+      final key = 'media_sources_$kind';
+      final list = await loadJsonList(key);
+      if (list.any((e) => '${e['group'] ?? ''}' == from)) {
+        await saveJsonList(key, [
+          for (final e in list)
+            '${e['group'] ?? ''}' == from ? {...e, 'group': to} : e
+        ]);
+      }
+    }
+  }
+
+  // ---- 文件选择器上次目录（导入文件默认从上次文件夹进入）----
+  static const _lastPickDirKey = 'last_pick_dir';
+
+  static Future<String?> loadLastPickDir() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_lastPickDirKey);
+  }
+
+  static Future<void> saveLastPickDir(String dir) async {
+    if (dir.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_lastPickDirKey, dir);
   }
 
   // ---- 通用 JSON 列表存储（音乐/漫画/小说源、阅读进度、媒体收藏）----

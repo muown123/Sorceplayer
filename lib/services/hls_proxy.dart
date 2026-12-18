@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -213,6 +214,22 @@ class HlsProxy {
   static int _port = 0;
   static final _cache = <String, ({String text, Map<String, String> headers})>{};
 
+  /// keep-alive 客户端：清单/分片复用连接，省 TLS 握手。
+  static final _client = http.Client();
+
+  /// prepare 结果短缓存：切清晰度/重进同一集不重复拉清单探测。
+  static final _prepareCache =
+      <String, ({({String url, double strippedSeconds, List<(String, String)> qualities}) result, int expiryMs})>{};
+
+  /// 分片缓存（仅去广告代理模式）：seek 回看命中缓存不重下。
+  static final _segCache = <String, Uint8List>{};
+  static int _segCacheBytes = 0;
+  static const _segCacheCap = 96 * 1024 * 1024;
+  static final _segInflight = <String>{};
+
+  /// 每份清单的分片顺序，用于预取下一分片。
+  static final _playlistSegs = <String, List<String>>{};
+
   static bool isHls(String url) =>
       url.toLowerCase().split('?').first.endsWith('.m3u8') ||
       url.toLowerCase().contains('.m3u8');
@@ -232,35 +249,85 @@ class HlsProxy {
     return 'http://127.0.0.1:$_port/hls?$q';
   }
 
-  /// 预处理：拉 playlist、去广告、缓存。返回 (播放地址, 去掉的广告秒数)。
+  static String _wrapSeg(String url, Map<String, String> headers) {
+    final q = Uri(queryParameters: {
+      'u': url,
+      if (headers.isNotEmpty) 'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
+    }).query;
+    return 'http://127.0.0.1:$_port/seg?$q';
+  }
+
+  /// 预处理：拉 playlist、去广告、缓存。返回 (播放地址, 去掉的广告秒数,
+  /// 清晰度档位)。档位顺带从已拉到的 master 解析，播放器不用再拉一遍。
   /// 只有真去掉广告段才返回本地代理地址；无广告/任何失败都回退
   /// 原地址直连、秒数 0。
-  static Future<({String url, double strippedSeconds})> prepare(
-      String url, Map<String, String> headers) async {
-    if (!isHls(url)) return (url: url, strippedSeconds: 0.0);
+  static Future<
+      ({
+        String url,
+        double strippedSeconds,
+        List<(String, String)> qualities
+      })> prepare(String url, Map<String, String> headers) async {
+    const empty = <(String, String)>[];
+    if (!isHls(url)) return (url: url, strippedSeconds: 0.0, qualities: empty);
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final hit = _prepareCache[url];
+    if (hit != null && hit.expiryMs > now) return hit.result;
     try {
       await _ensureStarted();
       final result = await _fetchAndStrip(url, headers);
       var stripped = result.strippedSeconds;
-      if (stripped == 0 &&
-          result.text.contains('#EXT-X-STREAM-INF')) {
-        // master：探最高码率 variant 判断是否有广告段（只为提示文案）
-        final variant = _topVariant(result.text);
-        if (variant != null) {
-          try {
-            final sub = await _fetchAndStrip(variant, headers);
-            stripped = sub.strippedSeconds;
-          } catch (_) {}
+      var qualities = empty;
+      if (result.text.contains('#EXT-X-STREAM-INF')) {
+        qualities = _parseQualities(result.text);
+        if (stripped == 0) {
+          // master：探最高码率 variant 判断是否有广告段（只为提示文案）
+          final variant = _topVariant(result.text);
+          if (variant != null) {
+            try {
+              final sub = await _fetchAndStrip(variant, headers);
+              stripped = sub.strippedSeconds;
+            } catch (_) {}
+          }
         }
       }
       // 没去掉广告就不走代理：直连原地址（Build #22 回归修复，
       // AVPlayer 连 127.0.0.1 本地代理会被 ATS 拦，绝大多数源
       // 本来就没有前置广告段，没必要冒这个险）。
-      if (stripped <= 0) return (url: url, strippedSeconds: 0.0);
-      return (url: _wrap(url, headers), strippedSeconds: stripped);
+      final out = stripped <= 0
+          ? (url: url, strippedSeconds: 0.0, qualities: qualities)
+          : (url: _wrap(url, headers), strippedSeconds: stripped, qualities: qualities);
+      if (_prepareCache.length >= 20) _prepareCache.remove(_prepareCache.keys.first);
+      _prepareCache[url] = (result: out, expiryMs: now + 120000);
+      return out;
     } catch (_) {
-      return (url: url, strippedSeconds: 0.0);
+      return (url: url, strippedSeconds: 0.0, qualities: empty);
     }
+  }
+
+  /// 从已改写的 master 文本解析档位（variant 行是代理地址，解 u 参数）。
+  static List<(String, String)> _parseQualities(String masterText) {
+    final lines = masterText.split('\n');
+    final result = <(String, String)>[];
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i].trim();
+      if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+      final res = RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(line);
+      final bw = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
+      final label = res != null
+          ? '${res.group(1)}p'
+          : bw != null
+              ? '${(int.parse(bw.group(1)!) / 1000000).toStringAsFixed(1)}Mbps'
+              : '档位${result.length + 1}';
+      for (var j = i + 1; j < lines.length; j++) {
+        final sub = lines[j].trim();
+        if (sub.isEmpty || sub.startsWith('#')) continue;
+        final u = Uri.tryParse(sub)?.queryParameters['u'];
+        result.add((label, u ?? sub));
+        break;
+      }
+    }
+    if (result.length > 1) result.sort((a, b) => b.$1.compareTo(a.$1));
+    return result.length > 1 ? result : const [];
   }
 
   static String? _topVariant(String masterText) {
@@ -290,14 +357,27 @@ class HlsProxy {
 
   static Future<HlsStripResult> _fetchAndStrip(
       String url, Map<String, String> headers) async {
-    final resp = await http
+    final resp = await _client
         .get(Uri.parse(url), headers: headers)
-        .timeout(const Duration(seconds: 15));
+        .timeout(const Duration(seconds: 7));
     if (resp.statusCode != 200) throw Exception('playlist ${resp.statusCode}');
     final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
     if (!body.contains('#EXTM3U')) throw Exception('不是 m3u8');
-    final result = stripPreRollAds(body, url,
+    var result = stripPreRollAds(body, url,
         variantWrapper: (u) => _wrap(u, headers));
+    if (result.stripped && !result.text.contains('#EXT-X-BYTERANGE')) {
+      // 去广告模式下分片也经代理：缓存 + 预取，seek 回看不重下。
+      // BYTERANGE 分片同 URI 不同区间，包装会丢区间信息，保持直连。
+      final segs = <String>[];
+      final rewritten = result.text.split('\n').map((line) {
+        final t = line.trim();
+        if (t.isEmpty || t.startsWith('#')) return line;
+        segs.add(t);
+        return _wrapSeg(t, headers);
+      }).join('\n');
+      _playlistSegs[url] = segs;
+      result = HlsStripResult(rewritten, result.strippedSeconds, result.removedSegments);
+    }
     if (_cache.length >= 50) _cache.remove(_cache.keys.first);
     _cache[url] = (text: result.text, headers: headers);
     return result;
@@ -306,6 +386,10 @@ class HlsProxy {
   static Future<void> _handle(HttpRequest req) async {
     try {
       final u = req.uri.queryParameters['u'] ?? '';
+      if (req.uri.path == '/seg') {
+        await _handleSeg(req, u);
+        return;
+      }
       var headers = <String, String>{};
       final h = req.uri.queryParameters['h'];
       if (h != null && h.isNotEmpty) {
@@ -321,6 +405,63 @@ class HlsProxy {
           ContentType('application', 'vnd.apple.mpegurl');
       req.response.headers.set('x-sorce-ads-stripped', '1');
       req.response.write(cached!.text);
+    } catch (_) {
+      req.response.statusCode = 502;
+    }
+    await req.response.close();
+  }
+
+  static Future<Uint8List> _fetchSeg(String url, Map<String, String> headers) async {
+    final hit = _segCache.remove(url);
+    if (hit != null) {
+      _segCache[url] = hit; // LRU 触摸
+      return hit;
+    }
+    final resp = await _client
+        .get(Uri.parse(url), headers: headers)
+        .timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) throw Exception('seg ${resp.statusCode}');
+    final bytes = resp.bodyBytes;
+    if (bytes.length <= _segCacheCap) {
+      while (_segCacheBytes + bytes.length > _segCacheCap &&
+          _segCache.isNotEmpty) {
+        final k = _segCache.keys.first;
+        _segCacheBytes -= _segCache.remove(k)!.length;
+      }
+      _segCache[url] = bytes;
+      _segCacheBytes += bytes.length;
+    }
+    return bytes;
+  }
+
+  static void _prefetchSegs(String fromUrl, Map<String, String> headers) {
+    for (final segs in _playlistSegs.values) {
+      final i = segs.indexOf(fromUrl);
+      if (i < 0) continue;
+      for (var j = i + 1; j <= i + 2 && j < segs.length; j++) {
+        final next = segs[j];
+        if (_segCache.containsKey(next) || !_segInflight.add(next)) continue;
+        _fetchSeg(next, headers)
+            .catchError((_) => Uint8List(0))
+            .whenComplete(() => _segInflight.remove(next));
+      }
+      return;
+    }
+  }
+
+  static Future<void> _handleSeg(HttpRequest req, String u) async {
+    var headers = <String, String>{};
+    final h = req.uri.queryParameters['h'];
+    if (h != null && h.isNotEmpty) {
+      headers = (jsonDecode(utf8.decode(base64Url.decode(h))) as Map)
+          .map((k, v) => MapEntry('$k', '$v'));
+    }
+    try {
+      final bytes = await _fetchSeg(u, headers);
+      req.response.headers.contentType = ContentType('video', 'mp2t');
+      req.response.headers.contentLength = bytes.length;
+      req.response.add(bytes);
+      _prefetchSegs(u, headers);
     } catch (_) {
       req.response.statusCode = 502;
     }

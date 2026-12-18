@@ -21,7 +21,7 @@ import 'tvbox.dart';
 /// lyrics→{lrc,tlyric}。track 保留 ext（tab 版）与 mfRaw（标准版原对象）
 /// 供 play/lyrics 回传。
 ///
-/// 这类源有模块级缓存变量（ticket 等），必须每轮新建 runtime 重跑
+/// 这类源有模块级缓存变量（ticket 等），必须每轮在新作用域重跑
 /// 源码，否则重放序号错位（见 JsBridge.freshRuntimePerRound）。
 class MusicFreeSpider {
   /// 标识：'musicfree:<源链接或 file:// 路径>'。
@@ -54,6 +54,9 @@ class MusicFreeSpider {
       }
       code = utf8.decode(resp.bodyBytes, allowMalformed: true);
     }
+    if (code.length > 2 * 1024 * 1024) {
+      throw Exception('音乐源代码过大（${code.length ~/ 1024} KB），已中止加载');
+    }
     _codeCache[id] = code;
     return code;
   }
@@ -66,6 +69,10 @@ class MusicFreeSpider {
       method: method,
       args: args,
       freshRuntimePerRound: true,
+      // 榜单翻页类源宿主调用多，但给上限+总超时，超限抛错进
+      // 错误页，不拖死进程（Build #24 点音乐源闪退防御）。
+      maxRounds: 80,
+      timeout: const Duration(seconds: 60),
     );
   }
 
