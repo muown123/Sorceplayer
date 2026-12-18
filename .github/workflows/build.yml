@@ -120,6 +120,22 @@ jobs:
           python-version: '3.13'
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p iOS
+      - name: iPad 设备族确认
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re
+          pbx = pathlib.Path('ios/Runner.xcodeproj/project.pbxproj')
+          s = pbx.read_text()
+          s2 = re.sub(r'TARGETED_DEVICE_FAMILY = [^;]+;', 'TARGETED_DEVICE_FAMILY = "1,2";', s)
+          pbx.write_text(s2)
+          print('TARGETED_DEVICE_FAMILY ->', re.findall(r'TARGETED_DEVICE_FAMILY = [^;]+;', s2))
+          plist = pathlib.Path('ios/Runner/Info.plist')
+          t = plist.read_text()
+          if 'UISupportedInterfaceOrientations~ipad' not in t:
+              ipad = ('\t<key>UISupportedInterfaceOrientations~ipad</key>\n\t<array>\n\t\t<string>UIInterfaceOrientationPortrait</string>\n\t\t<string>UIInterfaceOrientationPortraitUpsideDown</string>\n\t\t<string>UIInterfaceOrientationLandscapeLeft</string>\n\t\t<string>UIInterfaceOrientationLandscapeRight</string>\n\t</array>\n')
+              t = t.replace('</dict>', ipad + '</dict>', 1)
+              plist.write_text(t)
+          EOF
       - name: 编译未签名 iOS 应用
         run: |
           flutter build ios --release --no-codesign --config-only --dart-define=APP_VERSION=1.0.${{ github.run_number }}
@@ -131,6 +147,27 @@ jobs:
           find build/ios/iphoneos/Runner.app -iname '*python*' -maxdepth 5
           du -sh build/ios/iphoneos/Runner.app
           find build/ios/iphoneos/Runner.app/Frameworks -name '*.framework' -type d -print0 | while IFS= read -r -d '' f; do codesign --force --sign - "$f" || true; done
+      - name: Python 扩展 framework 补齐与深签
+        run: |
+          APP=$(find build/ios -name "Runner.app" -maxdepth 4 | head -1)
+          echo "APP=$APP"
+          find "$APP" -name "*.framework" | sort
+          if ! ls "$APP/Frameworks" | grep -q "^_socket"; then
+            for src in ios/Pods build/serious-python "$SERIOUS_PYTHON_APP"; do
+              [ -d "$src" ] || continue
+              find "$src" -path "*ios-arm64*" -name "_*.framework" -type d | while read f; do
+                base=$(basename "$f")
+                [ -d "$APP/Frameworks/$base" ] || cp -R "$f" "$APP/Frameworks/$base"
+              done
+            done
+          fi
+          ls "$APP/Frameworks"
+          if ! ls "$APP/Frameworks" | grep -q "^_socket"; then
+            echo "::error::_socket.framework 仍不在顶层"
+            exit 1
+          fi
+          find "$APP" \( -name "*.framework" -o -name "*.dylib" -o -name "*.so" \) -print0 | sort -rz | while IFS= read -r -d '' f; do codesign --force --sign - "$f" 2>/dev/null || true; done
+          codesign --force --sign - "$APP" || true
       - name: 打包未签名 IPA
         run: |
           mkdir -p Payload
