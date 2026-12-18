@@ -10,12 +10,24 @@ class Subscription {
 
   /// 导入时从源文件/链接解析到的版本号（解析不到为空，旧数据无此字段）。
   final String version;
+
+  /// 所属分组名（空 = 未分组，旧数据无此字段）。
+  final String group;
+
+  /// 用户备注（空 = 无备注，旧数据无此字段），显示在副标题。
+  final String remark;
+
+  /// 名字是用户手填/改的：自动备注名与覆盖更新都不再覆盖它。
+  final bool userNamed;
   const Subscription({
     required this.name,
     required this.url,
     this.pinned = false,
     this.enabled = true,
     this.version = '',
+    this.group = '',
+    this.remark = '',
+    this.userNamed = false,
   });
 
   Subscription copyWith(
@@ -23,13 +35,19 @@ class Subscription {
           String? url,
           bool? pinned,
           bool? enabled,
-          String? version}) =>
+          String? version,
+          String? group,
+          String? remark,
+          bool? userNamed}) =>
       Subscription(
         name: name ?? this.name,
         url: url ?? this.url,
         pinned: pinned ?? this.pinned,
         enabled: enabled ?? this.enabled,
         version: version ?? this.version,
+        group: group ?? this.group,
+        remark: remark ?? this.remark,
+        userNamed: userNamed ?? this.userNamed,
       );
 
   Map<String, dynamic> toJson() => {
@@ -38,6 +56,9 @@ class Subscription {
         'pinned': pinned,
         'enabled': enabled,
         'version': version,
+        'group': group,
+        'remark': remark,
+        'userNamed': userNamed,
       };
   factory Subscription.fromJson(Map<String, dynamic> j) => Subscription(
         name: (j['name'] ?? '') as String,
@@ -45,6 +66,9 @@ class Subscription {
         pinned: j['pinned'] == true,
         enabled: j['enabled'] != false,
         version: '${j['version'] ?? ''}',
+        group: '${j['group'] ?? ''}',
+        remark: '${j['remark'] ?? ''}',
+        userNamed: j['userNamed'] == true,
       );
 }
 
@@ -263,4 +287,15 @@ class Favorite {
         remarks: (j['remarks'] ?? '') as String,
         addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
       );
+}
+
+
+/// 源分组（点播/直播/音乐/漫画/小说/听书共用一份分组名单，
+/// 条目以 group 字段记分组名，空 = 未分组）。
+class SourceGroup {
+  final String name;
+  const SourceGroup({required this.name});
+  Map<String, dynamic> toJson() => {'name': name};
+  factory SourceGroup.fromJson(Map<String, dynamic> j) =>
+      SourceGroup(name: '${j['name'] ?? ''}');
 }
