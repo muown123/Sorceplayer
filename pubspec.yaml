@@ -32,6 +32,7 @@ dependencies:
   gal: ^3.0.2
   # Legado 书源 GBK/GB2312 编解码（2026-12-18 查 pub.dev 最新稳定版 2.0.1）
   charset: ^2.0.1
+  archive: ^4.0.0  # zip 导入解压
   # 小说 TTS 朗读
   flutter_tts: ^4.2.5
   url_launcher: ^6.3.0  # 设置页检测版本跳 GitHub 下载
