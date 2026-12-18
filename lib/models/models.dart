@@ -83,6 +83,7 @@ class Site {
   final String? ext;
   final bool searchable;
   final bool quickSearch;
+  final String version;
 
   const Site({
     required this.key,
@@ -92,6 +93,7 @@ class Site {
     this.ext,
     this.searchable = true,
     this.quickSearch = false,
+    this.version = '',
   });
 
   factory Site.fromJson(Map<String, dynamic> j) => Site(
@@ -102,6 +104,7 @@ class Site {
         ext: j['ext']?.toString(),
         searchable: j['searchable'] != 0 && j['searchable'] != false,
         quickSearch: j['quickSearch'] == 1 || j['quickSearch'] == true,
+        version: '${j['version'] ?? ''}',
       );
 
   /// 收藏里存站点快照，凭它能直接重开详情，不依赖订阅还在。
@@ -113,6 +116,7 @@ class Site {
         'ext': ext,
         'searchable': searchable ? 1 : 0,
         'quickSearch': quickSearch ? 1 : 0,
+        'version': version,
       };
 }
 
@@ -142,6 +146,10 @@ class Vod {
   /// 播放地址：集名$url#集名$url，线路间用 $$$ 分隔
   final String? playUrl;
 
+  /// 剧照/图集（Rex 图集模块 backdropPaths、Emby 背景图），
+  /// 详情页底部画廊展示。
+  final List<String> backdrops;
+
   const Vod({
     required this.id,
     required this.name,
@@ -155,6 +163,7 @@ class Vod {
     this.content,
     this.playFrom,
     this.playUrl,
+    this.backdrops = const [],
   });
 
   factory Vod.fromJson(Map<String, dynamic> j) => Vod(
@@ -195,8 +204,9 @@ class Vod {
 class LiveChannel {
   final String group;
   final String name;
-  final String url;
-  const LiveChannel({required this.group, required this.name, required this.url});
+  final List<String> urls;
+  const LiveChannel({required this.group, required this.name, required this.urls});
+  String get url => urls.isEmpty ? '' : urls.first;
 }
 
 /// 观看历史一条：断点续播靠 url 定位，positionSec 为上次看到的位置。
@@ -208,6 +218,10 @@ class WatchHistory {
   final int positionSec;
   final int durationSec;
   final int updatedAtMs;
+  /// 保存进度时去掉的前置广告秒数：positionSec 是去广告后时间轴，
+  /// 下次打开若去广告失败回退直连，续播/跳片头要把这段加回来，
+  /// 否则会落回广告段。旧数据无此字段为 -1（未知，不做偏移校正）。
+  final int adsStrippedSec;
 
   const WatchHistory({
     required this.title,
@@ -217,6 +231,7 @@ class WatchHistory {
     this.positionSec = 0,
     this.durationSec = 0,
     required this.updatedAtMs,
+    this.adsStrippedSec = -1,
   });
 
   double get progress =>
@@ -230,6 +245,7 @@ class WatchHistory {
         'positionSec': positionSec,
         'durationSec': durationSec,
         'updatedAtMs': updatedAtMs,
+        'adsStrippedSec': adsStrippedSec,
       };
 
   factory WatchHistory.fromJson(Map<String, dynamic> j) => WatchHistory(
@@ -240,6 +256,7 @@ class WatchHistory {
         positionSec: (j['positionSec'] as num?)?.toInt() ?? 0,
         durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
         updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+        adsStrippedSec: (j['adsStrippedSec'] as num?)?.toInt() ?? -1,
       );
 }
 
