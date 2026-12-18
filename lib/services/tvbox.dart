@@ -122,14 +122,17 @@ class TvBox {
       if (seg.isNotEmpty) {
         var f = safeDecode(seg.last);
         f = f.replaceAll(
-            RegExp(r'\.(json|py|m3u8?|txt|js)$', caseSensitive: false), '');
+            RegExp(r'\.(json|py|m3u8?|txt|js|db|sqlite3?)$', caseSensitive: false), '');
         if (f.isNotEmpty) return f;
       }
       return uri?.host ?? url;
     }
 
     final path = Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
-    if (path.endsWith('.py')) return fallback();
+    if (path.endsWith('.py') ||
+        RegExp(r'\.(db|sqlite3?)$').hasMatch(path)) {
+      return fallback();
+    }
     try {
       final resp = await _client
           .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
@@ -240,8 +243,13 @@ class TvBox {
   static Future<String?> fetchVersion(String url) async {
     try {
       if (url.startsWith('file://')) {
-        return parseVersion(
-            await File(filePath(url)).readAsString());
+        final fp = filePath(url);
+        // 本地数据库库/文件夹：二进制大文件不读全文找版本号
+        if (RegExp(r'\.(db|sqlite3?)$', caseSensitive: false).hasMatch(fp) ||
+            await Directory(fp).exists()) {
+          return null;
+        }
+        return parseVersion(await File(fp).readAsString());
       }
       final resp = await _client
           .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
@@ -468,8 +476,41 @@ class TvBox {
         Site(key: 'emby:$host', name: host, type: 9, api: server)
       ];
     }
+    final subPath =
+        Uri.tryParse(normalizeUrl(subscriptionUrl))?.path.toLowerCase() ?? '';
+    // AiniPlayer 式数据库文件夹：订阅是本地目录，递归扫 .db，
+    // 每库一个 type=12 站（全球丽影库/女优库放同一文件夹也行）。
+    if (subscriptionUrl.startsWith('file://')) {
+      final dirPath = filePath(subscriptionUrl);
+      if (await Directory(dirPath).exists()) {
+        final dbs = <File>[];
+        await for (final e in Directory(dirPath)
+            .list(recursive: true, followLinks: false)) {
+          if (e is File &&
+              RegExp(r'\.(db|sqlite3?)$', caseSensitive: false)
+                  .hasMatch(e.path) &&
+              !e.path.endsWith('.sorce-cache.json')) {
+            dbs.add(e);
+            if (dbs.length >= 50) break;
+          }
+        }
+        if (dbs.isEmpty) {
+          throw Exception('该文件夹里没有 .db 数据库文件');
+        }
+        dbs.sort((a, b) => a.path.compareTo(b.path));
+        return [
+          for (final f in dbs)
+            Site(
+                key: 'sqlite:${f.path}',
+                name: f.uri.pathSegments.last.replaceAll(
+                    RegExp(r'\.(db|sqlite3?)$', caseSensitive: false), ''),
+                type: 12,
+                api: Uri.file(f.path).toString())
+        ];
+      }
+    }
     // SQLite 本地源库 .db：一个 type=12 站（文件导入/链接下载后）。
-    if (subPath.endsWith('.db') || subPath.endsWith('.sqlite')) {
+    if (RegExp(r'\.(db|sqlite3?)$').hasMatch(subPath)) {
       final seg = Uri.tryParse(subscriptionUrl)
               ?.pathSegments
               .where((e) => e.isNotEmpty)
@@ -477,15 +518,13 @@ class TvBox {
           [];
       final name = seg.isEmpty
           ? '本地源库'
-          : safeDecode(seg.last)
-              .replaceAll(RegExp(r'\.(db|sqlite)$', caseSensitive: false), '');
+          : safeDecode(seg.last).replaceAll(
+              RegExp(r'\.(db|sqlite3?)$', caseSensitive: false), '');
       return [
         Site(key: 'sqlite:$subscriptionUrl', name: name, type: 12, api: subscriptionUrl)
       ];
     }
     // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
-    final subPath =
-        Uri.tryParse(normalizeUrl(subscriptionUrl))?.path.toLowerCase() ?? '';
     if (subscriptionUrl.startsWith('file://') &&
         subPath.endsWith('.js')) {
       // 本地 Rex 模块文件：读代码识别，明文存 ext，REXENC 明确报错

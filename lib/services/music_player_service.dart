@@ -6,7 +6,7 @@ import 'package:audio_session/audio_session.dart';
 import 'package:flutter/foundation.dart';
 import 'package:video_player/video_player.dart';
 
-import 'media_sources.dart';
+import 'media_sources.dart' hide MediaItem;
 
 /// 全局音乐播放服务（单例）：播放器不绑页面，返回列表音乐不停。
 /// 播放页只是视图；列表页旋转悬浮按钮读这里的状态。

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:archive/archive_io.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// zip 源包解压与识别：听书插件（ShunSources，manifest.json+scripts）、
@@ -10,8 +11,11 @@ class ZipImport {
   /// 解压目录（App 文档 imported/<包名>/，同名覆盖）。
   final String dir;
 
-  /// ctts / cat / generic
+  /// ctts / cat / sqlite / generic
   final String format;
+
+  /// 包内 .db/.sqlite/.sqlite3 解压后的绝对路径（sqlite 格式时非空）。
+  final List<String> dbPaths;
   final String name;
   final String version;
 
@@ -24,11 +28,13 @@ class ZipImport {
     required this.name,
     required this.version,
     required this.files,
+    this.dbPaths = const [],
   });
 
   String get formatLabel => switch (format) {
         'ctts' => '听书插件',
         'cat' => '猫源',
+        'sqlite' => 'SQLite 本地源库',
         _ => 'zip 源包',
       };
 
@@ -39,9 +45,27 @@ class ZipImport {
       (bytes[2] == 0x03 || bytes[2] == 0x05 || bytes[2] == 0x07);
 
   /// 解压 zip 字节到 imported/<包名>/ 并识别格式。
-  /// 路径穿越（../）条目跳过；单文件上限 64MB 防 zip 炸弹。
+  /// 路径穿越（../）条目跳过；普通文件单文件上限 64MB 防 zip 炸弹，
+  /// .db 数据库库不限（全球丽影库 1.1GB 级，流式写盘不进内存）。
   static Future<ZipImport> extract(List<int> bytes, String fileName) async {
-    final archive = ZipDecoder().decodeBytes(bytes);
+    final docs = await getApplicationDocumentsDirectory();
+    final tmp = File('${docs.path}/imported/.tmp-${DateTime.now().millisecondsSinceEpoch}.zip');
+    await tmp.parent.create(recursive: true);
+    await tmp.writeAsBytes(bytes, flush: true);
+    try {
+      return await extractFile(tmp.path, fileName);
+    } finally {
+      try { await tmp.delete(); } catch (_) {}
+    }
+  }
+
+  /// 流式解压 zip 文件（大库 zip 不把整包读进内存）：
+  /// ZipDecoder.decodeStream + ArchiveFile.writeContent 逐条写盘。
+  /// onProgress 收到 (已解压条目数, 总条目数)。
+  static Future<ZipImport> extractFile(String zipPath, String fileName,
+      {void Function(int done, int total)? onProgress}) async {
+    final input = InputFileStream(zipPath);
+    final archive = ZipDecoder().decodeStream(input);
     final base = fileName
         .replaceAll(RegExp(r'\.zip$', caseSensitive: false), '')
         .replaceAll(RegExp(r'[/\\:*?"<>|]'), '_');
@@ -50,19 +74,36 @@ class ZipImport {
     if (await dir.exists()) await dir.delete(recursive: true);
     await dir.create(recursive: true);
     final files = <String>[];
+    final dbPaths = <String>[];
+    var done = 0;
     for (final f in archive.files) {
+      done++;
+      onProgress?.call(done, archive.files.length);
       var rel = f.name.replaceAll('\\', '/');
-      // 去掉顶层同名目录层（dist/index.js -> index.js 视情况保留原样，
-      // 识别时按 basename 找，路径不强求）
       if (rel.startsWith('/') || rel.split('/').contains('..')) continue;
       if (!f.isFile) continue;
-      if (f.size > 64 * 1024 * 1024) continue;
+      final isDb = RegExp(r'\.(db|sqlite3?)$', caseSensitive: false)
+          .hasMatch(rel);
+      if (!isDb && f.size > 64 * 1024 * 1024) continue;
       final out = File('${dir.path}/$rel');
       await out.parent.create(recursive: true);
-      await out.writeAsBytes(f.content as List<int>, flush: true);
+      final output = OutputFileStream(out.path);
+      f.writeContent(output);
+      await output.close();
       files.add(rel);
+      if (isDb) dbPaths.add(out.path);
     }
+    await input.close();
     if (files.isEmpty) throw Exception('zip 里没有可解压的文件');
+    if (dbPaths.isNotEmpty) {
+      return ZipImport(
+          dir: dir.path,
+          format: 'sqlite',
+          name: base,
+          version: '',
+          files: files,
+          dbPaths: dbPaths);
+    }
 
     String? find(String basename) {
       for (final f in files) {

@@ -51,4 +51,24 @@ class FilePick {
     }
     return result;
   }
+
+  /// 选择文件夹（AiniPlayer 式数据库文件夹）。
+  /// iOS 返回系统文档选择器给的路径，外部文件夹权限重启后
+  /// 可能失效，失效时打开会明确报错，重新选一次即可。
+  static Future<String?> pickDirectory() async {
+    String? initial;
+    if (!Platform.isIOS) {
+      final last = await Store.loadLastPickDir();
+      if (last != null && last.isNotEmpty && Directory(last).existsSync()) {
+        initial = last;
+      }
+    }
+    try {
+      return await FilePicker.platform
+          .getDirectoryPath(initialDirectory: initial);
+    } catch (_) {
+      if (initial == null) rethrow;
+      return FilePicker.platform.getDirectoryPath();
+    }
+  }
 }

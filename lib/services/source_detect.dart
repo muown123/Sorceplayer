@@ -58,7 +58,8 @@ class SourceDetect {
     // SQLite 文件头（.db 导入，文本解码后仍保留头串）
     if (t.startsWith('SQLite format 3') ||
         lowerName.endsWith('.db') ||
-        lowerName.endsWith('.sqlite')) {
+        lowerName.endsWith('.sqlite') ||
+        lowerName.endsWith('.sqlite3')) {
       return const DetectedSource('sqlite', 'video');
     }
 

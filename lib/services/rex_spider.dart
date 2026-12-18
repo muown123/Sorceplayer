@@ -75,7 +75,7 @@ class RexSpider implements Spider {
   }
 
   Future<String> _code() async =>
-      code.isNotEmpty ? code : fetchCode(api);
+      code.isNotEmpty ? code : await fetchCode(api);
 
   // bootstrap：Widget 宿主接口。http 走 JsBridge 的 idjHttp
   // （{status,body,headers,url}），Cookie/Worker 中转/调试日志
@@ -820,7 +820,7 @@ HtmlDocument.prototype.dispose = function() {};
     }
     if (link.startsWith('http') &&
         RegExp(r'\.(m3u8|mp4|flv|mov)(\?|$)').hasMatch(link)) {
-      return (url: link, parse: false, headers: const {});
+      return (url: link, parse: false, headers: const <String, String>{});
     }
     throw Exception('Rex 模块没有返回可播放地址（图集类模块请在详情页看剧照）');
   }
