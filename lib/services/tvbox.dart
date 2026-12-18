@@ -174,8 +174,8 @@ class TvBox {
     } catch (_) {}
     for (final re in [
       RegExp(r'@version\s+([^\s*]+)'),
-      RegExp(r"bookSourceVersion[\"']?\s*[:=]\s*[\"']?([^\"',\s}]+)"),
-      RegExp(r"(?<![A-Za-z])version[\"']?\s*[:=]\s*[\"']([^\"']+)[\"']",
+      RegExp(r'bookSourceVersion["\x27]?\s*[:=]\s*["\x27]?([^"\x27,\s}]+)'),
+      RegExp(r'(?<![A-Za-z])version["\x27]?\s*[:=]\s*["\x27]([^"\x27]+)["\x27]',
           caseSensitive: false),
     ]) {
       final v = clean(re.firstMatch(text)?.group(1));
