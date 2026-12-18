@@ -36,6 +36,9 @@ jobs:
           with p.open('rb') as f:
               data = plistlib.load(f)
           changed = False
+          if data.get('NSAppTransportSecurity') != {'NSAllowsLocalNetworking': True}:
+              data['NSAppTransportSecurity'] = {'NSAllowsLocalNetworking': True}
+              changed = True
           if 'NSPhotoLibraryAddUsageDescription' not in data:
               data['NSPhotoLibraryAddUsageDescription'] = '保存漫画图片到相册'
               changed = True
@@ -119,7 +122,7 @@ jobs:
         run: dart run serious_python:main package app/src -p iOS
       - name: 编译未签名 iOS 应用
         run: |
-          flutter build ios --release --no-codesign --config-only
+          flutter build ios --release --no-codesign --config-only --dart-define=APP_VERSION=1.0.${{ github.run_number }}
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= EXPANDED_CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual -derivedDataPath build/ios-dd build
           mkdir -p build/ios/iphoneos && cp -R build/ios-dd/Build/Products/Release-iphoneos/Runner.app build/ios/iphoneos/
       - name: 打包未签名 IPA
@@ -267,7 +270,7 @@ jobs:
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
       - name: 编译 APK
-        run: flutter build apk --release
+        run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=1.0.${{ github.run_number }}
       - name: 改名 APK
         run: cp build/app/outputs/flutter-apk/app-release.apk SorcePlayer.apk
       - uses: actions/upload-artifact@v7
@@ -304,7 +307,7 @@ jobs:
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Windows
       - name: 编译 Windows 版
-        run: flutter build windows --release
+        run: flutter build windows --release --dart-define=APP_VERSION=1.0.${{ github.run_number }}
       - name: 打包
         shell: pwsh
         run: |
