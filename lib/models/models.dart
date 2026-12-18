@@ -7,28 +7,44 @@ class Subscription {
   /// 源管理：置顶（排在未置顶之前）/ 启用（禁用后灰显、不可打开）。
   final bool pinned;
   final bool enabled;
+
+  /// 导入时从源文件/链接解析到的版本号（解析不到为空，旧数据无此字段）。
+  final String version;
   const Subscription({
     required this.name,
     required this.url,
     this.pinned = false,
     this.enabled = true,
+    this.version = '',
   });
 
-  Subscription copyWith({String? name, String? url, bool? pinned, bool? enabled}) =>
+  Subscription copyWith(
+          {String? name,
+          String? url,
+          bool? pinned,
+          bool? enabled,
+          String? version}) =>
       Subscription(
         name: name ?? this.name,
         url: url ?? this.url,
         pinned: pinned ?? this.pinned,
         enabled: enabled ?? this.enabled,
+        version: version ?? this.version,
       );
 
-  Map<String, dynamic> toJson() =>
-      {'name': name, 'url': url, 'pinned': pinned, 'enabled': enabled};
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'url': url,
+        'pinned': pinned,
+        'enabled': enabled,
+        'version': version,
+      };
   factory Subscription.fromJson(Map<String, dynamic> j) => Subscription(
         name: (j['name'] ?? '') as String,
         url: (j['url'] ?? '') as String,
         pinned: j['pinned'] == true,
         enabled: j['enabled'] != false,
+        version: '${j['version'] ?? ''}',
       );
 }
 
@@ -86,6 +102,9 @@ class Vod {
   final String id;
   final String name;
   final String pic;
+
+  /// 封面请求头（部分源封面要 Referer/UA，如红果 pic 域名）。
+  final Map<String, String> picHeaders;
   final String remarks;
   final String? year;
   final String? area;
@@ -103,6 +122,7 @@ class Vod {
     required this.id,
     required this.name,
     this.pic = '',
+    this.picHeaders = const {},
     this.remarks = '',
     this.year,
     this.area,
@@ -205,6 +225,9 @@ class Favorite {
   final String vodId;
   final String name;
   final String pic;
+
+  /// 封面请求头（部分源封面要 Referer/UA，如红果 pic 域名）。
+  final Map<String, String> picHeaders;
   final String remarks;
   final int addedAtMs;
 
@@ -213,6 +236,7 @@ class Favorite {
     required this.vodId,
     required this.name,
     this.pic = '',
+    this.picHeaders = const {},
     this.remarks = '',
     required this.addedAtMs,
   });
