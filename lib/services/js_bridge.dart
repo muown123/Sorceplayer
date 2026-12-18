@@ -11,6 +11,7 @@ import 'package:html/parser.dart' as html_parser;
 import 'package:charset/charset.dart';
 import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart' as pc;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'crypto_host.dart';
 import 'plugin_guard.dart';
@@ -51,8 +52,44 @@ import 'source_config.dart';
 ///   pdfh/pdfa/pd（Dart 选择器实现，JS 纯实现抛错时的回退）、
 ///   sha1/sha256（CryptoJS stub）。
 class JsBridge {
+  JsBridge({this.storageKey});
+
+  /// 非空时插件 storage 落盘（按插件 id 分桶）：HG 握手 session、
+  /// 图片 CDN 配置等跨 App 重启保留，进首页/详情免重复握手与
+  /// 抓站首页，是插件进入慢的大头之一。
+  final String? storageKey;
+  bool _storageLoaded = false;
+
   final CryptoHost _crypto = CryptoHost();
   Map<String, dynamic> _storage = {};
+
+  // 全桥共享 keep-alive 连接：旧实现每请求新建 http.Client，
+  // 每次都重新 TCP+TLS 握手，插件一轮 home/detail 要串行发
+  // 2-4 个请求，弱网下光握手就多等数秒。
+  static final http.Client _sharedClient = http.Client();
+
+  Future<void> _ensureStorageLoaded() async {
+    if (_storageLoaded || storageKey == null) return;
+    _storageLoaded = true;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('js_bridge_storage:$storageKey');
+      if (raw != null && raw.isNotEmpty) {
+        _storage = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      }
+    } catch (_) {}
+  }
+
+  void _persistStorage() {
+    final key = storageKey;
+    if (key == null) return;
+    final encoded = jsonEncode(_storage);
+    // storage 膨胀（章节缓存等）时不落盘，避免 prefs 塞爆。
+    if (encoded.length > 512 * 1024) return;
+    SharedPreferences.getInstance()
+        .then((p) => p.setString('js_bridge_storage:$key', encoded))
+        .catchError((_) => false);
+  }
 
   static const _maxRounds = 160;
   static const _maxCacheBytes = 16 * 1024 * 1024;
@@ -82,14 +119,17 @@ class JsBridge {
     PluginGuardContext? guard,
   }) {
     final run = _withGuardTimeout(
-        _queue.then((_) => _callInner(
+        _queue.then((_) async {
+          await _ensureStorageLoaded();
+          return _callInner(
             bootstrap: bootstrap,
             pluginCode: pluginCode,
             method: method,
             args: args,
             freshRuntimePerRound: freshRuntimePerRound,
             maxRounds: maxRounds,
-            guard: guard)),
+            guard: guard);
+        }),
         timeout);
     _queue = run.then((_) {}, onError: (_) {});
     return run;
@@ -415,6 +455,7 @@ try {
           if (data['error'] != null) throw Exception(data['error']);
           if (data['done'] != true) throw Exception('插件执行未完成');
           _storage = Map<String, dynamic>.from(data['storage'] ?? {});
+          _persistStorage();
           return data['out'];
         }
       }
@@ -573,18 +614,12 @@ try {
         ..removeWhere((k, _) => k.toLowerCase() == 'cookie')
         ..['Cookie'] = headers['Cookie']!;
     }
-    final client = http.Client();
-    late ({int status, Map<String, String> headers, List<int> bytes}) result;
-    try {
-      final resp = await client.send(req).timeout(
-          Duration(milliseconds: ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 15000));
-      final bytes = await resp.stream.toBytes();
-      final hdrs = <String, String>{};
-      resp.headers.forEach((k, v) => hdrs[k.toLowerCase()] = v);
-      result = (status: resp.statusCode, headers: hdrs, bytes: bytes);
-    } finally {
-      client.close();
-    }
+    final resp = await _sharedClient.send(req).timeout(
+        Duration(milliseconds: ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 15000));
+    final bytes = await resp.stream.toBytes();
+    final hdrs = <String, String>{};
+    resp.headers.forEach((k, v) => hdrs[k.toLowerCase()] = v);
+    final result = (status: resp.statusCode, headers: hdrs, bytes: bytes);
     // 真人验证：403/验证码/Cloudflare 特征时弹 WebView 让用户
     // 完成验证，拿到 cookie 后重试原请求（只重试一次防死循环），
     // 而不是把 403 空白页丢给插件。

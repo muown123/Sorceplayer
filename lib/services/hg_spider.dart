@@ -24,8 +24,17 @@ class HgSpider implements Spider {
       <String, ({List<Category> cats, List<Vod> vods, DateTime at})>{};
   static final _playInFlight =
       <String, Future<({String url, bool parse, Map<String, String> headers})>>{};
-  JsBridge get _bridge =>
-      _bridges.putIfAbsent('${manifest['id'] ?? name}', () => JsBridge());
+  JsBridge get _bridge => _bridges.putIfAbsent(
+      '${manifest['id'] ?? name}',
+      () => JsBridge(storageKey: 'hg:${manifest['id'] ?? name}'));
+
+  // 在途去重：进入订阅预取与用户点进站点页同时要首页时共用
+  // 同一 Future，不在 bridge 队列里再排一轮完整插件调用。
+  static final _homeInFlight =
+      <String, Future<(List<Category>, List<Vod>)>>{};
+  static final _catCache =
+      <String, ({List<Vod> vods, DateTime at})>{};
+  static final _catInFlight = <String, Future<List<Vod>>>{};
 
   HgSpider({required this.name, required this.manifest, required this.code});
 
@@ -94,8 +103,11 @@ var host = {
       return __hostCall('ecdhDerive', {handle: handle, serverPub: serverPub, salt: salt, infos: infos}); },
     aes256GcmEncrypt: function(o){ return __hostCall('aesGcmEncrypt', o); },
     aes256GcmDecrypt: function(o){ return __hostCall('aesGcmDecrypt', o); },
-    base64Encode: function(s){ return {b64: btoa(unescape(encodeURIComponent(s)))}; },
-    base64Decode: function(b){ return decodeURIComponent(escape(atob(b))); }
+    base64Encode: function(s){ try { return {b64: btoa(unescape(encodeURIComponent(s)))}; } catch (e) { return {b64: btoa(s)}; } },
+    // 桥层 atob 已把合法 UTF-8 还原成文本，再 decodeURIComponent(escape())
+    // 会对中文抛 URIError（黄果详情加密通道 body 解码即此坑）；先试
+    // 经典路径，失败直接用 atob 结果（已是文本或二进制串）。
+    base64Decode: function(b){ var t = atob(b); try { return decodeURIComponent(escape(t)); } catch (e) { return t; } }
   }
 };
 function __call(method, args){ return module.exports[method](args); }
@@ -199,18 +211,39 @@ function __call(method, args){ return module.exports[method](args); }
         DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
       return (hit.cats, hit.vods);
     }
-    final r = await _invoke('home', {'page': 1, 'size': 24});
-    final result = (_cats, _items(r));
-    _homeCache[key] = (cats: result.$1, vods: result.$2, at: DateTime.now());
-    return result;
+    return _homeInFlight.putIfAbsent(key, () async {
+      try {
+        final r = await _invoke('home', {'page': 1, 'size': 24});
+        final result = (_cats, _items(r));
+        _homeCache[key] =
+            (cats: result.$1, vods: result.$2, at: DateTime.now());
+        return result;
+      } finally {
+        _homeInFlight.remove(key);
+      }
+    });
   }
 
   @override
   Future<List<Vod>> category(String typeId, int page) async {
     await CoverProxy.ensureStarted();
-    final r = await _invoke(
-        'category', {'cate': typeId, 'page': page, 'size': 24});
-    return _items(r);
+    final key = '${manifest['id'] ?? name}|$typeId|$page';
+    final hit = _catCache[key];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
+      return hit.vods;
+    }
+    return _catInFlight.putIfAbsent(key, () async {
+      try {
+        final r = await _invoke(
+            'category', {'cate': typeId, 'page': page, 'size': 24});
+        final vods = _items(r);
+        _catCache[key] = (vods: vods, at: DateTime.now());
+        return vods;
+      } finally {
+        _catInFlight.remove(key);
+      }
+    });
   }
 
   @override

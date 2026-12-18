@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Directory, Platform, SocketException;
+import 'dart:io' show Directory, File, Platform, SocketException;
 
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import 'package:serious_python/serious_python.dart';
 
 import '../models/models.dart';
@@ -90,9 +91,12 @@ class PySpider implements Spider {
     try {
       // run() 在后台线程跑 app/src/main.py（阻塞的 HTTP 服务），
       // 返回的 Future 要等 Python 程序退出才完成，绝不能 await。
+      // run() 返回 Future<String?>：null=正常，字符串="Python exited
+      // with code N"。之前把返回值丢了，退出原因完全看不到。
       SeriousPython.run(
         environmentVariables: const {'SORCE_PY_PORT': '18765'},
-      ).then((_) {
+      ).then((String? result) {
+        if (result != null && result.isNotEmpty) _runError = result;
         _runExited = true;
       }, onError: (Object e) {
         _runError = e;
@@ -114,24 +118,46 @@ class PySpider implements Spider {
         ? '（$_runError）'
         : (_runExited ? '（Python 程序已退出）' : '（15 秒内无响应）');
     throw PySpiderException(
-        'Python 运行时启动失败$detail。可能是安装包里 Python 框架签名/完整性有问题，请重新安装最新版再试。${_bundleDiag()}');
+        'Python 运行时启动失败$detail。可能是安装包里 Python 框架签名/完整性有问题，请重新安装最新版再试。${_bundleDiag()}${await _pyLog()}');
   }
 
-  /// 启动失败诊断：列出 App bundle 里 Frameworks 的内容。
-  /// 没有 Python/serious_python 相关 framework = 打包没带上运行时；
-  /// 有但起不来 = 多半是重签没签到嵌套 framework。
+  /// 读 main.py 写在数据目录的启动日志（阶段 + traceback）。
+  /// run() 把 cwd 切到 <application-support>/data。
+  static Future<String> _pyLog() async {
+    try {
+      final support = await getApplicationSupportDirectory();
+      final f = File('${support.path}/data/py_error.log');
+      if (!f.existsSync()) return '\n[py日志] 无（main.py 没跑起来）';
+      var text = f.readAsStringSync();
+      if (text.length > 1500) text = text.substring(text.length - 1500);
+      return '\n[py日志]\n$text';
+    } catch (e) {
+      return '\n[py日志] 读取失败: $e';
+    }
+  }
+
+  /// 启动失败诊断：递归列 bundle 里所有 .framework。
+  /// serious_python iOS 每个 C 扩展（_socket/_ssl/...）是独立
+  /// .framework，正常应有几十个；只有 Python/dart_bridge 几个 =
+  /// 扩展没嵌进包；扩展在嵌套目录里 = 全能签大概率没深签到。
   static String _bundleDiag() {
     try {
       final exe = Platform.resolvedExecutable;
       final appDir = exe.substring(0, exe.lastIndexOf('/'));
-      final fw = Directory('$appDir/Frameworks');
-      if (!fw.existsSync()) return '\n[诊断] bundle 里没有 Frameworks 目录';
-      final names = fw
-          .listSync()
-          .map((e) => e.path.split('/').last)
-          .toList()
-        ..sort();
-      return '\n[诊断] Frameworks: ${names.join(', ')}';
+      final all = <String>[];
+      var fwork = 0;
+      for (final e in Directory(appDir).listSync(recursive: true)) {
+        final rel = e.path.substring(appDir.length + 1);
+        if (rel.endsWith('.framework')) all.add(rel);
+        if (rel.endsWith('.fwork')) fwork++;
+      }
+      all.sort();
+      final ext = all.where((p) => p.split('/').last.startsWith('_')).length;
+      final shown = all.length <= 12
+          ? all.join(', ')
+          : '${all.take(12).join(', ')} …共 ${all.length} 个';
+      return '\n[诊断] frameworks 共 ${all.length} 个（扩展 $ext 个，'
+          '.fwork 标记 $fwork 个）: $shown';
     } catch (e) {
       return '\n[诊断] 读取 bundle 失败: $e';
     }

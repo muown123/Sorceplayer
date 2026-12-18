@@ -165,14 +165,21 @@ class PluginGuard {
   }
 
   // ---------- 授权持久化 ----------
+  // 内存缓存：ensureDomain/cookieFor 在每个插件请求前都要查，
+  // 旧实现每次读 prefs+JSON 解析，串行请求链上白白叠延迟。
+
+  static Map<String, List<String>>? _allowedCache;
+  static Map<String, String>? _cookieCache;
 
   static Future<Map<String, List<String>>> _loadAllowed() async {
+    final hit = _allowedCache;
+    if (hit != null) return hit;
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_allowedKey);
-      if (raw == null || raw.isEmpty) return {};
+      if (raw == null || raw.isEmpty) return _allowedCache = {};
       final j = jsonDecode(raw) as Map<String, dynamic>;
-      return j.map((k, v) =>
+      return _allowedCache = j.map((k, v) =>
           MapEntry(k, ((v as List?) ?? []).map((e) => '$e').toList()));
     } catch (_) {
       return {};
@@ -183,6 +190,7 @@ class PluginGuard {
     final all = await _loadAllowed();
     final list = all.putIfAbsent(key, () => []);
     if (!list.contains(pattern)) list.add(pattern);
+    _allowedCache = all;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_allowedKey, jsonEncode(all));
   }
@@ -291,11 +299,16 @@ class PluginGuard {
   /// 已保存的验证 cookie（按域名存，跨插件同域共享）。
   static Future<String> cookieFor(String host) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      final raw = prefs.getString(_cookieKey);
-      if (raw == null || raw.isEmpty) return '';
-      final j = jsonDecode(raw) as Map<String, dynamic>;
-      return '${j[host.toLowerCase()] ?? ''}';
+      var cache = _cookieCache;
+      if (cache == null) {
+        final prefs = await SharedPreferences.getInstance();
+        final raw = prefs.getString(_cookieKey);
+        cache = _cookieCache = (raw == null || raw.isEmpty)
+            ? {}
+            : (jsonDecode(raw) as Map<String, dynamic>)
+                .map((k, v) => MapEntry(k, '$v'));
+      }
+      return cache[host.toLowerCase()] ?? '';
     } catch (_) {
       return '';
     }
@@ -312,6 +325,7 @@ class PluginGuard {
       }
     } catch (_) {}
     j[host.toLowerCase()] = cookie;
+    _cookieCache = j.map((k, v) => MapEntry(k, '$v'));
     await prefs.setString(_cookieKey, jsonEncode(j));
   }
 

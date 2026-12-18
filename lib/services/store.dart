@@ -98,6 +98,7 @@ class Store {
   static const _speedKey = 'setting_default_speed';
   static const _skipIntroKey = 'setting_skip_intro_sec';
   static const _skipOutroKey = 'setting_skip_outro_sec';
+  static const _pipKey = 'setting_pip_enabled';
   static const _sitePrefsKey = 'site_prefs';
   static const _watchlistKey = 'watchlist';
   static const _followCountsKey = 'follow_episode_counts';
@@ -276,6 +277,17 @@ class Store {
   static Future<void> saveSkipOutro(int sec) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_skipOutroKey, sec);
+  }
+
+  // ---- 画中画开关（默认开：退出/退后台自动 PiP，播放页显示按钮）----
+  static Future<bool> loadPipEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_pipKey) ?? true;
+  }
+
+  static Future<void> savePipEnabled(bool v) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_pipKey, v);
   }
 
   // ---- 站点置顶/禁用/改名/备注：键 = 订阅链接|站点key|api，

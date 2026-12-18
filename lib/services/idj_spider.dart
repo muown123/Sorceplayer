@@ -37,7 +37,8 @@ class IdjSpider implements Spider {
   // storage（章节缓存）须跨调用持久：bridge 按 manifestUrl 静态共享，
   // 否则 detail 存的章节表在 pages/content 调用时读不到。
   static final _bridges = <String, JsBridge>{};
-  JsBridge get _bridge => _bridges.putIfAbsent(manifestUrl, JsBridge.new);
+  JsBridge get _bridge => _bridges.putIfAbsent(
+      manifestUrl, () => JsBridge(storageKey: 'idj:$manifestUrl'));
 
   IdjSpider({required this.name, required this.manifestUrl});
 
