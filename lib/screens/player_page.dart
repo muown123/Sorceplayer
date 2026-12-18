@@ -133,50 +133,57 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 打开一个地址播放。[seekTo] 切清晰度时保进度；
   /// [resume] 断点续播；[applySkipIntro] 新集跳片头。
   Future<void> _open(String url, Map<String, String> headers,
-      {Duration? seekTo, bool resume = false, bool applySkipIntro = false}) async {
+      {Duration? seekTo,
+      bool resume = false,
+      bool applySkipIntro = false,
+      bool bypassProxy = false}) async {
     final old = _video;
+    var playUrl = url;
+    VideoPlayerController? controller;
     try {
-      var playUrl = url;
       var stripped = 0.0;
-      if (!url.startsWith('file://')) {
+      if (!url.startsWith('file://') && !bypassProxy) {
         // m3u8 自动经本地代理去前置广告，失败回退直链
         final prepared = await HlsProxy.prepare(url, headers);
         playUrl = prepared.url;
         stripped = prepared.strippedSeconds;
       }
-      final controller = url.startsWith('file://')
+      controller = url.startsWith('file://')
           ? VideoPlayerController.file(File(Uri.parse(url).toFilePath()))
           : VideoPlayerController.networkUrl(
               Uri.parse(playUrl),
               httpHeaders: headers,
             );
-      await controller.initialize();
+      final c = controller;
+      await c.initialize().timeout(const Duration(seconds: 30),
+          onTimeout: () =>
+              throw Exception('播放器初始化超时（30 秒），检查网络或换线路重试'));
       var resumedAt = 0;
-      final duration = controller.value.duration.inSeconds;
+      final duration = c.value.duration.inSeconds;
       if (seekTo != null) {
-        await controller.seekTo(seekTo);
+        await c.seekTo(seekTo);
       } else if (resume) {
         final saved = await Store.historyFor(url);
         if (saved != null &&
             saved.positionSec > 10 &&
             (duration == 0 || saved.positionSec < duration - 15)) {
           resumedAt = saved.positionSec;
-          await controller.seekTo(Duration(seconds: resumedAt));
+          await c.seekTo(Duration(seconds: resumedAt));
         }
       }
       if (resumedAt == 0 && seekTo == null && applySkipIntro && _skipIntro > 0) {
-        await controller.seekTo(Duration(seconds: _skipIntro));
+        await c.seekTo(Duration(seconds: _skipIntro));
       }
-      if (_speed != 1.0) await controller.setPlaybackSpeed(_speed);
-      await controller.setVolume(_volume);
-      controller.addListener(_onTick);
-      await controller.play();
+      if (_speed != 1.0) await c.setPlaybackSpeed(_speed);
+      await c.setVolume(_volume);
+      c.addListener(_onTick);
+      await c.play();
       if (!mounted) {
-        controller.dispose();
+        c.dispose();
         return;
       }
       setState(() {
-        _video = controller;
+        _video = c;
         _url = url;
         _headers = headers;
         _adsStrippedSec = stripped;
@@ -193,7 +200,18 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       _loadQualities(url, headers);
     } catch (e) {
-      if (mounted) setState(() => _error = '播放失败：$e');
+      controller?.dispose();
+      // 代理地址初始化失败（多为 iOS ATS 拦 127.0.0.1）：自动用
+      // 原始地址直连重试一次，bypassProxy 防循环，🛡 提示随之去掉。
+      if (!bypassProxy && playUrl != url && mounted) {
+        await _open(url, headers,
+            seekTo: seekTo,
+            resume: resume,
+            applySkipIntro: applySkipIntro,
+            bypassProxy: true);
+        return;
+      }
+      if (mounted) setState(() => _error = '$e');
     }
   }
 
@@ -430,16 +448,51 @@ class _PlayerPageState extends State<PlayerPage> {
       backgroundColor: Colors.black,
       body: SafeArea(
         child: _error != null
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Text(_error!,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white)),
-                ),
+            ? Stack(
+                children: [
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    child: IconButton(
+                      icon: const Icon(Icons.arrow_back, color: Colors.white),
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                  ),
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text('播放失败',
+                              style: TextStyle(
+                                  color: Colors.white, fontSize: 18)),
+                          const SizedBox(height: 12),
+                          Text(_error!,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                  color: Colors.white54, fontSize: 12)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               )
             : v == null
-                ? const Center(child: CircularProgressIndicator())
+                ? Stack(
+                    children: [
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        child: IconButton(
+                          icon:
+                              const Icon(Icons.arrow_back, color: Colors.white),
+                          onPressed: () => Navigator.pop(context),
+                        ),
+                      ),
+                      const Center(child: CircularProgressIndicator()),
+                    ],
+                  )
                 : LayoutBuilder(
                     builder: (ctx, constraints) =>
                         _buildPlayer(ctx, v, constraints.maxWidth),

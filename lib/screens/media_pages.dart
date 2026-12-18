@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -9,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import '../services/media_sources.dart';
+import '../services/tvbox.dart';
 import '../services/offline.dart';
 import '../services/store.dart';
 import 'audiobook_page.dart';
@@ -154,14 +156,15 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     final dir = Directory('${docs.path}/media_sources/${kind.name}');
     await dir.create(recursive: true);
     final dest = File('${dir.path}/${f.name}');
-    if (f.bytes != null) {
-      await dest.writeAsBytes(f.bytes!, flush: true);
-    } else if (f.path != null) {
-      await File(f.path!).copy(dest.path);
-    } else {
-      throw Exception('无法读取所选文件');
-    }
-    origin = dest.uri.toString();
+    final bytes = f.bytes ??
+        (f.path != null ? await File(f.path!).readAsBytes() : null);
+    if (bytes == null) throw Exception('无法读取所选文件');
+    origin = Uri.file(dest.path).toString();
+    if (!context.mounted) return false;
+    // 先识别/问覆盖再写文件，取消时不破坏旧文件。
+    return _saveEntry(context, kind, origin,
+        textOverride: utf8.decode(bytes, allowMalformed: true),
+        writeFile: () => dest.writeAsBytes(bytes, flush: true));
   } catch (e) {
     if (context.mounted) {
       ScaffoldMessenger.of(context)
@@ -169,12 +172,12 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     }
     return false;
   }
-  if (!context.mounted) return false;
-  return _saveEntry(context, kind, origin);
 }
 
 Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
-    {String manualName = ''}) async {
+    {String manualName = '',
+    String? textOverride,
+    Future<void> Function()? writeFile}) async {
   void toast(String msg) {
     if (context.mounted) {
       ScaffoldMessenger.of(context)
@@ -183,7 +186,7 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
   }
 
   try {
-    final text = await MediaSources.fetchText(origin);
+    final text = textOverride ?? await MediaSources.fetchText(origin);
     final format = MediaSources.detectFormat(text);
     if (format == 'unknown') {
       toast('识别不了这个源的格式，检查链接/文件是否完整');
@@ -205,20 +208,24 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
         : MediaSources.suggestName(origin, text, format);
     final entries = await MediaSources.load(kind);
     final idx = entries.indexWhere((e) => e.origin == origin);
+    final version = TvBox.parseVersion(text) ?? '';
     final entry = MediaSourceEntry(
       kind: kind,
       name: name,
       origin: origin,
       format: format,
       addedAtMs: DateTime.now().millisecondsSinceEpoch,
+      version: version,
     );
+    var updated = false;
     if (idx >= 0) {
       if (!context.mounted) return false;
       final overwrite = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('该源已存在'),
-          content: Text('「${entries[idx].name}」已经添加过了，链接相同。是否覆盖？'),
+          content: Text(
+              '「${entries[idx].name}」已经添加过了，链接相同。${TvBox.versionLine(entries[idx].version, version)}是否覆盖更新？'),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -230,14 +237,21 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
         ),
       );
       if (overwrite != true) return false;
+      updated = true;
       entries[idx] = entry;
     } else {
       entries.add(entry);
     }
+    await writeFile?.call();
     await MediaSources.save(kind, entries);
-    toast(MediaSources.engineReady(format)
-        ? '已添加「$name」'
-        : '已保存「$name」（${MediaSources.formatLabel(format)}引擎下一版接入）');
+    final vText = version.isEmpty
+        ? ''
+        : ' v${version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}';
+    toast(updated
+        ? '已覆盖更新「$name」${version.isEmpty ? '（版本未知）' : '至$vText'}'
+        : MediaSources.engineReady(format)
+            ? '已添加「$name」$vText'
+            : '已保存「$name」$vText（${MediaSources.formatLabel(format)}引擎下一版接入）');
     return true;
   } catch (e) {
     toast('添加失败：$e');
@@ -330,7 +344,7 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                             : Icons.link),
                         title: Text(e.name),
                         subtitle: Text(
-                            '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}'),
+                            '${MediaSources.formatLabel(e.format)}${e.version.isEmpty ? '' : ' · v${e.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}'),
                         onLongPress: () async {
                           await Clipboard.setData(
                               ClipboardData(text: e.origin));
@@ -352,6 +366,26 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                                     const SnackBar(
                                         content: Text('链接已复制')));
                               }
+                            } else if (v == 'redetect') {
+                              try {
+                                final fixed =
+                                    await MediaSources.redetect(e);
+                                if (ctx.mounted) {
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                          content: Text(fixed.format ==
+                                                  e.format
+                                              ? '格式无变化：${MediaSources.formatLabel(e.format)}'
+                                              : '已重新识别为 ${MediaSources.formatLabel(fixed.format)}')));
+                                }
+                              } catch (err) {
+                                if (ctx.mounted) {
+                                  ScaffoldMessenger.of(ctx).showSnackBar(
+                                      SnackBar(
+                                          content: Text('重新识别失败：$err')));
+                                }
+                              }
+                              await _load();
                             } else if (v == 'delete') {
                               _entries.removeAt(i);
                               await MediaSources.save(
@@ -365,6 +399,8 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                             const PopupMenuItem(
                                 value: 'copy', child: Text('复制链接')),
                             const PopupMenuItem(
+                                value: 'redetect', child: Text('重新识别')),
+                            const PopupMenuItem(
                                 value: 'delete', child: Text('删除')),
                           ],
                         ),
@@ -375,6 +411,12 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
     );
   }
 }
+
+String _emptyHint(MediaKind kind) => switch (kind) {
+      MediaKind.music => '可添加 MusicFree .js 源/订阅或 iDuanju 订阅',
+      MediaKind.comic => '可添加 Venera .js 源/仓库或 iDuanju 订阅',
+      MediaKind.novel => '可添加 Legado 书源或 iDuanju 订阅',
+    };
 
 /// 音乐/漫画/小说主页（仿映匣漫画页排版）。
 class MediaHomePage extends StatefulWidget {
@@ -435,7 +477,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
       _favs =
           (await _loadMediaFavs()).where((e) => e['kind'] == kind.name).toList();
       _plugins = [];
-      for (final e in _entries.where((e) => MediaSources.engineReady(e.format))) {
+      for (final e in _entries) {
         try {
           _plugins.addAll(await MediaSources.expand(e));
         } catch (_) {}
@@ -797,8 +839,8 @@ class _MediaHomePageState extends State<MediaHomePage> {
                         children: [
                           Text(
                               _entries.isEmpty
-                                  ? '还没有${kind.label}源\n添加 iDuanju 订阅链接即可用里面的${kind.label}插件'
-                                  : '已保存 ${_entries.length} 个源，但引擎还没接入\n漫画可添加 Venera .js 源或 iDuanju 订阅',
+                                  ? '还没有${kind.label}源\n${_emptyHint(kind)}'
+                                  : '已保存 ${_entries.length} 个源，但暂时没能展开\n${_emptyHint(kind)}\n可在源管理里点「重新识别」重试',
                               textAlign: TextAlign.center,
                               style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                           const SizedBox(height: 16),
@@ -1284,7 +1326,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
       }
       final img = _images[i];
       final bytes = img.url.startsWith('file://')
-          ? await File(Uri.parse(img.url).toFilePath()).readAsBytes()
+          ? await File(TvBox.filePath(img.url)).readAsBytes()
           : (await http
                   .get(Uri.parse(img.url), headers: img.headers)
                   .timeout(const Duration(seconds: 30)))
@@ -1377,7 +1419,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                     ),
                     child: _images[i].url.startsWith('file://')
                         ? Image.file(
-                            File(Uri.parse(_images[i].url).toFilePath()),
+                            File(TvBox.filePath(_images[i].url)),
                             fit: BoxFit.fitWidth,
                             errorBuilder: (_, __, ___) => const SizedBox(
                               height: 160,
@@ -1600,7 +1642,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
                     for (final url in _images)
                       url.startsWith('file://')
                           ? Image.file(
-                              File(Uri.parse(url).toFilePath()),
+                              File(TvBox.filePath(url)),
                               fit: BoxFit.fitWidth)
                           : Image.network(url, fit: BoxFit.fitWidth),
                   ],

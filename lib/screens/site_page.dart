@@ -295,6 +295,9 @@ class _SitePageState extends State<SitePage> {
                                                 )
                                               : Image.network(
                                                   vod.pic,
+                                                  headers: vod.picHeaders.isEmpty
+                                                      ? null
+                                                      : vod.picHeaders,
                                                   width: double.infinity,
                                                   fit: BoxFit.cover,
                                                   errorBuilder:

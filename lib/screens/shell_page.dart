@@ -72,6 +72,7 @@ class _ShellPageState extends State<ShellPage> {
         child: _barCollapsed
             ? Align(
                 alignment: Alignment.centerLeft,
+                heightFactor: 1,
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(16, 6, 0, 10),
                   child: GestureDetector(

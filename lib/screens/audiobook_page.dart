@@ -85,7 +85,7 @@ class _AudiobookPageState extends State<AudiobookPage> {
       ];
       _entries = await MediaSources.load(MediaKind.novel);
       _plugins = [];
-      for (final e in _entries.where((e) => MediaSources.engineReady(e.format))) {
+      for (final e in _entries) {
         try {
           _plugins.addAll(await MediaSources.expand(e));
         } catch (_) {}

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -114,12 +115,14 @@ class _HomePageState extends State<HomePage> {
 
   /// 重复导入提示：只问是否覆盖（覆盖 / 取消），不重复导入。
   /// 返回 true 表示覆盖，false/null 表示取消。
-  Future<bool?> _askDuplicate(Subscription existing) {
+  Future<bool?> _askDuplicate(Subscription existing,
+      {String? newVersion}) {
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('该订阅已存在'),
-        content: Text('「${existing.name}」已经导入过了，链接相同。是否覆盖？'),
+        content: Text(
+            '「${existing.name}」已经导入过了，链接相同。${TvBox.versionLine(existing.version, newVersion)}是否覆盖更新？'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -134,9 +137,15 @@ class _HomePageState extends State<HomePage> {
 
   /// 名称留空（=链接）时自动取源的默认名字作备注。
   Future<Subscription> _withAutoName(Subscription sub) async {
-    if (sub.name != sub.url) return sub;
-    final n = await TvBox.suggestName(sub.url);
-    return Subscription(name: n, url: sub.url);
+    var out = sub;
+    if (out.name == out.url) {
+      out = out.copyWith(name: await TvBox.suggestName(out.url));
+    }
+    if (out.version.isEmpty) {
+      final v = await TvBox.fetchVersion(out.url);
+      if (v != null) out = out.copyWith(version: v);
+    }
+    return out;
   }
 
   Future<void> _addSubscription() async {
@@ -146,7 +155,8 @@ class _HomePageState extends State<HomePage> {
     final key = _normKey(sub.url);
     final idx = _subs.indexWhere((s) => _normKey(s.url) == key);
     if (idx >= 0) {
-      final overwrite = await _askDuplicate(_subs[idx]);
+      final overwrite =
+          await _askDuplicate(_subs[idx], newVersion: sub.version);
       if (overwrite != true) return;
       // 覆盖：更新已有条目的名称/链接并重新打开刷新。
       sub = sub.copyWith(pinned: _subs[idx].pinned, enabled: _subs[idx].enabled);
@@ -202,17 +212,30 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _saveSub(Subscription sub) async {
+    if (sub.version.isEmpty) {
+      final v = await TvBox.fetchVersion(sub.url);
+      if (v != null) sub = sub.copyWith(version: v);
+    }
     final key = _normKey(sub.url);
     final idx = _subs.indexWhere((s) => _normKey(s.url) == key);
+    var updated = false;
     if (idx >= 0) {
-      final overwrite = await _askDuplicate(_subs[idx]);
+      final overwrite =
+          await _askDuplicate(_subs[idx], newVersion: sub.version);
       if (overwrite != true) return;
+      updated = true;
       setState(() => _subs = [..._subs]
         ..[idx] = sub.copyWith(pinned: _subs[idx].pinned, enabled: _subs[idx].enabled));
     } else {
       setState(() => _subs = [..._subs, sub]);
     }
     await Store.saveSubscriptions(_subs);
+    if (updated && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(sub.version.isEmpty
+              ? '已覆盖更新「${sub.name}」（版本未知）'
+              : '已覆盖更新「${sub.name}」至 v${sub.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}')));
+    }
   }
 
   /// 导入本地 .py 文件：复制到 App 文档目录 py_sources/，以 file:// 建站。
@@ -229,18 +252,38 @@ class _HomePageState extends State<HomePage> {
       final dir = Directory('${docs.path}/py_sources');
       await dir.create(recursive: true);
       final dest = File('${dir.path}/${f.name}');
-      if (f.bytes != null) {
-        await dest.writeAsBytes(f.bytes!, flush: true);
-      } else if (f.path != null) {
-        await File(f.path!).copy(dest.path);
-      } else {
-        throw Exception('无法读取所选文件');
-      }
+      final bytes = f.bytes ??
+          (f.path != null ? await File(f.path!).readAsBytes() : null);
+      if (bytes == null) throw Exception('无法读取所选文件');
       final name = f.name.replaceAll(RegExp(r'\.py$', caseSensitive: false), '');
-      await _saveSub(Subscription(name: name, url: dest.uri.toString()));
+      final version =
+          TvBox.parseVersion(utf8.decode(bytes, allowMalformed: true)) ?? '';
+      var sub = Subscription(
+          name: name, url: Uri.file(dest.path).toString(), version: version);
+      // 先问覆盖再写文件，取消时不破坏旧文件。
+      final idx =
+          _subs.indexWhere((s) => _normKey(s.url) == _normKey(sub.url));
+      if (idx >= 0) {
+        if (!mounted) return;
+        final overwrite =
+            await _askDuplicate(_subs[idx], newVersion: version);
+        if (overwrite != true) return;
+        sub = sub.copyWith(
+            pinned: _subs[idx].pinned, enabled: _subs[idx].enabled);
+      }
+      await dest.writeAsBytes(bytes, flush: true);
+      if (idx >= 0) {
+        setState(() => _subs = [..._subs]..[idx] = sub);
+      } else {
+        setState(() => _subs = [..._subs, sub]);
+      }
+      await Store.saveSubscriptions(_subs);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已导入 py 源「$name」，点开即可使用')),
+        SnackBar(
+            content: Text(sub.version.isEmpty
+                ? '已导入 py 源「$name」，点开即可使用'
+                : '已导入 py 源「$name」v${sub.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}，点开即可使用')),
       );
     } catch (e) {
       if (!mounted) return;
@@ -273,7 +316,8 @@ class _HomePageState extends State<HomePage> {
     final key = _normKey(live.url);
     final idx = _lives.indexWhere((s) => _normKey(s.url) == key);
     if (idx >= 0) {
-      final overwrite = await _askDuplicate(_lives[idx]);
+      final overwrite =
+          await _askDuplicate(_lives[idx], newVersion: live.version);
       if (overwrite != true) return;
       live = live.copyWith(pinned: _lives[idx].pinned, enabled: _lives[idx].enabled);
       setState(() => _lives = [..._lives]..[idx] = live);
@@ -442,7 +486,8 @@ class _HomePageState extends State<HomePage> {
     var ok = 0;
     for (final sub in _subs.where((s) => s.enabled)) {
       try {
-        final sites = await TvBox.fetchSites(sub.url);
+        final sites =
+            await TvBox.fetchSites(sub.url, forceRefresh: true);
         await _saveCount(sub.url, sites.length);
         ok++;
       } catch (_) {}
@@ -866,7 +911,9 @@ class _HomePageState extends State<HomePage> {
                         icon: Icons.movie_filter,
                         iconColor: Colors.indigoAccent,
                         title: _subs[i].name,
-                        subtitle: _hostOf(_subs[i].url),
+                        subtitle: _subs[i].version.isEmpty
+                            ? _hostOf(_subs[i].url)
+                            : '${_hostOf(_subs[i].url)} · v${_subs[i].version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}',
                         trailing: _siteCounts[_subs[i].url] != null
                             ? '${_siteCounts[_subs[i].url]} 个来源'
                             : null,
@@ -1175,23 +1222,49 @@ class _SiteListPageState extends State<_SiteListPage> {
   bool _checking = false;
   bool _cancel = false;
   int _done = 0;
+  final Set<int> _inFlight = {};
 
+  /// 检测分队列并发：CMS/直连 10 并发、JS spider 3 并发（桥不完全
+  /// 并发安全）、py 串行（单实例）、jar 直接标不支持不耗时。
+  /// 单站 20 秒超时，只测首页第一页。
   Future<void> _checkAll() async {
     setState(() {
       _checking = true;
       _cancel = false;
       _done = 0;
       _results.clear();
+      _inFlight.clear();
     });
+    final totalSw = Stopwatch()..start();
+    final cmsQ = <int>[], jsQ = <int>[], pyQ = <int>[];
     for (var i = 0; i < widget.sites.length; i++) {
-      if (_cancel || !mounted) break;
       final site = widget.sites[i];
       if (!_pref(site).enabled) {
         _results[i] = const _CheckResult(false, '已禁用 · 跳过检测');
-        if (!mounted) return;
-        setState(() => _done = i + 1);
+        _done++;
         continue;
       }
+      final api = site.api.trim().toLowerCase();
+      if (site.type == 3 && api.startsWith('csp_')) {
+        _results[i] = const _CheckResult(false, '不支持 · jar 爬虫源 iOS 无法运行');
+        _done++;
+      } else if (site.type == 3 && api.endsWith('.py')) {
+        pyQ.add(i);
+      } else if (site.type == 5 ||
+          site.type == 6 ||
+          site.type == 7 ||
+          site.type == 3) {
+        jsQ.add(i);
+      } else {
+        cmsQ.add(i);
+      }
+    }
+    if (mounted) setState(() {});
+
+    Future<void> checkOne(int i) async {
+      final site = widget.sites[i];
+      _inFlight.add(i);
+      if (mounted) setState(() {});
       final sw = Stopwatch()..start();
       try {
         final spider = spiderFor(site);
@@ -1205,19 +1278,44 @@ class _SiteListPageState extends State<_SiteListPage> {
       } catch (e) {
         sw.stop();
         var msg = '$e'.replaceAll('Exception: ', '');
+        if (msg.contains('TimeoutException')) msg = '超时（20 秒无响应）';
         if (msg.length > 60) msg = '${msg.substring(0, 60)}…';
         _results[i] = _CheckResult(false, '失效 · $msg');
       }
-      if (!mounted) return;
-      setState(() => _done = i + 1);
+      _inFlight.remove(i);
+      _done++;
+      if (mounted) setState(() {});
     }
+
+    Future<void> runQueue(List<int> q, int workers) async {
+      var next = 0;
+      Future<void> worker() async {
+        while (next < q.length) {
+          if (_cancel || !mounted) return;
+          final i = q[next++];
+          await checkOne(i);
+        }
+      }
+
+      await Future.wait(
+          List.generate(workers.clamp(1, q.isEmpty ? 1 : q.length),
+              (_) => worker()));
+    }
+
+    await Future.wait([
+      runQueue(cmsQ, 10),
+      runQueue(jsQ, 3),
+      runQueue(pyQ, 1),
+    ]);
+    totalSw.stop();
     if (!mounted) return;
     setState(() => _checking = false);
     final okCount = _results.values.where((r) => r.ok).length;
+    final secs = (totalSw.elapsedMilliseconds / 1000).toStringAsFixed(1);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(_cancel
-            ? '检测已取消：已测 $_done/${widget.sites.length}，可用 $okCount'
-            : '检测完成：可用 $okCount / ${widget.sites.length}')));
+            ? '检测已取消：已测 $_done/${widget.sites.length}，可用 $okCount（耗时 $secs 秒）'
+            : '检测完成：可用 $okCount / ${widget.sites.length}（耗时 $secs 秒）')));
   }
 
   @override
@@ -1285,7 +1383,7 @@ class _SiteListPageState extends State<_SiteListPage> {
                           : (site.type == 3
                               ? _spiderLabel(site)
                               : 'CMS 源')))),
-                  trailing: _checking && r == null && i == _done
+                  trailing: _checking && r == null && _inFlight.contains(i)
                       ? const SizedBox(
                           width: 20,
                           height: 20,

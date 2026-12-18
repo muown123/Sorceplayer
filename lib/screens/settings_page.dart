@@ -1,12 +1,14 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../services/app_settings.dart';
 import '../services/store.dart';
 
-/// 设置页：主题、默认倍速、缓存清理。
+/// 设置页：主题、默认倍速、缓存清理、检测版本。
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
 
@@ -42,6 +44,46 @@ class _SettingsPageState extends State<SettingsPage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  static const _appVersion =
+      String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
+  static const _actionsUrl =
+      'https://github.com/muown123/muown-player/actions';
+
+  /// 检测版本：打开 GitHub 仓库 Actions 页下载最新构建产物。
+  Future<void> _checkVersion() async {
+    final uri = Uri.parse(_actionsUrl);
+    var ok = false;
+    try {
+      ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok && mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('打开下载页失败'),
+          content: const Text('请复制链接到浏览器打开，选最新一次成功构建，'
+              '下载对应平台产物：\n$_actionsUrl'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消')),
+            FilledButton(
+              onPressed: () async {
+                await Clipboard.setData(
+                    const ClipboardData(text: _actionsUrl));
+                if (ctx.mounted) Navigator.pop(ctx);
+                _toast('链接已复制');
+              },
+              child: const Text('复制链接'),
+            ),
+          ],
+        ),
+      );
+    }
   }
 
   /// 清理缓存：图片内存缓存 + 临时目录文件；不动订阅/收藏/历史。
@@ -204,6 +246,19 @@ class _SettingsPageState extends State<SettingsPage> {
                       Store.clearFavorites, '收藏已清空'),
                 ),
               ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          Text('关于', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.system_update_outlined),
+              title: const Text('检测版本'),
+              subtitle: const Text(
+                  '当前版本 v$_appVersion · 点开后选最新一次成功构建，下载对应平台产物'),
+              trailing: const Icon(Icons.open_in_new),
+              onTap: _checkVersion,
             ),
           ),
         ],

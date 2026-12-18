@@ -167,6 +167,9 @@ class _DetailPageState extends State<DetailPage> {
                       ClipRRect(
                         borderRadius: BorderRadius.circular(8),
                         child: Image.network(vod.pic,
+                            headers: vod.picHeaders.isEmpty
+                                ? null
+                                : vod.picHeaders,
                             width: 110, height: 154, fit: BoxFit.cover,
                             errorBuilder: (_, __, ___) =>
                                 const SizedBox(width: 110, height: 154)),
