@@ -316,8 +316,15 @@ class _HomePageState extends State<HomePage> {
             ListTile(
               leading: const Icon(Icons.file_upload_outlined),
               title: const Text('导入文件'),
-              subtitle: const Text('.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别'),
+              subtitle: const Text(
+                  '.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别（数据库 zip 流式解压）'),
               onTap: () => Navigator.pop(ctx, 'pyfile'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.folder_open_outlined),
+              title: const Text('导入数据库文件夹'),
+              subtitle: const Text('AiniPlayer 式：文件夹里放 .db 库，设置即用'),
+              onTap: () => Navigator.pop(ctx, 'dbfolder'),
             ),
             ListTile(
               leading: const Icon(Icons.dns_outlined),
@@ -331,6 +338,7 @@ class _HomePageState extends State<HomePage> {
     );
     if (v == 'sub') await _addSubscription();
     if (v == 'pyfile') await _importFile();
+    if (v == 'dbfolder') await _importDbFolder();
     if (v == 'emby') await _addEmby();
   }
 
@@ -396,26 +404,175 @@ class _HomePageState extends State<HomePage> {
     await _load();
   }
 
+  String _sizeText(int bytes) => bytes >= 1024 * 1024 * 1024
+      ? '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(2)} GB'
+      : '${(bytes / 1024 / 1024).toStringAsFixed(0)} MB';
+
+  /// 大库导入确认：1.1GB 级数据库复制/解压占双倍存储，先说清。
+  Future<bool> _confirmLarge(int bytes, String what) async {
+    if (bytes < 300 * 1024 * 1024) return true;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('大文件导入'),
+        content: Text('$what 约 ${_sizeText(bytes)}，导入会复制进 App '
+            '占用相近存储空间（解压期间峰值更高）。确认手机剩余空间充足后继续。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('继续导入')),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
+  /// 带进度弹窗执行导入任务（progress 0~1，null 不确定进度）。
+  Future<T> _withProgress<T>(
+      String title, Future<T> Function(void Function(double?) report) task) async {
+    final progress = ValueNotifier<double?>(null);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: ValueListenableBuilder<double?>(
+          valueListenable: progress,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LinearProgressIndicator(value: v),
+              const SizedBox(height: 12),
+              Text(v == null ? '处理中…' : '${(v * 100).toStringAsFixed(0)}%'),
+            ],
+          ),
+        ),
+      ),
+    );
+    try {
+      return await task((v) => progress.value = v);
+    } finally {
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      progress.dispose();
+    }
+  }
+
+  /// AiniPlayer 式数据库文件夹：选文件夹，里面 .db 即源库，
+  /// 不复制文件（省存储）；iOS 外部文件夹权限重启后可能失效，
+  /// 失效时打开报错、重新选一次即可，长期用建议导入 zip/db。
+  Future<void> _importDbFolder() async {
+    try {
+      final dirPath = await FilePick.pickDirectory();
+      if (dirPath == null || !mounted) return;
+      var count = 0;
+      await for (final e
+          in Directory(dirPath).list(recursive: true, followLinks: false)) {
+        if (e is File &&
+            RegExp(r'\.(db|sqlite3?)$', caseSensitive: false)
+                .hasMatch(e.path)) {
+          count++;
+        }
+      }
+      if (count == 0) {
+        _toast('该文件夹里没有 .db 数据库文件');
+        return;
+      }
+      final group = await pickGroup(context);
+      if (group == null || !mounted) return;
+      final name = dirPath
+          .replaceAll(RegExp(r'/+$'), '')
+          .split('/')
+          .last;
+      await _saveSub(Subscription(
+        name: name.isEmpty ? '本地数据库' : name,
+        url: Uri.directory(dirPath).toString(),
+        group: group,
+      ));
+      await _load();
+      _toast('已导入数据库文件夹「$name」（$count 个库）');
+    } catch (e) {
+      _toast('导入文件夹失败：$e');
+    }
+  }
+
   /// 导入文件（全格式）：.py/.js/.json/.m3u/.txt/.zip 内容自动识别，
   /// 按目标分流到点播/直播/音乐/漫画/小说/听书；引擎未接入的
   /// 猫源等引擎未接入的明确提示并保存，不静默失败。
   Future<void> _importFile() async {
+    // withData:false —— 1.1GB 数据库 zip/db 不能整文件读进内存，
+    // 大文件走路径流式复制/解压，小源文件才读字节识别。
     final result = await FilePick.pick(
       type: FileType.custom,
-      allowedExtensions: ['py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'zip'],
-      withData: true,
+      allowedExtensions: [
+        'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3',
+        'zip'
+      ],
+      withData: false,
     );
     final f = result?.files.single;
     if (f == null) return;
     try {
-      final bytes = f.bytes ??
-          (f.path != null ? await File(f.path!).readAsBytes() : null);
-      if (bytes == null) throw Exception('无法读取所选文件');
+      final lowerName = f.name.toLowerCase();
+      final isDb = RegExp(r'\.(db|sqlite3?)$').hasMatch(lowerName);
+      final isZip = lowerName.endsWith('.zip');
+      if ((isDb || isZip) && f.path == null) {
+        throw Exception('无法读取所选文件路径');
+      }
+      if (!await _confirmLarge(
+          f.size, isZip ? '该 zip' : (isDb ? '该数据库' : '该文件'))) {
+        return;
+      }
+      if (!mounted) return;
       final group = await pickGroup(context);
       if (group == null || !mounted) return;
 
-      if (ZipImport.isZip(bytes) || f.name.toLowerCase().endsWith('.zip')) {
-        final zip = await ZipImport.extract(bytes, f.name);
+      if (isDb) {
+        // 数据库流式复制进 App（不读内存），进度可见
+        final docs = await getApplicationDocumentsDirectory();
+        final dir = Directory('${docs.path}/imported_files');
+        await dir.create(recursive: true);
+        final dest = File('${dir.path}/${f.name}');
+        await _withProgress('导入数据库', (report) async {
+          final sink = dest.openWrite();
+          var copied = 0;
+          await for (final chunk in File(f.path!).openRead()) {
+            sink.add(chunk);
+            copied += chunk.length;
+            if (f.size > 0) report(copied / f.size);
+          }
+          await sink.flush();
+          await sink.close();
+        });
+        await _saveSub(Subscription(
+          name: f.name.replaceAll(
+              RegExp(r'\.(db|sqlite3?)$', caseSensitive: false), ''),
+          url: Uri.file(dest.path).toString(),
+          group: group,
+        ));
+        await _load();
+        _toast('已导入 SQLite 本地源库「${f.name}」');
+        return;
+      }
+
+      if (isZip) {
+        final zip = await _withProgress(
+            '解压源包',
+            (report) => ZipImport.extractFile(f.path!, f.name,
+                onProgress: (done, total) =>
+                    report(total == 0 ? null : done / total)));
+        if (zip.format == 'sqlite') {
+          await _saveSub(Subscription(
+            name: zip.name,
+            url: Uri.directory(zip.dir).toString(),
+            group: group,
+          ));
+          await _load();
+          _toast('已导入数据库库「${zip.name}」（${zip.dbPaths.length} 个库）');
+          return;
+        }
         if (zip.format == 'ctts') {
           final entry = MediaSourceEntry(
             kind: MediaKind.audiobook,
@@ -474,6 +631,9 @@ class _HomePageState extends State<HomePage> {
         await _importBytes(inner.split('/').last, innerBytes, group);
         return;
       }
+      final bytes = f.bytes ??
+          (f.path != null ? await File(f.path!).readAsBytes() : null);
+      if (bytes == null) throw Exception('无法读取所选文件');
       await _importBytes(f.name, bytes, group);
     } catch (e) {
       _toast('导入文件失败：$e');

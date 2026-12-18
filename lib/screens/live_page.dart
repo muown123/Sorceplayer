@@ -123,10 +123,16 @@ class _LivePageState extends State<LivePage> {
                                       for (var i = 0; i < ch.urls.length; i++)
                                         ('线路${i + 1}', [(ch.name, ch.urls[i])])
                                     ],
-                                    resolver: (line, ep, raw) async =>
-                                        raw.startsWith('angellive://')
-                                            ? AngelLiveSpider.resolvePlay(raw)
-                                            : (url: raw, headers: const {}),
+                                    resolver: (line, ep, raw) async {
+                                      if (raw.startsWith('angellive://')) {
+                                        return AngelLiveSpider.resolvePlay(
+                                            raw);
+                                      }
+                                      return (
+                                        url: raw,
+                                        headers: const <String, String>{}
+                                      );
+                                    },
                                   ),
                                 ),
                               ),
