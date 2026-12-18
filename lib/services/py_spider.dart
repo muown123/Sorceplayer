@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show File, SocketException;
+import 'dart:io' show Directory, Platform, SocketException;
 
 import 'package:http/http.dart' as http;
 import 'package:serious_python/serious_python.dart';
@@ -30,7 +30,7 @@ class PySpider implements Spider {
   @override
   final String name;
 
-  /// .py 源的绝对 URL，或本地文件 file:// 路径（导入的 py 文件）。
+  /// .py 源的绝对 URL（相对路径已由 tvbox 层解析）。
   final String apiUrl;
   String? _ext;
 
@@ -114,7 +114,27 @@ class PySpider implements Spider {
         ? '（$_runError）'
         : (_runExited ? '（Python 程序已退出）' : '（15 秒内无响应）');
     throw PySpiderException(
-        'Python 运行时启动失败$detail。可能是安装包里 Python 框架签名/完整性有问题，请重新安装最新版再试。');
+        'Python 运行时启动失败$detail。可能是安装包里 Python 框架签名/完整性有问题，请重新安装最新版再试。${_bundleDiag()}');
+  }
+
+  /// 启动失败诊断：列出 App bundle 里 Frameworks 的内容。
+  /// 没有 Python/serious_python 相关 framework = 打包没带上运行时；
+  /// 有但起不来 = 多半是重签没签到嵌套 framework。
+  static String _bundleDiag() {
+    try {
+      final exe = Platform.resolvedExecutable;
+      final appDir = exe.substring(0, exe.lastIndexOf('/'));
+      final fw = Directory('$appDir/Frameworks');
+      if (!fw.existsSync()) return '\n[诊断] bundle 里没有 Frameworks 目录';
+      final names = fw
+          .listSync()
+          .map((e) => e.path.split('/').last)
+          .toList()
+        ..sort();
+      return '\n[诊断] Frameworks: ${names.join(', ')}';
+    } catch (e) {
+      return '\n[诊断] 读取 bundle 失败: $e';
+    }
   }
 
   static Future<bool> _healthOk() async {
@@ -149,22 +169,6 @@ class PySpider implements Spider {
   }
 
   Future<String> _fetchCode() async {
-    // 本地导入的 py 文件：直接读文件，不走网络。
-    if (apiUrl.startsWith('file://') || apiUrl.startsWith('/')) {
-      final path = apiUrl.startsWith('file://')
-          ? Uri.parse(apiUrl).toFilePath()
-          : apiUrl;
-      String code;
-      try {
-        code = await File(path).readAsString();
-      } catch (e) {
-        throw PySpiderException('读取本地 py 源「$name」失败：$e（文件可能已被删除，请重新导入）');
-      }
-      if (!code.contains('class Spider')) {
-        throw PySpiderException('py 源「$name」内容异常：文件里没有 Spider 类。');
-      }
-      return code;
-    }
     http.Response resp;
     try {
       resp = await http
