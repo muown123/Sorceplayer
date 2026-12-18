@@ -17,15 +17,17 @@ import 'tvbox.dart';
 /// + Venera 漫画源（单个 .js 与仓库 JSON）。
 /// Legado 小说 / LX 音乐格式可导入识别并保存，
 /// 引擎后续版本接入，界面会明确提示。
-enum MediaKind { music, comic, novel }
+enum MediaKind { music, comic, novel, audiobook }
 
 extension MediaKindX on MediaKind {
   String get label => switch (this) {
         MediaKind.music => '音乐',
         MediaKind.comic => '漫画',
         MediaKind.novel => '小说',
+        MediaKind.audiobook => '听书',
       };
-  String get typeName => name; // iDuanju manifest.type 同名
+  // iDuanju manifest.type 同名；听书复用 novel 类型插件（TTS/有声）。
+  String get typeName => this == MediaKind.audiobook ? 'novel' : name;
   String get storeKey => 'media_sources_$name';
 }
 
@@ -65,14 +67,15 @@ class MediaSourceEntry {
   });
 
   MediaSourceEntry copyWith(
-          {String? name,
+          {MediaKind? kind,
+          String? name,
           String? version,
           String? format,
           String? group,
           String? remark,
           bool? userNamed}) =>
       MediaSourceEntry(
-        kind: kind,
+        kind: kind ?? this.kind,
         name: name ?? this.name,
         origin: origin,
         format: format ?? this.format,
@@ -180,9 +183,40 @@ class MediaSources {
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
 
+  static bool _cttsMigrated = false;
+
+  /// 存量迁移：旧版听书插件（ctts）被硬存到 novel 名下，
+  /// 导致点听书落到小说页。首次读 novel/audiobook 时把 ctts
+  /// 条目搬到 audiobook 存储，小说页不再混入听书源。
+  static Future<void> _migrateCtts() async {
+    if (_cttsMigrated) return;
+    _cttsMigrated = true;
+    try {
+      final novelRaw = await Store.loadJsonList(MediaKind.novel.storeKey);
+      final novel = novelRaw.map(MediaSourceEntry.fromJson).toList();
+      final moving = novel.where((e) => e.format == 'ctts').toList();
+      if (moving.isEmpty) return;
+      final audioRaw =
+          await Store.loadJsonList(MediaKind.audiobook.storeKey);
+      final audio = audioRaw.map(MediaSourceEntry.fromJson).toList();
+      for (final e in moving) {
+        if (!audio.any((x) => x.origin == e.origin)) {
+          audio.add(e.copyWith(kind: MediaKind.audiobook));
+        }
+      }
+      await save(MediaKind.audiobook, audio);
+      await save(MediaKind.novel,
+          novel.where((e) => e.format != 'ctts').toList());
+    } catch (_) {}
+  }
+
   static Future<List<MediaSourceEntry>> load(MediaKind kind) async {
+    if (kind == MediaKind.novel || kind == MediaKind.audiobook) {
+      await _migrateCtts();
+    }
     final list = (await Store.loadJsonList(kind.storeKey))
         .map(MediaSourceEntry.fromJson)
+        .map((e) => e.kind == kind ? e : e.copyWith(kind: kind))
         .toList();
     list.sort((a, b) => a.addedAtMs.compareTo(b.addedAtMs));
     return list;
@@ -354,7 +388,7 @@ class MediaSources {
         plugins.add(MediaPlugin(
           name: '${item['name'] ?? '听书源'}',
           manifestUrl: 'ctts:$dir#${item['id']}',
-          type: 'novel',
+          type: 'audiobook',
           format: 'ctts',
           audio: true,
         ));

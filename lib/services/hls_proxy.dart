@@ -249,6 +249,23 @@ class HlsProxy {
     return 'http://127.0.0.1:$_port/hls?$q';
   }
 
+  /// 给外部原生播放器（PiP 第二播放器）用的地址：它带不了自定义
+  /// headers，HLS 一律经本地代理（代理带 headers 拉清单/分片），
+  /// 非 HLS 直链有 headers 时经 /media 流式代理转发（带 Range），
+  /// 无 headers 直连原地址。已是代理地址时原样返回。
+  static Future<String> wrapForExternalPlayer(
+      String url, Map<String, String> headers) async {
+    if (url.startsWith('http://127.0.0.1:')) return url;
+    if (!isHls(url) && headers.isEmpty) return url;
+    await _ensureStarted();
+    if (isHls(url)) return _wrap(url, headers);
+    final q = Uri(queryParameters: {
+      'u': url,
+      'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
+    }).query;
+    return 'http://127.0.0.1:$_port/media?$q';
+  }
+
   static String _wrapSeg(String url, Map<String, String> headers) {
     final q = Uri(queryParameters: {
       'u': url,
@@ -390,6 +407,10 @@ class HlsProxy {
         await _handleSeg(req, u);
         return;
       }
+      if (req.uri.path == '/media') {
+        await _handleMedia(req, u);
+        return;
+      }
       var headers = <String, String>{};
       final h = req.uri.queryParameters['h'];
       if (h != null && h.isNotEmpty) {
@@ -447,6 +468,42 @@ class HlsProxy {
       }
       return;
     }
+  }
+
+  /// 非 HLS 直链流式代理：带 headers 转发，Range 原样透传，
+  /// 响应边下边发不整段缓存（PiP 原生播放器用）。
+  static Future<void> _handleMedia(HttpRequest req, String u) async {
+    var headers = <String, String>{};
+    final h = req.uri.queryParameters['h'];
+    if (h != null && h.isNotEmpty) {
+      headers = (jsonDecode(utf8.decode(base64Url.decode(h))) as Map)
+          .map((k, v) => MapEntry('$k', '$v'));
+    }
+    try {
+      final range = req.headers.value('range');
+      if (range != null) headers['Range'] = range;
+      final request = http.Request('GET', Uri.parse(u))
+        ..headers.addAll(headers);
+      final resp = await _client.send(request);
+      req.response.statusCode = resp.statusCode;
+      for (final name in [
+        'content-type',
+        'content-length',
+        'content-range',
+        'accept-ranges',
+      ]) {
+        final value = resp.headers[name];
+        if (value != null) req.response.headers.set(name, value);
+      }
+      await req.response.addStream(resp.stream);
+    } catch (_) {
+      try {
+        req.response.statusCode = 502;
+      } catch (_) {}
+    }
+    try {
+      await req.response.close();
+    } catch (_) {}
   }
 
   static Future<void> _handleSeg(HttpRequest req, String u) async {

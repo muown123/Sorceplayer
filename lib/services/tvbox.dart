@@ -1,7 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
 
@@ -9,6 +12,10 @@ import '../models/models.dart';
 class TvBox {
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
+
+  /// keep-alive 客户端：订阅/分类/详情同域请求复用连接，
+  /// 省每请求一次 TLS 握手（http.get 每次新建 Client）。
+  static final _client = http.Client();
 
   /// 规范化用户粘贴的订阅链接：补 https://，截掉 .json 后粘连的中文注释。
   static String normalizeUrl(String raw) {
@@ -63,7 +70,7 @@ class TvBox {
   }
 
   static Future<dynamic> _getJson(String url) async {
-    final resp = await http
+    final resp = await _client
         .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
         .timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) {
@@ -101,7 +108,7 @@ class TvBox {
     final path = Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
     if (path.endsWith('.py')) return fallback();
     try {
-      final resp = await http
+      final resp = await _client
           .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) return fallback();
@@ -208,7 +215,7 @@ class TvBox {
         return parseVersion(
             await File(filePath(url)).readAsString());
       }
-      final resp = await http
+      final resp = await _client
           .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) return null;
@@ -218,11 +225,89 @@ class TvBox {
     }
   }
 
-  // 订阅站点列表内存缓存：点开订阅不再每次重拉（插件类订阅含
-  // 整份代码，ticket 链接经代理节点拉取很慢）。10 分钟 TTL，
-  // 「全部更新」走 forceRefresh 绕过。
+  // 订阅站点列表缓存：内存 10 分钟 TTL + 磁盘持久化（重启后
+  // 点开订阅先显缓存秒进、后台刷新，见 cachedSites /
+  // refreshInBackground）。插件类订阅 ext 含整份代码，ticket
+  // 链接经代理节点拉取很慢，磁盘缓存收益最大。「全部更新」
+  // 走 forceRefresh 绕过并回写磁盘。
   static final _sitesCache =
       <String, ({List<Site> sites, DateTime at})>{};
+  static final _refreshing = <String>{};
+
+  static Future<File> _cacheFile(String url) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final name = sha256.convert(utf8.encode(url)).toString();
+    return File('${dir.path}/sub_cache/$name.json');
+  }
+
+  static Future<void> _writeDiskCache(String url, List<Site> sites) async {
+    try {
+      final text = jsonEncode({
+        'at': DateTime.now().millisecondsSinceEpoch,
+        'sites': sites.map((s) => s.toJson()).toList(),
+      });
+      // 超大订阅（插件代码堆叠）不落盘，避免文档目录膨胀。
+      if (text.length > 12 * 1024 * 1024) return;
+      final f = await _cacheFile(url);
+      await f.parent.create(recursive: true);
+      await f.writeAsString(text, flush: false);
+    } catch (_) {}
+  }
+
+  /// 只读缓存（内存优先，其次磁盘），不发网络请求。
+  /// 无缓存/损坏/超过 30 天返回 null。命中即回填内存缓存，
+  /// 时间戳保留磁盘上的，后台刷新判定不受影响。
+  static Future<List<Site>?> cachedSites(String url) async {
+    final hit = _sitesCache[url];
+    if (hit != null && hit.sites.isNotEmpty) return hit.sites;
+    try {
+      final f = await _cacheFile(url);
+      if (!await f.exists()) return null;
+      final data = jsonDecode(await f.readAsString());
+      if (data is! Map) return null;
+      final at = DateTime.fromMillisecondsSinceEpoch(
+          (data['at'] as num?)?.toInt() ?? 0);
+      if (DateTime.now().difference(at) > const Duration(days: 30)) {
+        return null;
+      }
+      final sites = ((data['sites'] as List?) ?? [])
+          .whereType<Map>()
+          .map((e) => Site.fromJson(e.cast<String, dynamic>()))
+          .where((s) => s.api.isNotEmpty)
+          .toList();
+      if (sites.isEmpty) return null;
+      _sitesCache[url] = (sites: sites, at: at);
+      return sites;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 后台刷新订阅并回写缓存（同链接去重，失败静默保留旧缓存）。
+  /// onUpdated 收到新站点数，供 UI 更新计数；不打扰当前页面。
+  static void refreshInBackground(String url,
+      {void Function(int count)? onUpdated}) {
+    if (!_refreshing.add(url)) return;
+    unawaited(() async {
+      try {
+        final sites = await fetchSites(url, forceRefresh: true);
+        onUpdated?.call(sites.length);
+      } catch (_) {
+        // 离线/源站故障：旧缓存继续可用，下次进入再试。
+      } finally {
+        _refreshing.remove(url);
+      }
+    }());
+  }
+
+  /// 覆盖更新/删除订阅后清缓存，避免秒开进旧站点列表。
+  static Future<void> invalidateCache(String url) async {
+    _sitesCache.remove(url);
+    try {
+      final f = await _cacheFile(url);
+      if (await f.exists()) await f.delete();
+    } catch (_) {}
+  }
 
   /// 拉取订阅 JSON，返回站点列表。支持单仓 {sites:[]} 与多仓 {urls:[{name,url}]}。
   static Future<List<Site>> fetchSites(String subscriptionUrl,
@@ -236,8 +321,9 @@ class TvBox {
       }
     }
     final sites = await _fetchSitesRaw(subscriptionUrl, depth: depth);
-    if (depth == 0) {
+    if (depth == 0 && sites.isNotEmpty) {
       _sitesCache[subscriptionUrl] = (sites: sites, at: DateTime.now());
+      unawaited(_writeDiskCache(subscriptionUrl, sites));
     }
     return sites;
   }
@@ -267,7 +353,7 @@ class TvBox {
       ];
     }
     // HGhubX 插件 / WeBox 明文源：先拉原文识别，不是 TVBox 订阅结构。
-    final rawResp = await http
+    final rawResp = await _client
         .get(Uri.parse(normalizeUrl(subscriptionUrl)),
             headers: {'User-Agent': _ua})
         .timeout(const Duration(seconds: 20));
@@ -375,17 +461,29 @@ class TvBox {
         .map((s) => _resolveSite(s, subscriptionUrl))
         .toList();
     if (sites.isNotEmpty) return sites;
-    // 多仓：逐个拉 urls 里的子订阅合并
+    // 多仓：子订阅并发拉取（6 并发）再按原序合并，串行时
+    // 总耗时是各子仓之和，慢子仓拖住整个订阅进入。
     final urls = (data['urls'] as List?) ?? [];
     if (urls.isNotEmpty && depth < 2) {
-      final all = <Site>[];
-      for (final u in urls) {
-        final sub = u is Map ? '${u['url'] ?? ''}' : '$u';
-        if (sub.isEmpty) continue;
-        try {
-          all.addAll(await fetchSites(sub, depth: depth + 1));
-        } catch (_) {}
+      final subs = <String>[
+        for (final u in urls)
+          if ((u is Map ? '${u['url'] ?? ''}' : '$u').isNotEmpty)
+            u is Map ? '${u['url'] ?? ''}' : '$u',
+      ];
+      final parts = List<List<Site>?>.filled(subs.length, null);
+      var next = 0;
+      Future<void> worker() async {
+        while (next < subs.length) {
+          final i = next++;
+          try {
+            parts[i] = await fetchSites(subs[i], depth: depth + 1);
+          } catch (_) {}
+        }
       }
+
+      await Future.wait(
+          List.generate(subs.length.clamp(1, 6), (_) => worker()));
+      final all = [for (final p in parts) ...?p];
       if (all.isNotEmpty) return all;
       throw Exception('多仓订阅的子链接都拉取失败');
     }

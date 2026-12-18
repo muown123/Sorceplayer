@@ -457,13 +457,33 @@ try {
       _fetchBytes(Map a) async {
     final method = (a['method'] ?? 'GET') as String;
     final uri = Uri.parse(a['url'] as String);
+    // headers 原样透传（保留源给的大小写与值）；同名不同大小写只留
+    // 第一个，避免 Dart http 拼出两个 User-Agent 被 WAF 判机器人
+    // （FoamGirl 真机 403 的嫌疑之一）。
     final headers = <String, String>{};
-    (a['headers'] as Map?)?.forEach((k, v) => headers['$k'] = '$v');
-    headers.putIfAbsent('User-Agent',
-        () => 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36');
-    // iDuanju: cookies 对象拼 Cookie 头
+    final seen = <String>{};
+    (a['headers'] as Map?)?.forEach((k, v) {
+      final key = '$k'.trim();
+      if (key.isEmpty || !seen.add(key.toLowerCase())) return;
+      headers[key] = '$v';
+    });
+    bool has(String name) => seen.contains(name.toLowerCase());
+    // 源没给时补浏览器形态的默认头：Dart HttpClient 默认不发
+    // Accept/Accept-Language，只带 UA 的裸请求容易被站点 WAF 403。
+    if (!has('User-Agent')) {
+      headers['User-Agent'] =
+          'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
+    }
+    if (!has('Accept')) {
+      headers['Accept'] =
+          'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
+    }
+    if (!has('Accept-Language')) {
+      headers['Accept-Language'] = 'zh-CN,zh;q=0.9,en;q=0.8';
+    }
+    // iDuanju: cookies 对象拼 Cookie 头（源已给 Cookie 时不覆盖）
     final cookies = a['cookies'] as Map?;
-    if (cookies != null && cookies.isNotEmpty) {
+    if (cookies != null && cookies.isNotEmpty && !has('Cookie')) {
       headers['Cookie'] =
           cookies.entries.map((e) => '${e.key}=${e.value}').join('; ');
     }
@@ -471,7 +491,14 @@ try {
     if (a['bodyType'] == 'base64' && a['body'] is String) {
       req.bodyBytes = base64.decode(a['body'] as String);
     } else {
-      req.body = (a['body'] ?? '') as String;
+      final body = (a['body'] ?? '') as String;
+      // GET/HEAD 空 body 不要写：req.body='' 会让 Dart 带上
+      // Content-Type: text/plain 与 Content-Length: 0，形态不像
+      // 浏览器，部分站点直接 403。
+      final upper = method.toUpperCase();
+      if (body.isNotEmpty || (upper != 'GET' && upper != 'HEAD')) {
+        req.body = body;
+      }
     }
     // drpy req 的 redirect:0 / iDuanju redirect:'manual' 表示不跟随重定向
     if (a['redirect'] == 0 ||
