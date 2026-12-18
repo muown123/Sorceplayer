@@ -23,7 +23,8 @@ typedef EpisodeResolver = Future<({String url, Map<String, String> headers})?>
 /// 选集抽屉 / 下一集 / 切线路靠 [lines]+[resolver] 播放上下文，
 /// 直播与历史直达不传上下文时自动隐藏相关按钮。
 /// 清晰度：m3u8 主清单解析多码率档位切换（保进度/倍速）。
-/// record=true 时记观看历史并断点续播；直播传 record=false。
+/// record=true 时记观看历史，有上次进度先弹窗问是否继续播放；
+/// 直播传 record=false。
 class PlayerPage extends StatefulWidget {
   final String title;
   final String episode;
@@ -193,8 +194,17 @@ class _PlayerPageState extends State<PlayerPage> {
         if (saved != null &&
             saved.positionSec > 10 &&
             (duration == 0 || saved.positionSec < duration - 15)) {
-          resumedAt = saved.positionSec;
-          await c.seekTo(Duration(seconds: resumedAt));
+          // 不直接续播：先停在开头弹窗问，选「继续播放」才 seek
+          // 到上次进度（不跳片头），选「从头播放」走下面的跳片头。
+          final cont = await _askResume(saved.positionSec);
+          if (!mounted) {
+            c.dispose();
+            return;
+          }
+          if (cont) {
+            resumedAt = saved.positionSec;
+            await c.seekTo(Duration(seconds: resumedAt));
+          }
         }
       }
       if (resumedAt == 0 && seekTo == null && applySkipIntro && _skipIntro > 0) {
@@ -217,11 +227,6 @@ class _PlayerPageState extends State<PlayerPage> {
         _autoNextFired = false;
       });
       _save();
-      if (resumedAt > 0 && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已从 ${_fmt(resumedAt)} 继续播放')),
-        );
-      }
       if (preparedQualities.isEmpty) _loadQualities(url, headers);
     } catch (e) {
       controller?.dispose();
@@ -237,6 +242,31 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       if (mounted) setState(() => _error = '$e');
     }
+  }
+
+  /// 断点续播询问：有上次进度时弹窗，返回 true=继续播放，
+  /// false=从头播放。点框外不关闭，必须选一个。
+  Future<bool> _askResume(int positionSec) async {
+    if (!mounted) return false;
+    final cont = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('继续播放？'),
+        content: Text('上次看到 ${_fmt(positionSec)}，是否继续播放？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('从头播放'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('继续播放'),
+          ),
+        ],
+      ),
+    );
+    return cont ?? false;
   }
 
   /// 每帧回调：刷新进度条、片尾自动下一集、播完自动下一集。
