@@ -21,15 +21,40 @@ import sys
 import threading
 import traceback
 import types
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _log(msg):
+    """启动阶段日志写到可写数据目录（cwd），Dart 侧启动失败时读出来展示。
+    iOS 上 Python 进程的 stdout/stderr 用户看不到，这是唯一的现场证据。"""
+    try:
+        with open(os.path.join(os.getcwd(), "py_error.log"), "a",
+                  encoding="utf-8") as f:
+            f.write(msg + "\n")
+    except Exception:
+        pass
+
+
+# 分阶段 import：http.server -> socket -> _socket 原生扩展。
+# iOS 上每个 C 扩展是一个独立 .framework，全能签重签若没签到嵌套
+# framework，dyld 会拒绝加载，这里能精确记下死在哪一步。
+try:
+    os.remove(os.path.join(os.getcwd(), "py_error.log"))
+except Exception:
+    pass
+try:
+    _log("[stage] main.py start, python=" + sys.version.split()[0])
+    import _socket  # noqa: F401
+    _log("[stage] _socket ok")
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    _log("[stage] http.server ok")
+except BaseException:
+    _log("[fatal] import failed:\n" + traceback.format_exc())
+    raise
 
 HOST = "127.0.0.1"
-# 端口可用环境变量覆盖（本地调试/端口冲突时）；Dart 侧固定 18765，
-# 打包版不要改这个默认值，除非同步改 py_spider.dart 的 _base。
-PORT = int(os.environ.get("SORCE_PY_PORT", "18765"))
+PORT = 18765
 
 _spider = None
-_loaded_key = None  # Dart 侧传入的源标识（apiUrl+ext），/health 回报供核对
 _lock = threading.Lock()
 
 
@@ -99,8 +124,8 @@ def _install_requests_shim():
     sys.modules["requests"] = mod
 
 
-def load_spider(name, code, ext="", key=""):
-    global _spider, _loaded_key
+def load_spider(name, code, ext=""):
+    global _spider
     _install_requests_shim()
     # 让 `from base.spider import Spider` 能找到随包的兼容层
     here = os.path.dirname(os.path.abspath(__file__))
@@ -119,7 +144,6 @@ def load_spider(name, code, ext="", key=""):
         sp.init()
     with _lock:
         _spider = sp
-        _loaded_key = key or name
     return {"ok": True, "name": getattr(sp, "getName", lambda: name)() or name}
 
 
@@ -135,7 +159,7 @@ def _call(fn_name, *args):
 
 
 ROUTES = {
-    "/load": lambda b: load_spider(b.get("name", ""), b["code"], b.get("ext", ""), b.get("key", "")),
+    "/load": lambda b: load_spider(b.get("name", ""), b["code"], b.get("ext", "")),
     "/home": lambda b: _merge_home(),
     "/category": lambda b: _call("categoryContent", b["tid"], int(b.get("pg", 1)), False, {}),
     "/detail": lambda b: _call("detailContent", [b["id"]]),
@@ -170,8 +194,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send({"ok": True, "loaded": _spider is not None,
-                        "key": _loaded_key})
+            self._send({"ok": True, "loaded": _spider is not None})
         else:
             self._send({"error": "not found"}, 404)
 
@@ -185,29 +208,20 @@ class Handler(BaseHTTPRequestHandler):
             self._send(route(body))
         except Exception as e:
             traceback.print_exc()
-            msg = f"{type(e).__name__}: {e}"
-            if isinstance(e, ModuleNotFoundError):
-                # 多半是源依赖了未打包的原生库（lxml/Crypto 等），给明确提示
-                msg += "（该源依赖的库未打包，原生库如 lxml/Crypto 第一版不支持）"
-            self._send({"error": msg}, 500)
-
-
-class _Server(ThreadingHTTPServer):
-    daemon_threads = True  # 请求线程不阻塞进程退出
-    allow_reuse_address = True
+            self._send({"error": f"{type(e).__name__}: {e}"}, 500)
 
 
 def main():
-    # Windows 控制台/日志编码兜底，避免中文 print 报错
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:
-            pass
-    server = _Server((HOST, PORT), Handler)
+    _log("[stage] main() cwd=" + os.getcwd())
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    _log(f"[stage] listening {HOST}:{PORT}")
     print(f"[sorce-py] listening {HOST}:{PORT}", flush=True)
     server.serve_forever()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        _log("[fatal] main failed:\n" + traceback.format_exc())
+        raise
