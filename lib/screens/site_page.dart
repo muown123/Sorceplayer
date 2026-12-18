@@ -43,10 +43,16 @@ class _SitePageState extends State<SitePage> {
   static String _siteKey(Site s) => '${s.key}|${s.api}';
 
   /// 预取站点首页（进入订阅时调用）：用户还在站点列表里选，
-  /// 第一个站首页已在后台拉好，点进去直接显示。仅 CMS 站，
-  /// spider 站启动引擎成本高且有并发约束，不预取。
+  /// 第一个站首页已在后台拉好，点进去直接显示。CMS 与 HG/
+  /// iDuanju 插件站（type 5/7，插件自带首页缓存+在途去重，
+  /// 预取与点进共用同一请求）都预取；其余 spider 不预取。
   static void prefetchHome(Site site) {
-    // 只预取 CMS 直连站（type 0/1/4），不为判断而构造 spider。
+    if (site.type == 5 || site.type == 7) {
+      final spider = spiderFor(site);
+      // ignore: unawaited_futures
+      spider?.home().catchError((_) => (<Category>[], <Vod>[]));
+      return;
+    }
     if (site.type != 0 && site.type != 1 && site.type != 4) return;
     final key = _siteKey(site);
     final hit = _homeCache[key];

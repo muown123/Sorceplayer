@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
@@ -24,6 +25,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int _skipIntro = 0;
   int _skipOutro = 0;
   bool _clearing = false;
+  bool _pipEnabled = true;
   bool _checking = false;
 
   @override
@@ -37,6 +39,9 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     Store.loadSkipOutro().then((v) {
       if (mounted) setState(() => _skipOutro = v);
+    });
+    Store.loadPipEnabled().then((v) {
+      if (mounted) setState(() => _pipEnabled = v);
     });
   }
 
@@ -260,7 +265,7 @@ class _SettingsPageState extends State<SettingsPage> {
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
       body: ListView(
-        padding: const EdgeInsets.all(16),
+        padding: centeredPadding(context, bottom: 32),
         children: [
           Text('主题', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
@@ -304,6 +309,21 @@ class _SettingsPageState extends State<SettingsPage> {
             setState(() => _skipOutro = v);
             await Store.saveSkipOutro(v);
           }),
+          const SizedBox(height: 24),
+          Text('画中画', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: SwitchListTile(
+              secondary: const Icon(Icons.picture_in_picture_alt_outlined),
+              title: const Text('画中画'),
+              subtitle: const Text('看剧时退出或切到桌面自动小窗播放；关闭后不自动进入，播放页也不显示画中画按钮'),
+              value: _pipEnabled,
+              onChanged: (v) async {
+                setState(() => _pipEnabled = v);
+                await Store.savePipEnabled(v);
+              },
+            ),
+          ),
           const SizedBox(height: 24),
           Text('缓存与数据', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),

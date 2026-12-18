@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 
 import '../services/media_sources.dart';
 import '../services/offline.dart';
@@ -153,7 +154,7 @@ class _OfflinePageState extends State<OfflinePage> {
               : RefreshIndicator(
                   onRefresh: _load,
                   child: ListView(
-                    padding: const EdgeInsets.all(16),
+                    padding: centeredPadding(context, bottom: 32),
                     children: [
                       Text(
                         '共 ${_entries.length} 项 · 占用 ${Offline.fmtSize(total)}',

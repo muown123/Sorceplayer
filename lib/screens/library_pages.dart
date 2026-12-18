@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 
 import '../models/models.dart';
 import '../services/cover_image.dart';
@@ -93,8 +94,8 @@ class _WatchlistPageState extends State<WatchlistPage> {
               : GridView.builder(
                   padding: const EdgeInsets.all(16),
                   gridDelegate:
-                      const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
+                      SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: posterColumns(context),
                     mainAxisSpacing: 16,
                     crossAxisSpacing: 12,
                     childAspectRatio: 0.50,
@@ -397,8 +398,8 @@ class _StatsPageState extends State<StatsPage> {
                       shrinkWrap: true,
                       physics: const NeverScrollableScrollPhysics(),
                       gridDelegate:
-                          const SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: 4,
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: posterColumns(context),
                         mainAxisSpacing: 8,
                         crossAxisSpacing: 8,
                         childAspectRatio: 0.7,

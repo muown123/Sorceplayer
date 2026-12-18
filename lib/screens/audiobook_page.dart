@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 
 import '../services/media_sources.dart';
@@ -213,7 +214,7 @@ class _AudiobookPageState extends State<AudiobookPage> {
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
-                padding: const EdgeInsets.only(bottom: 32),
+                padding: centeredPadding(context, top: 0, bottom: 32),
                 children: [
                   if (_continue != null) ...[
                     _sectionTitle('继续听'),
@@ -606,7 +607,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
                     Expanded(
                       child: ListView.builder(
                         controller: _scrollCtl,
-                        padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+                        padding: centeredPadding(context, maxWidth: 760, bottom: 24),
                         itemCount: _paragraphs.length,
                         itemBuilder: (ctx, i) {
                           final key = _paraKeys.putIfAbsent(i, GlobalKey.new);

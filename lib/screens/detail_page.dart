@@ -6,6 +6,7 @@ import '../services/hls_proxy.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
+import '../widgets/responsive.dart';
 import 'player_page.dart';
 
 /// 详情页：简介 + 线路/选集，点击播放。
@@ -201,9 +202,12 @@ class _DetailPageState extends State<DetailPage> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              padding: const EdgeInsets.all(16),
-              children: [
+          : LayoutBuilder(
+              builder: (ctx, constraints) {
+                // iPad 宽屏双栏：左海报+简介，右选集+剧照，各自滚动；
+                // 手机保持单栏原样。
+                final wide = constraints.maxWidth >= 900;
+                final header = <Widget>[
                 if (_error != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
@@ -220,12 +224,13 @@ class _DetailPageState extends State<DetailPage> {
                         child: CoverImage(
                             url: vod.pic,
                             headers: vod.picHeaders,
-                            width: 110,
-                            height: 154,
+                            width: wide ? 160 : 110,
+                            height: wide ? 224 : 154,
                             fit: BoxFit.cover,
                             cacheWidth: 330,
-                            placeholder:
-                                const SizedBox(width: 110, height: 154)),
+                            placeholder: SizedBox(
+                                width: wide ? 160 : 110,
+                                height: wide ? 224 : 154)),
                       ),
                     const SizedBox(width: 16),
                     Expanded(
@@ -244,7 +249,8 @@ class _DetailPageState extends State<DetailPage> {
                   const SizedBox(height: 16),
                   Text(vod.content!.replaceAll(RegExp(r'<[^>]+>'), '')),
                 ],
-                const SizedBox(height: 20),
+                ];
+                final rest = <Widget>[
                 for (var li = 0; li < vod.episodes.length; li++) ...[
                   Text(vod.episodes[li].$1,
                       style: Theme.of(context).textTheme.titleMedium),
@@ -307,8 +313,34 @@ class _DetailPageState extends State<DetailPage> {
                     ),
                   ),
                 ],
-              ],
-            ),
+                ];
+                if (!wide) {
+                  return ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [...header, const SizedBox(height: 20), ...rest],
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SizedBox(
+                      width: 380,
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(24, 20, 12, 32),
+                        children: header,
+                      ),
+                    ),
+                    const VerticalDivider(width: 1),
+                    Expanded(
+                      child: ListView(
+                        padding: const EdgeInsets.fromLTRB(20, 20, 24, 32),
+                        children: rest,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            )
     );
   }
 }

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart' show FileType;
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -1319,7 +1320,7 @@ class _HomePageState extends State<HomePage> {
 
   Widget _grid(List<Widget> cards) {
     return GridView.count(
-      crossAxisCount: 2,
+      crossAxisCount: cardColumns(context),
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       mainAxisSpacing: 10,
@@ -1468,7 +1469,7 @@ class _HomePageState extends State<HomePage> {
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 112), // 底栏留白
+                padding: centeredPadding(context, maxWidth: 980, top: 8), // 底栏留白
                 children: [
                   Container(
                     padding: const EdgeInsets.all(18),

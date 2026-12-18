@@ -1,6 +1,7 @@
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 
 import '../models/models.dart';
 import '../services/favorites.dart';
@@ -141,7 +142,15 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
               )
             : Container(
                 // 收窄一丢丢：左右边距 14→20、上下 6/10→4/8。
-                margin: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+                margin: EdgeInsets.fromLTRB(
+                    isWide(context)
+                        ? (MediaQuery.sizeOf(context).width - 640) / 2
+                        : 20,
+                    4,
+                    isWide(context)
+                        ? (MediaQuery.sizeOf(context).width - 640) / 2
+                        : 20,
+                    24),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(32),
                   child: BackdropFilter(
@@ -380,8 +389,8 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
                     // 底部留白：底栏高+边距，滑到底最后一行不被遮。
                     padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
                     gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
+                        SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: posterColumns(context),
                       mainAxisSpacing: 16,
                       crossAxisSpacing: 12,
                       childAspectRatio: 0.5,
@@ -549,8 +558,8 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                   shrinkWrap: true,
                   physics: const NeverScrollableScrollPhysics(),
                   gridDelegate:
-                      const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 3,
+                      SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: posterColumns(context),
                     mainAxisSpacing: 16,
                     crossAxisSpacing: 12,
                     childAspectRatio: 0.52,
@@ -699,8 +708,8 @@ class _MorePageState extends State<_MorePage> {
     return Scaffold(
       appBar: AppBar(title: const Text('更多')),
       body: GridView.count(
-        crossAxisCount: 2,
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
+        crossAxisCount: cardColumns(context),
+        padding: centeredPadding(context, maxWidth: 980),
         mainAxisSpacing: 14,
         crossAxisSpacing: 14,
         childAspectRatio: 1.28,
@@ -1001,8 +1010,8 @@ class _HistoryPageState extends State<_HistoryPage> {
                 : GridView.builder(
                     padding: const EdgeInsets.all(16),
                     gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
+                        SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: posterColumns(context),
                       mainAxisSpacing: 16,
                       crossAxisSpacing: 12,
                       childAspectRatio: 0.50,
@@ -1162,8 +1171,8 @@ class _FavoritesPageState extends State<_FavoritesPage> {
                     : GridView.builder(
                         padding: const EdgeInsets.all(16),
                         gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 3,
+                            SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: posterColumns(context),
                           mainAxisSpacing: 16,
                           crossAxisSpacing: 12,
                           childAspectRatio: 0.52,

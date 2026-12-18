@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 
 import '../models/models.dart';
 import '../services/favorites.dart';
@@ -82,6 +83,7 @@ class _LivePageState extends State<LivePage> {
           : _error != null
               ? Center(child: Text(_error!))
               : ListView(
+                  padding: centeredPadding(context, top: 8, bottom: 32),
                   children: [
                     for (final entry in groups.entries)
                       ExpansionTile(

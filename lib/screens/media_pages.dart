@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart' show FileType;
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -1267,8 +1268,8 @@ class _MediaHomePageState extends State<MediaHomePage> {
                         shrinkWrap: true,
                         physics: const NeverScrollableScrollPhysics(),
                         gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 3,
+                            SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: posterColumns(context),
                           mainAxisSpacing: 16,
                           crossAxisSpacing: 12,
                           childAspectRatio: 0.52,
@@ -1742,36 +1743,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final chapter = widget.chapters[_index];
-    return Scaffold(
-      appBar: AppBar(
-        title: Text('${widget.title} · ${chapter.name}',
-            maxLines: 1, overflow: TextOverflow.ellipsis),
-        actions: [
-          IconButton(
-            tooltip: '保存本章全部图片到相册',
-            icon: const Icon(Icons.photo_library_outlined),
-            onPressed: _images.isEmpty ? null : _saveAllToAlbum,
-          ),
-          if (widget.localImages == null)
-            IconButton(
-              tooltip: '下载本章到离线缓存',
-              icon: const Icon(Icons.download),
-              onPressed: _images.isEmpty ? null : _downloadChapter,
-            ),
-        ],
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(
-                  child: Text('加载失败：$_error',
-                      style: const TextStyle(color: Colors.orangeAccent)))
-              : ListView.builder(
-                  itemCount: _images.length,
-                  itemBuilder: (ctx, i) => GestureDetector(
+  Widget _pageImage(int i) {
+    return GestureDetector(
                     onLongPress: () => showModalBottomSheet<void>(
                       context: context,
                       builder: (ctx) => SafeArea(
@@ -1827,7 +1800,67 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                                       color: Colors.white38)),
                             ),
                           ),
-                  ),
+                    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final chapter = widget.chapters[_index];
+    return Scaffold(
+      appBar: AppBar(
+        title: Text('${widget.title} · ${chapter.name}',
+            maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            tooltip: '保存本章全部图片到相册',
+            icon: const Icon(Icons.photo_library_outlined),
+            onPressed: _images.isEmpty ? null : _saveAllToAlbum,
+          ),
+          if (widget.localImages == null)
+            IconButton(
+              tooltip: '下载本章到离线缓存',
+              icon: const Icon(Icons.download),
+              onPressed: _images.isEmpty ? null : _downloadChapter,
+            ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _error != null
+              ? Center(
+                  child: Text('加载失败：$_error',
+                      style: const TextStyle(color: Colors.orangeAccent)))
+              : Builder(
+                  builder: (ctx) {
+                    // iPad：>=1000dp 双页并排，700~1000 限宽居中单页。
+                    final w = MediaQuery.sizeOf(ctx).width;
+                    final doublePage = w >= 1000;
+                    final rows =
+                        doublePage ? (_images.length + 1) ~/ 2 : _images.length;
+                    return ListView.builder(
+                      padding: doublePage
+                          ? const EdgeInsets.symmetric(horizontal: 12)
+                          : centeredPadding(ctx,
+                              maxWidth: 760, top: 0, bottom: 0),
+                      itemCount: rows,
+                      itemBuilder: (ctx, r) {
+                        if (!doublePage) return _pageImage(r);
+                        final left = r * 2;
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(child: _pageImage(left)),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: left + 1 < _images.length
+                                  ? _pageImage(left + 1)
+                                  : const SizedBox.shrink(),
+                            ),
+                          ],
+                        );
+                      },
+                    );
+                  },
                 ),
       bottomNavigationBar: SafeArea(
         child: Row(
@@ -2008,7 +2041,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
                   child: Text('加载失败：$_error',
                       style: const TextStyle(color: Colors.orangeAccent)))
               : ListView(
-                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+                  padding: centeredPadding(context, maxWidth: 760, bottom: 32),
                   children: [
                     Text(chapter.name,
                         style: const TextStyle(
@@ -2192,7 +2225,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
         ],
       ),
       body: Padding(
-        padding: const EdgeInsets.all(24),
+        padding: centeredPadding(context, maxWidth: 640, top: 24, bottom: 24),
         child: Column(
           children: [
             if (_showLyrics)

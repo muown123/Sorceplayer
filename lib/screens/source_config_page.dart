@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 import 'package:flutter/services.dart';
 
 import '../services/emby_spider.dart';
@@ -108,7 +109,7 @@ class _SourceConfigPageState extends State<SourceConfigPage> {
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
-              padding: const EdgeInsets.all(16),
+              padding: centeredPadding(context, bottom: 32),
               children: [
                 Text(widget.configKey,
                     style: Theme.of(context).textTheme.bodySmall),

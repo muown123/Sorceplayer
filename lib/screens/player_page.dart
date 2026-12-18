@@ -60,7 +60,8 @@ class PlayerPage extends StatefulWidget {
   State<PlayerPage> createState() => _PlayerPageState();
 }
 
-class _PlayerPageState extends State<PlayerPage> {
+class _PlayerPageState extends State<PlayerPage>
+    with WidgetsBindingObserver {
   VideoPlayerController? _video;
   String? _error;
   Timer? _saveTimer;
@@ -117,6 +118,10 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _pipReady = false;
   bool _pipActive = false;
   bool _wasPlayingBeforePip = false;
+  bool _pipEnabled = true; // 设置开关，默认开
+  bool _pipStarting = false; // 已请求 startPiP、willStart 未到，防重复触发
+  bool _allowPop = false; // 返回拦截放行标记（见 PopScope）
+  bool? _lastMainPlaying; // 主播放器播放态变化时同步原生播放器
   String? _pipSourceUrl; // 已喂给原生播放器的原始地址，去重防重复 init
 
   bool get _hasContext => widget.lines.isNotEmpty && widget.resolver != null;
@@ -130,6 +135,7 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _episode = widget.episode;
     _url = widget.url;
     _headers = widget.headers;
@@ -144,18 +150,22 @@ class _PlayerPageState extends State<PlayerPage> {
       Store.loadSkipIntro(),
       Store.loadSkipOutro(),
       Store.loadDefaultSpeed(),
+      Store.loadPipEnabled(),
     ]);
     _skipIntro = vals[0] as int;
     _skipOutro = vals[1] as int;
     _speed = vals[2] as double;
+    _pipEnabled = vals[3] as bool;
     await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
     if (widget.record) {
       _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         _save();
-        // PiP 待命位置跟随主播放器，切后台自动 PiP 才从当前处续上
+        // PiP 原生播放器与主播放器同步播放（插件负责静默待命、
+        // 进 PiP 才出声）；只在漂移超 3 秒时 seek 对齐，
+        // 每 5 秒硬 seek 会让原生播放器反复缓冲、自动 PiP 起不来。
         final v = _video;
-        if (_pipReady && !_pipActive && v != null && v.value.isPlaying) {
-          unawaited(_pip.seekTo(v.value.position).catchError((_) {}));
+        if (_pipEnabled && _pipReady && !_pipActive && v != null) {
+          unawaited(_syncPipDrift(v));
         }
       });
     }
@@ -314,6 +324,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _onTick() {
     final v = _video;
     if (v == null || !mounted) return;
+    _syncPipPlayState(v);
     final pos = v.value.position;
     final dur = v.value.duration;
     if (_hasNext && !_autoNextFired && dur > Duration.zero) {
@@ -334,6 +345,7 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 带不了 Referer 等头），本地文件直接给 file://。
   Future<void> _setupPip(
       String playUrl, String rawUrl, Map<String, String> headers) async {
+    if (!_pipEnabled) return;
     if (!Platform.isIOS && !Platform.isAndroid) return;
     if (_pipSourceUrl == rawUrl && _pipReady) return;
     try {
@@ -341,17 +353,35 @@ class _PlayerPageState extends State<PlayerPage> {
         _pipSupported = await _pip.isPipSupported();
         if (!_pipSupported) return;
         _pipSub ??= _pip.onPipEvent.listen(_onPipEvent);
-        // Android 自动 PiP 显示的是 Activity 界面而非视频，只手动进；
-        // iOS 保留自动（上滑回桌面自动进 PiP）。
-        if (Platform.isAndroid) await _pip.setAutoPipEnabled(false);
       }
+      // 无 headers 且主播放器走直连时，原生播放器也直连原地址：
+      // 一律喂 127.0.0.1 本地代理，iOS ATS/本地网络限制会让
+      // 原生 AVPlayer 拉不到流、PiP 永远起不来（Build #27 实测
+      // 退出无 PiP 的主因之一）。只有带 headers 或主播放器已在
+      // 走去广告代理时才经代理。
       final pipUrl = rawUrl.startsWith('file://')
           ? rawUrl
-          : await HlsProxy.wrapForExternalPlayer(playUrl, headers);
+          : (headers.isEmpty && !playUrl.startsWith('http://127.0.0.1:'))
+              ? playUrl
+              : await HlsProxy.wrapForExternalPlayer(playUrl, headers);
       await _pip.initialize(pipUrl);
-      await _pip.pause(); // 原生播放器只在 PiP 里出声，平时静默待命
-      final pos = _video?.value.position;
+      // 显式开/关自动 PiP（不靠插件默认值）：iOS 按设置开关，
+      // Android 自动 PiP 显示 Activity 界面而非视频，只手动进。
+      await _pip.setAutoPipEnabled(Platform.isIOS && _pipEnabled);
+      final v = _video;
+      final pos = v?.value.position;
       if (pos != null && pos > Duration.zero) await _pip.seekTo(pos);
+      // 原生播放器必须跟主播放器一样处于播放态，iOS 自动 PiP
+      // （canStartPictureInPictureAutomaticallyFromInline /
+      // willResignActive 触发）对暂停的播放器不生效——之前
+      // initialize 后立刻 pause() 是退出无 PiP 的另一主因。
+      // 插件负责待命静默、进 PiP 才出声，不会双路出声。
+      if (v != null && v.value.isPlaying) {
+        await _pip.play();
+      } else {
+        await _pip.pause();
+      }
+      _lastMainPlaying = v?.value.isPlaying;
       _pipSourceUrl = rawUrl;
       _pipReady = true;
       if (mounted) setState(() {});
@@ -360,10 +390,80 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  /// 漂移对齐：原生位置与主播放器差超 3 秒才 seek。
+  Future<void> _syncPipDrift(VideoPlayerController v) async {
+    try {
+      final pipPos = await _pip.getPosition();
+      if ((pipPos - v.value.position).abs() > const Duration(seconds: 3)) {
+        await _pip.seekTo(v.value.position);
+      }
+    } catch (_) {}
+  }
+
+  /// 主播放器播放/暂停切换时同步原生播放器（插件文档的同步模型）。
+  void _syncPipPlayState(VideoPlayerController v) {
+    if (!_pipEnabled || !_pipReady || _pipActive || _pipStarting) return;
+    final playing = v.value.isPlaying;
+    if (_lastMainPlaying == playing) return;
+    _lastMainPlaying = playing;
+    unawaited(() async {
+      try {
+        await _pip.seekTo(v.value.position);
+        if (playing) {
+          await _pip.play();
+        } else {
+          await _pip.pause();
+        }
+      } catch (_) {}
+    }());
+  }
+
+  /// 切后台（上滑回桌面/切 App）时主动进 PiP，不只靠插件的
+  /// willResignActive 自动触发——插件自动触发对暂停态/未就绪
+  /// 的原生播放器静默失败，Dart 侧在 inactive 时补一脚。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.inactive &&
+        state != AppLifecycleState.paused &&
+        state != AppLifecycleState.hidden) {
+      return;
+    }
+    final v = _video;
+    if (!_pipEnabled ||
+        !_pipReady ||
+        _pipActive ||
+        _pipStarting ||
+        v == null ||
+        !v.value.isPlaying) {
+      return;
+    }
+    unawaited(_startPip());
+  }
+
+  /// 返回退出：正在播且 PiP 就绪时先进 PiP 再退出页面，
+  /// 小窗继续播；否则正常返回。开关关/暂停/未就绪不拦截。
+  Future<void> _exitWithPip() async {
+    final v = _video;
+    final canPip = _pipEnabled &&
+        _pipReady &&
+        !_pipActive &&
+        v != null &&
+        v.value.isPlaying;
+    if (canPip) {
+      await _startPip();
+      // 等 PiP 窗口起来再退页面，立刻 pop 会取消 PiP 启动
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+    }
+    if (!mounted) return;
+    _allowPop = true;
+    Navigator.pop(context);
+  }
+
   void _onPipEvent(PipEvent event) {
     final v = _video;
     if (event == PipEvent.willStart) {
       _pipActive = true;
+      _pipStarting = false;
       _wasPlayingBeforePip = v?.value.isPlaying ?? false;
       // 原生播放器接管：先对齐位置再暂停主播放器，避免双路出声
       if (v != null) {
@@ -377,6 +477,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     } else if (event == PipEvent.restoreUI || event == PipEvent.didStop) {
       _pipActive = false;
+      _pipStarting = false;
       unawaited(() async {
         try {
           final pos = await _pip.getPosition();
@@ -393,11 +494,22 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _startPip() async {
     final v = _video;
-    if (v == null || !_pipReady) return;
+    if (!_pipEnabled || v == null || !_pipReady || _pipActive || _pipStarting) {
+      return;
+    }
+    _pipStarting = true;
+    _wasPlayingBeforePip = v.value.isPlaying;
     try {
       await _pip.seekTo(v.value.position);
+      await _pip.play(); // 暂停态的原生播放器 iOS 不给进 PiP
       await _pip.startPiP();
+      // willStart 到达后清 _pipStarting；迟迟不到（启动被系统
+      // 拒绝）也要释放标记，否则之后再也触发不了。
+      Future<void>.delayed(const Duration(seconds: 3), () {
+        if (!_pipActive) _pipStarting = false;
+      });
     } catch (e) {
+      _pipStarting = false;
       if (mounted) _hint('画中画启动失败');
     }
   }
@@ -560,13 +672,18 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     _hideTimer?.cancel();
     _tapSeekTimer?.cancel();
     _resumeHintTimer?.cancel();
     _save();
     _pipSub?.cancel();
-    if (Platform.isIOS || Platform.isAndroid) {
+    // 退出进 PiP 时页面已销毁但小窗还要继续播，不能 dispose
+    // 原生播放器；用户关小窗后由系统回收，下次进播放页重新 init。
+    if ((Platform.isIOS || Platform.isAndroid) &&
+        !_pipActive &&
+        !_pipStarting) {
       unawaited(_pip.dispose().catchError((_) {}));
     }
     _video?.removeListener(_onTick);
@@ -633,7 +750,12 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   Widget build(BuildContext context) {
     final v = _video;
-    return Scaffold(
+    return PopScope(
+      canPop: _allowPop,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_exitWithPip());
+      },
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: _error != null
@@ -686,6 +808,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     builder: (ctx, constraints) =>
                         _buildPlayer(ctx, v, constraints.maxWidth),
                   ),
+      ),
       ),
     );
   }
@@ -1029,7 +1152,7 @@ class _PlayerPageState extends State<PlayerPage> {
                           child: const Text('选集',
                               style: TextStyle(color: Colors.white)),
                         ),
-                      if (_pipSupported && _pipReady)
+                      if (_pipEnabled && _pipSupported && _pipReady)
                         IconButton(
                           tooltip: '画中画',
                           icon: const Icon(Icons.picture_in_picture_alt,

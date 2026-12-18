@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/responsive.dart';
 
 import '../services/plugin_registry.dart';
 
@@ -226,7 +227,7 @@ class _PluginPageState extends State<PluginPage> {
       groups.putIfAbsent(p.group, () => []).add(p);
     }
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
+      padding: centeredPadding(context, top: 12),
       children: [
         Row(children: [
           _stat('已启用', '$enabled / ${_plugins.length}'),
@@ -378,7 +379,7 @@ class _PluginPageState extends State<PluginPage> {
         .length;
     final failed = _subs.where((s) => s.error.isNotEmpty).length;
     return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 112),
+      padding: centeredPadding(context, top: 12),
       children: [
         ListTile(
           leading: const Icon(Icons.autorenew),
