@@ -5,6 +5,11 @@ import 'services/app_settings.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 封面内存缓存上限：默认 100MB/1000 张对海报网格偏大，
+  // 解码峰值易触发系统回收导致回滚重下；收紧后配合
+  // CoverImage 磁盘缓存，命中率不降、内存更稳。
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
+  PaintingBinding.instance.imageCache.maximumSize = 400;
   await AppSettings.load();
   runApp(const SorceApp());
 }
@@ -22,14 +27,17 @@ class SorceApp extends StatelessWidget {
         // 仿映匣黑底：深色模式纯黑背景、透明顶栏。
         scaffoldBackgroundColor:
             brightness == Brightness.dark ? Colors.black : null,
-        appBarTheme: brightness == Brightness.dark
-            ? const AppBarTheme(
-                backgroundColor: Colors.black,
-                foregroundColor: Colors.white,
-                elevation: 0,
-                centerTitle: true,
-              )
-            : null,
+        // 顶栏半透明玻璃感（blur 只用在底栏小面积，顶栏不上）。
+        appBarTheme: AppBarTheme(
+          backgroundColor: brightness == Brightness.dark
+              ? Colors.black.withValues(alpha: 0.72)
+              : Colors.white.withValues(alpha: 0.78),
+          foregroundColor:
+              brightness == Brightness.dark ? Colors.white : null,
+          elevation: 0,
+          scrolledUnderElevation: 0,
+          centerTitle: true,
+        ),
       );
 
   @override
