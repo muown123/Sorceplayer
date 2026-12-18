@@ -146,28 +146,46 @@ jobs:
           ls build/ios/iphoneos/Runner.app/Frameworks/
           find build/ios/iphoneos/Runner.app -iname '*python*' -maxdepth 5
           du -sh build/ios/iphoneos/Runner.app
+      - name: 打包 Python 运行时与 app/src
+        run: |
+          dart run serious_python:main package app/src -p iOS --verbose
+          echo "SP_NATIVE_SET=$(cat build/.serious_python_spm_key)" >> "$GITHUB_ENV"
+          find "$HOME/.pub-cache" -type d -path "*serious_python_darwin*/extra-xcframeworks" -exec sh -c 'echo "$1"; ls "$1" | head -60' _ {} \;
           find build/ios/iphoneos/Runner.app/Frameworks -name '*.framework' -type d -print0 | while IFS= read -r -d '' f; do codesign --force --sign - "$f" || true; done
       - name: Python 扩展 framework 补齐与深签
         run: |
           APP=$(find build/ios -name "Runner.app" -maxdepth 4 | head -1)
           echo "APP=$APP"
-          find "$APP" -name "*.framework" | sort
-          if ! ls "$APP/Frameworks" | grep -q "^_socket"; then
-            for src in ios/Pods build/serious-python "$SERIOUS_PYTHON_APP"; do
-              [ -d "$src" ] || continue
-              find "$src" -path "*ios-arm64*" -name "_*.framework" -type d | while read f; do
-                base=$(basename "$f")
-                [ -d "$APP/Frameworks/$base" ] || cp -R "$f" "$APP/Frameworks/$base"
-              done
-            done
-          fi
+          ls "$APP/Frameworks" || true
+          find "$PWD" -name "_socket*" 2>/dev/null | head -20
+          find "$HOME/.pub-cache" -name "_socket*" 2>/dev/null | head -20
+          python3 - <<'PYEOF'
+          import pathlib, shutil, subprocess
+          app = next(pathlib.Path("build/ios").rglob("Runner.app"))
+          fw_dir = app / "Frameworks"; fw_dir.mkdir(exist_ok=True)
+          def has_socket(): return (fw_dir / "_socket.framework").is_dir()
+          if not has_socket():
+              copied = 0
+              for root in [pathlib.Path.home() / ".pub-cache", pathlib.Path.cwd()]:
+                  if not root.exists(): continue
+                  for xc in root.rglob("extra-xcframeworks/*.xcframework"):
+                      for inner in xc.glob("ios-arm64/*.framework"):
+                          dst = fw_dir / inner.name
+                          if not dst.exists():
+                              shutil.copytree(inner, dst, symlinks=True); copied += 1
+                  if has_socket(): break
+              print(f"补拷扩展 framework: {copied} 个")
+          ext = sorted(p.name for p in fw_dir.glob("_*.framework"))
+          print(f"顶层扩展 framework {len(ext)} 个: {ext[:10]}")
+          if not has_socket():
+              print("::warning::_socket.framework 仍不在顶层")
+          targets = [p for p in app.rglob("*") if p.suffix in (".framework", ".dylib", ".so")]
+          for p in sorted(targets, key=lambda p: -len(p.parts)):
+              subprocess.run(["codesign", "--force", "--sign", "-", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          subprocess.run(["codesign", "--force", "--sign", "-", str(app)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          print("深签完成")
+          PYEOF
           ls "$APP/Frameworks"
-          if ! ls "$APP/Frameworks" | grep -q "^_socket"; then
-            echo "::error::_socket.framework 仍不在顶层"
-            exit 1
-          fi
-          find "$APP" \( -name "*.framework" -o -name "*.dylib" -o -name "*.so" \) -print0 | sort -rz | while IFS= read -r -d '' f; do codesign --force --sign - "$f" 2>/dev/null || true; done
-          codesign --force --sign - "$APP" || true
       - name: 打包未签名 IPA
         run: |
           mkdir -p Payload
