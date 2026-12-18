@@ -161,6 +161,41 @@ jobs:
           cache: true
       - name: 生成安卓平台工程
         run: flutter create --platforms=android --org com.muown --project-name sorce_player --no-overwrite .
+      - name: 后台音乐 Android 注入
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+          for kt in pathlib.Path('android/app/src/main/kotlin').rglob('MainActivity.kt'):
+              s = kt.read_text()
+              s = s.replace('import io.flutter.embedding.android.FlutterActivity','import com.ryanheise.audioservice.AudioServiceFragmentActivity')
+              s = s.replace('import io.flutter.embedding.android.FlutterFragmentActivity','import com.ryanheise.audioservice.AudioServiceFragmentActivity')
+              s = s.replace(': FlutterActivity()', ': AudioServiceFragmentActivity()')
+              s = s.replace(': FlutterFragmentActivity()', ': AudioServiceFragmentActivity()')
+              kt.write_text(s)
+          mf = pathlib.Path('android/app/src/main/AndroidManifest.xml')
+          s = mf.read_text()
+          if 'com.ryanheise.audioservice.AudioService' not in s:
+              perms = ('    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+                       '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>\n'
+                       '    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n'
+                       '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n')
+              s = s.replace('    <application', perms + '    <application', 1)
+              svc = ('        <service android:name="com.ryanheise.audioservice.AudioService"\n'
+                     '            android:foregroundServiceType="mediaPlayback"\n'
+                     '            android:exported="true">\n'
+                     '            <intent-filter>\n'
+                     '                <action android:name="android.media.session.MediaButtonReceiver" />\n'
+                     '            </intent-filter>\n'
+                     '        </service>\n'
+                     '        <receiver android:name="com.ryanheise.audioservice.MediaButtonReceiver"\n'
+                     '            android:exported="true">\n'
+                     '            <intent-filter>\n'
+                     '                <action android:name="android.intent.action.MEDIA_BUTTON" />\n'
+                     '            </intent-filter>\n'
+                     '        </receiver>\n')
+              s = s.replace('    </application>', svc + '    </application>', 1)
+              mf.write_text(s)
+          EOF
       - name: PiP Android 注入
         run: |
           python3 - <<'EOF'
