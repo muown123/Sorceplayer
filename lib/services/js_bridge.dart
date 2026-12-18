@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart' as cr;
 import 'package:flutter_js/flutter_js.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
+import 'package:charset/charset.dart';
 import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart' as pc;
 
@@ -59,19 +60,34 @@ class JsBridge {
   // 表现为获取播放链接失败。排队后预取先完成，点播命中缓存。
   Future<void> _queue = Future.value();
 
+  // fresh 模式（MusicFree）专用 runtime：建一次后常驻复用、永不
+  // dispose。旧实现每轮 getJavascriptRuntime()+dispose()，插件里
+  // setTimeout 的回调（如酷我榜单翻页 sleep）可能在 runtime 销毁后
+  // 打进已释放的 JSCore 上下文，native 闪退（Build #24 点音乐源
+  // 闪退的头号嫌疑）；反复建/销上下文本身也放大风险。每轮状态
+  // 隔离改靠 IIFE 作用域重跑源码实现，不再靠销毁 runtime。
+  JavascriptRuntime? _keptRuntime;
+
   Future<dynamic> call({
     required String bootstrap,
     required String pluginCode,
     required String method,
     required Map<String, dynamic> args,
     bool freshRuntimePerRound = false,
+    int maxRounds = _maxRounds,
+    Duration timeout = const Duration(seconds: 90),
   }) {
-    final run = _queue.then((_) => _callInner(
-        bootstrap: bootstrap,
-        pluginCode: pluginCode,
-        method: method,
-        args: args,
-        freshRuntimePerRound: freshRuntimePerRound));
+    final run = _queue
+        .then((_) => _callInner(
+            bootstrap: bootstrap,
+            pluginCode: pluginCode,
+            method: method,
+            args: args,
+            freshRuntimePerRound: freshRuntimePerRound,
+            maxRounds: maxRounds))
+        .timeout(timeout,
+            onTimeout: () =>
+                throw Exception('插件执行超时（${timeout.inSeconds} 秒）'));
     _queue = run.then((_) {}, onError: (_) {});
     return run;
   }
@@ -82,8 +98,10 @@ class JsBridge {
     required String method,
     required Map<String, dynamic> args,
     // MusicFree 类源有模块级缓存变量（如 ticket），跨重放轮次保留
-    // 会跳过宿主调用导致序号错位；每轮新建 runtime 重跑插件源码可避免。
+    // 会跳过宿主调用导致序号错位；每轮在 IIFE 作用域里重跑插件
+    // 源码可避免（runtime 本身复用，见 _keptRuntime）。
     bool freshRuntimePerRound = false,
+    int maxRounds = _maxRounds,
   }) async {
     final snapshot = Map<String, dynamic>.from(_storage);
     final cache = <dynamic>[];
@@ -103,6 +121,16 @@ function __hostCall(kind, a) {
   e.__need = __pendingNeed;
   throw e;
 }
+// 定时器一律换成微任务实现：重放模型里真实延时没有意义（sleep
+// 立即 resolve），且 native 定时器回调可能在 runtime 销毁后触发，
+// 是 JSCore 闪退源。setInterval 直接 no-op 防死循环。
+globalThis.setTimeout = function (cb) {
+  if (typeof cb === 'function') Promise.resolve().then(function () { try { cb(); } catch (e) {} });
+  return 0;
+};
+globalThis.clearTimeout = function () {};
+globalThis.setInterval = function () { return 0; };
+globalThis.clearInterval = function () {};
 // iOS JavaScriptCore 无 atob/btoa，桥层统一注入（所有引擎共用）。
 // btoa：二进制字符串（全 <=255）按标准语义；含中文等 >255 时先 UTF-8 编码。
 // atob：标准二进制解码；结果是合法 UTF-8 且含多字节时还原为文本。
@@ -150,31 +178,149 @@ if (typeof globalThis.atob === 'undefined' || typeof globalThis.btoa === 'undefi
     return out;
   };
 }
+// iOS JavaScriptCore 无 TextDecoder/TextEncoder，桥层统一注入。
+if (typeof globalThis.TextDecoder === 'undefined') {
+  globalThis.TextDecoder = function (label, options) {
+    this.encoding = 'utf-8';
+    this.fatal = !!(options && options.fatal);
+    this.ignoreBOM = !!(options && options.ignoreBOM);
+  };
+  globalThis.TextDecoder.prototype.decode = function (input) {
+    var bytes;
+    if (input == null) bytes = new Uint8Array(0);
+    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    else if (ArrayBuffer.isView(input)) {
+      bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } else if (typeof input.length === 'number') bytes = Uint8Array.from(input);
+    else throw new TypeError('TextDecoder.decode: unsupported input');
+    var out = '', i = 0;
+    if (!this.ignoreBOM && bytes.length >= 3 &&
+        bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) i = 3;
+    while (i < bytes.length) {
+      var b = bytes[i], cp, need;
+      if (b < 0x80) { cp = b; need = 0; }
+      else if ((b & 0xE0) === 0xC0) { cp = b & 0x1F; need = 1; }
+      else if ((b & 0xF0) === 0xE0) { cp = b & 0x0F; need = 2; }
+      else if ((b & 0xF8) === 0xF0) { cp = b & 0x07; need = 3; }
+      else { cp = -1; need = 0; }
+      if (cp >= 0 && need > 0) {
+        if (i + need >= bytes.length) cp = -1;
+        else {
+          for (var j = 1; j <= need; j++) {
+            var c = bytes[i + j];
+            if ((c & 0xC0) !== 0x80) { cp = -1; break; }
+            cp = (cp << 6) | (c & 0x3F);
+          }
+          var min = need === 1 ? 0x80 : need === 2 ? 0x800 : 0x10000;
+          if (cp >= 0 && (cp < min || cp > 0x10FFFF ||
+              (cp >= 0xD800 && cp <= 0xDFFF))) cp = -1;
+        }
+      }
+      if (cp < 0) {
+        if (this.fatal) throw new TypeError('TextDecoder: invalid UTF-8');
+        out += '\uFFFD';
+        i += 1;
+      } else {
+        i += need + 1;
+        if (cp > 0xFFFF) {
+          cp -= 0x10000;
+          out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+        } else out += String.fromCharCode(cp);
+      }
+    }
+    return out;
+  };
+}
+if (typeof globalThis.TextEncoder === 'undefined') {
+  globalThis.TextEncoder = function () { this.encoding = 'utf-8'; };
+  globalThis.TextEncoder.prototype.encode = function (str) {
+    str = String(str == null ? '' : str);
+    var bytes = [];
+    for (var i = 0; i < str.length; i++) {
+      var cp = str.charCodeAt(i);
+      if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < str.length) {
+        var lo = str.charCodeAt(i + 1);
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          i++;
+        }
+      }
+      if (cp < 0x80) bytes.push(cp);
+      else if (cp < 0x800) bytes.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
+      else if (cp < 0x10000) {
+        bytes.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      } else {
+        bytes.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F),
+            0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+      }
+    }
+    return Uint8Array.from(bytes);
+  };
+  globalThis.TextEncoder.prototype.encodeInto = function (str, dest) {
+    var encoded = this.encode(str);
+    var n = Math.min(encoded.length, dest.length);
+    dest.set(encoded.subarray(0, n));
+    return { read: String(str).length, written: n };
+  };
+}
 $bootstrap
 $pluginCode
 ''';
 
     // 非 fresh 模式：只 evaluate 一次，cache 增量注入。
-    final sharedRt = freshRuntimePerRound ? null : getJavascriptRuntime();
+    // fresh 模式：常驻 runtime，每轮 IIFE 重跑（见 _keptRuntime）。
+    final sharedRt = freshRuntimePerRound
+        ? (_keptRuntime ??= getJavascriptRuntime())
+        : getJavascriptRuntime();
     try {
-      if (sharedRt != null) {
+      if (!freshRuntimePerRound) {
         final initRes = sharedRt.evaluate(initCode(const []));
         if (initRes.isError) {
           throw Exception('JS 插件加载失败: ${initRes.stringResult}');
         }
       }
 
-      for (var round = 0; round < _maxRounds; round++) {
-        final rt = sharedRt ?? getJavascriptRuntime();
-        try {
-          if (sharedRt == null) {
-            final initRes = rt.evaluate(initCode(cache));
+      for (var round = 0; round < maxRounds; round++) {
+        // 轮间让一帧：evaluate 是主线程同步执行，连续重放不让帧
+        // 会冻住 UI 甚至被 iOS watchdog 杀掉。
+        if (round > 0) await Future<void>.delayed(Duration.zero);
+        final rt = sharedRt;
+        {
+          if (freshRuntimePerRound) {
+            // IIFE 隔离：bootstrap+插件的 var/let/const/function 全部
+            // 落在新作用域，模块级缓存变量每轮重置；状态经
+            // __resetRound/__readState 与桥通信，__call 挂到 global。
+            final wrapped = 'globalThis.__call = (function () {\n'
+                '${initCode(cache)}\n'
+                'globalThis.__resetRound = function (snap) {'
+                ' __seq = 0; __pendingNeed = null; __storage = snap; };\n'
+                'globalThis.__readState = function () {'
+                ' return JSON.stringify({done: globalThis.__done,'
+                ' out: (globalThis.__out === undefined ? null : globalThis.__out),'
+                ' storage: __storage,'
+                ' need: __pendingNeed || (globalThis.__err && globalThis.__err.__need) || null,'
+                ' error: (globalThis.__err && !globalThis.__err.__need && !__pendingNeed)'
+                ' ? String(globalThis.__err.message || globalThis.__err) : null}); };\n'
+                'return __call;\n})();';
+            final initRes = rt.evaluate(wrapped);
             if (initRes.isError) {
               throw Exception('JS 插件加载失败: ${initRes.stringResult}');
             }
           }
           // 重放一轮：只重置序号/storage，cache 已在 runtime 里。
-          final invoke = '''
+          final invoke = freshRuntimePerRound
+              ? '''
+__resetRound(${jsonEncode(snapshot)});
+globalThis.__out = null; globalThis.__err = null; globalThis.__done = false;
+try {
+  var __r = __call(${jsonEncode(method)}, ${jsonEncode(args)});
+  if (__r && typeof __r.then === 'function') {
+    __r.then(function(v){ globalThis.__out = v; globalThis.__done = true; },
+             function(e){ globalThis.__err = e; globalThis.__done = true; });
+  } else { globalThis.__out = __r; globalThis.__done = true; }
+} catch (e) { globalThis.__err = e; globalThis.__done = true; }
+'''
+              : '''
 __seq = 0;
 __pendingNeed = null;
 __storage = ${jsonEncode(snapshot)};
@@ -194,7 +340,7 @@ try {
           // 泵微任务（WeBox async 函数）。JSCore 上 executePendingJob
           // 可能无事可做或抛错，包 try 且限次，绝不无限泵。
           for (var i = 0; i < _maxPump; i++) {
-            final doneRes = rt.evaluate('__done');
+            final doneRes = rt.evaluate(freshRuntimePerRound ? 'globalThis.__done' : '__done');
             if (doneRes.isError || doneRes.stringResult == 'true') break;
             try {
               rt.executePendingJob();
@@ -202,11 +348,12 @@ try {
               break;
             }
           }
-          final payload = rt.evaluate(
-              'JSON.stringify({done:__done, out:(__out===undefined?null:__out), '
-              'storage:__storage, '
-              'need:__pendingNeed||(__err&&__err.__need)||null, '
-              'error:(__err&&!__err.__need&&!__pendingNeed)?String(__err.message||__err):null})');
+          final payload = rt.evaluate(freshRuntimePerRound
+              ? '__readState()'
+              : 'JSON.stringify({done:__done, out:(__out===undefined?null:__out), '
+                  'storage:__storage, '
+                  'need:__pendingNeed||(__err&&__err.__need)||null, '
+                  'error:(__err&&!__err.__need&&!__pendingNeed)?String(__err.message||__err):null})');
           if (payload.isError) {
             throw Exception('JS 结果读取失败: ${payload.stringResult}');
           }
@@ -222,7 +369,7 @@ try {
               throw Exception('插件宿主响应过大，已中止');
             }
             cache.add(value);
-            if (sharedRt != null) {
+            if (!freshRuntimePerRound) {
               // 增量注入新结果，不整包重嵌 cache。
               final pushRes =
                   rt.evaluate('__cacheList.push($encoded); __cacheList.length');
@@ -236,19 +383,16 @@ try {
           if (data['done'] != true) throw Exception('插件执行未完成');
           _storage = Map<String, dynamic>.from(data['storage'] ?? {});
           return data['out'];
-        } finally {
-          if (sharedRt == null) {
-            try {
-              rt.dispose();
-            } catch (_) {}
-          }
         }
       }
-      throw Exception('插件宿主请求过多（>$_maxRounds）');
+      throw Exception('插件宿主请求过多（>$maxRounds）');
     } finally {
-      try {
-        sharedRt?.dispose();
-      } catch (_) {}
+      // fresh 模式 runtime 常驻复用，永不 dispose（见 _keptRuntime）。
+      if (!freshRuntimePerRound) {
+        try {
+          sharedRt.dispose();
+        } catch (_) {}
+      }
     }
   }
   Future<dynamic> _fulfill(String kind, dynamic a) async {
@@ -302,6 +446,8 @@ try {
         return utf8.decode(GZipCodec().decode(raw), allowMalformed: true);
       case 'idjRsa':
         return _idjRsa(a as Map);
+      case 'cttsHttp':
+        return _cttsHttp(a as Map);
       default:
         throw Exception('未知宿主请求 $kind');
     }
@@ -376,6 +522,35 @@ try {
     }
   }
 
+
+  /// 听书插件 host.* HTTP：{status,text,headers,url,setCookie}。
+  /// encoding=gb2312/gbk 时按 GBK 解码（charset 包）。
+  Future<Map<String, dynamic>> _cttsHttp(Map a) async {
+    final r = await _fetchBytes(a);
+    final enc = '${a['encoding'] ?? ''}'.toLowerCase();
+    String text;
+    if (enc.contains('gb')) {
+      try {
+        text = gbk.decode(r.bytes);
+      } catch (_) {
+        text = utf8.decode(r.bytes, allowMalformed: true);
+      }
+    } else {
+      text = utf8.decode(r.bytes, allowMalformed: true);
+    }
+    var setCookie = '';
+    final sc = r.headers['set-cookie'];
+    if (sc != null && sc.isNotEmpty) {
+      setCookie = sc.split(',').map((e) => e.split(';').first.trim()).join('; ');
+    }
+    return {
+      'status': r.status,
+      'text': text,
+      'headers': r.headers,
+      'url': '${a['url'] ?? ''}',
+      'setCookie': setCookie,
+    };
+  }
 
   /// iDuanju host.http.request：{status, body, headers, url}，
   /// responseType=base64 时 body 为 base64，否则 UTF-8 容错文本。

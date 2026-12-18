@@ -1,19 +1,24 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
+import 'package:file_picker/file_picker.dart' show FileType;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
+import '../services/file_pick.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/media_sources.dart';
+import '../services/source_detect.dart';
+import '../services/zip_import.dart';
 import '../services/tvbox.dart';
 import 'detail_page.dart';
+import 'group_picker.dart';
 import 'live_page.dart';
 import 'media_pages.dart';
+import 'name_remark_dialog.dart';
 import 'settings_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
@@ -30,6 +35,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   List<Subscription> _subs = [];
   List<Subscription> _lives = [];
+  List<SourceGroup> _groups = [];
   List<WatchHistory> _history = [];
   List<Favorite> _favorites = [];
   bool _loading = true;
@@ -59,9 +65,11 @@ class _HomePageState extends State<HomePage> {
   Future<Subscription?> _askSource(String title, String hint) async {
     final nameCtl = TextEditingController();
     final urlCtl = TextEditingController();
+    var group = '';
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
         title: Text(title),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -89,6 +97,17 @@ class _HomePageState extends State<HomePage> {
               ),
               keyboardType: TextInputType.url,
             ),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.folder_outlined),
+              title: const Text('分组'),
+              subtitle: Text(group.isEmpty ? '未分组' : group),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () async {
+                final picked = await pickGroup(ctx, current: group);
+                if (picked != null) setLocal(() => group = picked);
+              },
+            ),
           ],
         ),
         actions: [
@@ -99,6 +118,7 @@ class _HomePageState extends State<HomePage> {
               onPressed: () => Navigator.pop(ctx, true),
               child: const Text('添加')),
         ],
+        ),
       ),
     );
     if (ok != true || urlCtl.text.trim().isEmpty) return null;
@@ -106,6 +126,8 @@ class _HomePageState extends State<HomePage> {
     return Subscription(
       name: nameCtl.text.trim().isEmpty ? url : nameCtl.text.trim(),
       url: url,
+      group: group,
+      userNamed: nameCtl.text.trim().isNotEmpty,
     );
   }
 
@@ -138,7 +160,7 @@ class _HomePageState extends State<HomePage> {
   /// 名称留空（=链接）时自动取源的默认名字作备注。
   Future<Subscription> _withAutoName(Subscription sub) async {
     var out = sub;
-    if (out.name == out.url) {
+    if (!out.userNamed && out.name == out.url) {
       out = out.copyWith(name: await TvBox.suggestName(out.url));
     }
     if (out.version.isEmpty) {
@@ -159,7 +181,13 @@ class _HomePageState extends State<HomePage> {
           await _askDuplicate(_subs[idx], newVersion: sub.version);
       if (overwrite != true) return;
       // 覆盖：更新已有条目的名称/链接并重新打开刷新。
-      sub = sub.copyWith(pinned: _subs[idx].pinned, enabled: _subs[idx].enabled);
+      sub = sub.copyWith(
+          pinned: _subs[idx].pinned,
+          enabled: _subs[idx].enabled,
+          group: _subs[idx].group,
+          remark: _subs[idx].remark,
+          name: _subs[idx].userNamed ? _subs[idx].name : sub.name,
+          userNamed: _subs[idx].userNamed || sub.userNamed);
       setState(() => _subs = [..._subs]..[idx] = sub);
       await Store.saveSubscriptions(_subs);
       await _openSubscription(sub);
@@ -185,8 +213,8 @@ class _HomePageState extends State<HomePage> {
             ),
             ListTile(
               leading: const Icon(Icons.file_upload_outlined),
-              title: const Text('导入 py 文件'),
-              subtitle: const Text('从文件 App 选择 .py 源文件'),
+              title: const Text('导入文件'),
+              subtitle: const Text('.py/.js/.json/.m3u/.txt/.zip 自动识别'),
               onTap: () => Navigator.pop(ctx, 'pyfile'),
             ),
             ListTile(
@@ -206,7 +234,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (v == 'sub') await _addSubscription();
-    if (v == 'pyfile') await _importPyFile();
+    if (v == 'pyfile') await _importFile();
     if (v == 'pylink') await _addPyLink();
     if (v == 'live') await _addLive();
   }
@@ -225,7 +253,13 @@ class _HomePageState extends State<HomePage> {
       if (overwrite != true) return;
       updated = true;
       setState(() => _subs = [..._subs]
-        ..[idx] = sub.copyWith(pinned: _subs[idx].pinned, enabled: _subs[idx].enabled));
+        ..[idx] = sub.copyWith(
+            pinned: _subs[idx].pinned,
+            enabled: _subs[idx].enabled,
+            group: _subs[idx].group,
+            remark: _subs[idx].remark,
+            name: _subs[idx].userNamed ? _subs[idx].name : sub.name,
+            userNamed: _subs[idx].userNamed || sub.userNamed));
     } else {
       setState(() => _subs = [..._subs, sub]);
     }
@@ -238,59 +272,206 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 导入本地 .py 文件：复制到 App 文档目录 py_sources/，以 file:// 建站。
-  Future<void> _importPyFile() async {
-    final result = await FilePicker.platform.pickFiles(
+  void _toast(String msg) {
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(msg)));
+    }
+  }
+
+  /// 移动到分组（订阅/直播）。
+  Future<void> _moveToGroup(int i, bool isLive) async {
+    final list = isLive ? _lives : _subs;
+    final picked = await pickGroup(context, current: list[i].group);
+    if (picked == null) return;
+    final next = [...list]..[i] = list[i].copyWith(group: picked);
+    setState(() {
+      if (isLive) {
+        _lives = next;
+      } else {
+        _subs = next;
+      }
+    });
+    if (isLive) {
+      await Store.saveLiveSources(next);
+    } else {
+      await Store.saveSubscriptions(next);
+    }
+    await _load();
+  }
+
+  /// 导入文件（全格式）：.py/.js/.json/.m3u/.txt/.zip 内容自动识别，
+  /// 按目标分流到点播/直播/音乐/漫画/小说/听书；引擎未接入的
+  /// （LX/RSS/AList/AngelLive/猫源）明确提示并保存，不静默失败。
+  Future<void> _importFile() async {
+    final result = await FilePick.pick(
       type: FileType.custom,
-      allowedExtensions: ['py'],
+      allowedExtensions: ['py', 'js', 'json', 'm3u', 'txt', 'zip'],
       withData: true,
     );
     final f = result?.files.single;
     if (f == null) return;
     try {
-      final docs = await getApplicationDocumentsDirectory();
-      final dir = Directory('${docs.path}/py_sources');
-      await dir.create(recursive: true);
-      final dest = File('${dir.path}/${f.name}');
       final bytes = f.bytes ??
           (f.path != null ? await File(f.path!).readAsBytes() : null);
       if (bytes == null) throw Exception('无法读取所选文件');
-      final name = f.name.replaceAll(RegExp(r'\.py$', caseSensitive: false), '');
-      final version =
-          TvBox.parseVersion(utf8.decode(bytes, allowMalformed: true)) ?? '';
-      var sub = Subscription(
-          name: name, url: Uri.file(dest.path).toString(), version: version);
-      // 先问覆盖再写文件，取消时不破坏旧文件。
-      final idx =
-          _subs.indexWhere((s) => _normKey(s.url) == _normKey(sub.url));
-      if (idx >= 0) {
-        if (!mounted) return;
-        final overwrite =
-            await _askDuplicate(_subs[idx], newVersion: version);
-        if (overwrite != true) return;
-        sub = sub.copyWith(
-            pinned: _subs[idx].pinned, enabled: _subs[idx].enabled);
+      final group = await pickGroup(context);
+      if (group == null || !mounted) return;
+
+      if (ZipImport.isZip(bytes) || f.name.toLowerCase().endsWith('.zip')) {
+        final zip = await ZipImport.extract(bytes, f.name);
+        if (zip.format == 'ctts') {
+          final entry = MediaSourceEntry(
+            kind: MediaKind.novel,
+            name: zip.name,
+            origin: Uri.directory(zip.dir).toString(),
+            format: 'ctts',
+            addedAtMs: DateTime.now().millisecondsSinceEpoch,
+            version: zip.version,
+            group: group,
+          );
+          final entries = await MediaSources.load(MediaKind.novel);
+          final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
+          if (oldIdx >= 0) {
+            final old = entries.removeAt(oldIdx);
+            entries.add(entry.copyWith(
+                group: old.group,
+                remark: old.remark,
+                name: old.userNamed ? old.name : entry.name,
+                userNamed: old.userNamed));
+          } else {
+            entries.add(entry);
+          }
+          await MediaSources.save(MediaKind.novel, entries);
+          await _load();
+          _toast('已导入听书插件「${zip.name}」，到「听书」页展开使用');
+          return;
+        }
+        if (zip.format == 'cat') {
+          final indexRel = zip.files.firstWhere(
+              (e) => e.split('/').last == 'index.js',
+              orElse: () => 'index.js');
+          final sub = Subscription(
+            name: '${zip.name}（猫源·引擎待接入）',
+            url: Uri.file('${zip.dir}/$indexRel').toString(),
+            group: group,
+          );
+          await _saveSub(sub);
+          await _load();
+          _toast('已识别猫源并保存：猫源是 Node 服务端 bundle，'
+              '当前版本引擎待接入，暂不能直接播放');
+          return;
+        }
+        // 普通 zip：取包内第一个源文件按内容识别
+        final inner = zip.files.firstWhere(
+            (e) => RegExp(r'\.(py|js|json|m3u|txt)$', caseSensitive: false)
+                .hasMatch(e),
+            orElse: () => '');
+        if (inner.isEmpty) {
+          _toast('zip 里没有可识别的源文件（py/js/json/m3u/txt）');
+          return;
+        }
+        final innerBytes = await File('${zip.dir}/$inner').readAsBytes();
+        await _importBytes(inner.split('/').last, innerBytes, group);
+        return;
       }
-      await dest.writeAsBytes(bytes, flush: true);
-      if (idx >= 0) {
-        setState(() => _subs = [..._subs]..[idx] = sub);
-      } else {
-        setState(() => _subs = [..._subs, sub]);
-      }
-      await Store.saveSubscriptions(_subs);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-            content: Text(sub.version.isEmpty
-                ? '已导入 py 源「$name」，点开即可使用'
-                : '已导入 py 源「$name」v${sub.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}，点开即可使用')),
-      );
+      await _importBytes(f.name, bytes, group);
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('导入 py 文件失败：$e')),
-      );
+      _toast('导入文件失败：$e');
     }
+  }
+
+  Future<void> _importBytes(
+      String fileName, List<int> bytes, String group) async {
+    final text = utf8.decode(bytes, allowMalformed: true);
+    final detected = SourceDetect.detect(text, fileName: fileName);
+    if (detected.format == 'unknown') {
+      _toast('识别不了「$fileName」的格式，检查文件是否完整');
+      return;
+    }
+    final baseName = fileName.replaceAll(
+        RegExp(r'\.(py|js|json|m3u|txt|zip)$', caseSensitive: false), '');
+    final version = TvBox.parseVersion(text) ?? '';
+
+    // 媒体类：存到对应 kind（听书插件单文件存 novel）
+    final mediaKind = switch (detected.target) {
+      'music' => MediaKind.music,
+      'comic' => MediaKind.comic,
+      'novel' || 'audiobook' => MediaKind.novel,
+      _ => null,
+    };
+    if (mediaKind != null) {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory('${docs.path}/media_sources/${mediaKind.name}');
+      await dir.create(recursive: true);
+      final dest = File('${dir.path}/$fileName');
+      await dest.writeAsBytes(bytes, flush: true);
+      final entry = MediaSourceEntry(
+        kind: mediaKind,
+        name: MediaSources.suggestName(
+            Uri.file(dest.path).toString(), text, detected.format),
+        origin: Uri.file(dest.path).toString(),
+        format: detected.format,
+        addedAtMs: DateTime.now().millisecondsSinceEpoch,
+        version: version,
+        group: group,
+      );
+      final entries = await MediaSources.load(mediaKind);
+      final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
+      if (oldIdx >= 0) {
+        final old = entries.removeAt(oldIdx);
+        entries.add(entry.copyWith(
+            group: old.group,
+            remark: old.remark,
+            name: old.userNamed ? old.name : entry.name,
+            userNamed: old.userNamed));
+      } else {
+        entries.add(entry);
+      }
+      await MediaSources.save(mediaKind, entries);
+      await _load();
+      _toast(detected.engineReady
+          ? '已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用'
+          : '已识别${detected.label}并保存，引擎待接入');
+      return;
+    }
+
+    // 点播/直播类：复制到 imported_files/ 以 file:// 建条目
+    final docs = await getApplicationDocumentsDirectory();
+    final dir = Directory('${docs.path}/imported_files');
+    await dir.create(recursive: true);
+    final dest = File('${dir.path}/$fileName');
+    await dest.writeAsBytes(bytes, flush: true);
+    final sub = Subscription(
+      name: baseName,
+      url: Uri.file(dest.path).toString(),
+      version: version,
+      group: group,
+    );
+    if (detected.target == 'live') {
+      final idx = _lives.indexWhere((s) => _normKey(s.url) == _normKey(sub.url));
+      setState(() {
+        if (idx >= 0) {
+          _lives = [..._lives]
+            ..[idx] = sub.copyWith(
+                pinned: _lives[idx].pinned,
+                enabled: _lives[idx].enabled,
+                group: _lives[idx].group,
+                remark: _lives[idx].remark,
+                name: _lives[idx].userNamed ? _lives[idx].name : sub.name,
+                userNamed: _lives[idx].userNamed);
+        } else {
+          _lives = [..._lives, sub];
+        }
+      });
+      await Store.saveLiveSources(_lives);
+    } else {
+      await _saveSub(sub);
+    }
+    await _load();
+    _toast(detected.engineReady
+        ? '已导入${detected.label}「$baseName」'
+        : '已识别${detected.label}并保存，引擎待接入');
   }
 
   /// py 文件链接：以 .py 结尾（可带 ?query）的链接直接添加为一个站。
@@ -319,7 +500,13 @@ class _HomePageState extends State<HomePage> {
       final overwrite =
           await _askDuplicate(_lives[idx], newVersion: live.version);
       if (overwrite != true) return;
-      live = live.copyWith(pinned: _lives[idx].pinned, enabled: _lives[idx].enabled);
+      live = live.copyWith(
+          pinned: _lives[idx].pinned,
+          enabled: _lives[idx].enabled,
+          group: _lives[idx].group,
+          remark: _lives[idx].remark,
+          name: _lives[idx].userNamed ? _lives[idx].name : live.name,
+          userNamed: _lives[idx].userNamed || live.userNamed);
       setState(() => _lives = [..._lives]..[idx] = live);
       await Store.saveLiveSources(_lives);
       if (!mounted) return;
@@ -334,6 +521,16 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _openSubscription(Subscription sub) async {
+    if (sub.url.startsWith('file://') &&
+        sub.url.toLowerCase().endsWith('/index.js')) {
+      final dir = TvBox.filePath(sub.url).replaceAll(RegExp(r'/[^/]+$'), '');
+      if (await File('$dir/index.config.js').exists()) {
+        _toast('猫源是 Node 服务端 bundle（Fastify 本地服务），'
+            '当前版本引擎待接入，暂不能直接播放');
+        return;
+      }
+    }
+    if (!mounted) return;
     showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -406,13 +603,38 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// 改名/备注（订阅/直播源）：改过的名标记 userNamed，自动名不再覆盖。
+  Future<void> _renameSource(int i, bool isLive) async {
+    final list = isLive ? _lives : _subs;
+    final r = await showNameRemarkDialog(context,
+        name: list[i].name, remark: list[i].remark);
+    if (r == null) return;
+    final next = [...list]
+      ..[i] = list[i]
+          .copyWith(name: r.name, remark: r.remark, userNamed: true);
+    setState(() {
+      if (isLive) {
+        _lives = next;
+      } else {
+        _subs = next;
+      }
+    });
+    if (isLive) {
+      await Store.saveLiveSources(next);
+    } else {
+      await Store.saveSubscriptions(next);
+    }
+  }
+
   List<PopupMenuEntry<String>> _manageItems(Subscription sub) => [
+        const PopupMenuItem(value: 'rename', child: Text('改名 / 备注')),
         PopupMenuItem(
             value: 'pin', child: Text(sub.pinned ? '取消置顶' : '置顶')),
         const PopupMenuItem(value: 'up', child: Text('上移')),
         const PopupMenuItem(value: 'down', child: Text('下移')),
         PopupMenuItem(
             value: 'toggle', child: Text(sub.enabled ? '禁用' : '启用')),
+        const PopupMenuItem(value: 'group', child: Text('移动到分组')),
       ];
 
   void _disabledToast() {
@@ -473,6 +695,7 @@ class _HomePageState extends State<HomePage> {
     for (final kind in MediaKind.values) {
       _media[kind] = await MediaSources.load(kind);
     }
+    _groups = await Store.loadGroups();
   }
 
   Future<void> _saveCount(String url, int count) async {
@@ -750,7 +973,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _playLocalFile() async {
-    final result = await FilePicker.platform.pickFiles(type: FileType.video);
+    final result = await FilePick.pick(type: FileType.video);
     final f = result?.files.single;
     if (f == null || f.path == null || !mounted) return;
     await Navigator.push(
@@ -906,14 +1129,34 @@ class _HomePageState extends State<HomePage> {
                             textAlign: TextAlign.center,
                             style: TextStyle(color: cs.onSurfaceVariant)),
                       ),
-                    for (final i in subs)
+                    for (final (gname, gidxs) in groupSections(
+                        subs, _groups, (i) => _subs[i].group)) ...[
+                      if (_groups.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(2, 12, 2, 8),
+                          child: Row(children: [
+                            const Icon(Icons.folder_outlined, size: 18),
+                            const SizedBox(width: 6),
+                            Text(gname,
+                                style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600)),
+                            const SizedBox(width: 8),
+                            Text('${gidxs.length}',
+                                style:
+                                    TextStyle(color: cs.onSurfaceVariant)),
+                          ]),
+                        ),
+                      for (final i in gidxs)
                       _rowCard(
                         icon: Icons.movie_filter,
                         iconColor: Colors.indigoAccent,
                         title: _subs[i].name,
-                        subtitle: _subs[i].version.isEmpty
-                            ? _hostOf(_subs[i].url)
-                            : '${_hostOf(_subs[i].url)} · v${_subs[i].version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}',
+                        subtitle: withRemark(
+                            _subs[i].version.isEmpty
+                                ? _hostOf(_subs[i].url)
+                                : '${_hostOf(_subs[i].url)} · v${_subs[i].version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}',
+                            _subs[i].remark),
                         trailing: _siteCounts[_subs[i].url] != null
                             ? '${_siteCounts[_subs[i].url]} 个来源'
                             : null,
@@ -926,6 +1169,10 @@ class _HomePageState extends State<HomePage> {
                           onSelected: (v) async {
                             if (v == 'copy') {
                               await _copyLink(_subs[i]);
+                            } else if (v == 'rename') {
+                              await _renameSource(i, false);
+                            } else if (v == 'group') {
+                              await _moveToGroup(i, false);
                             } else if (v == 'delete') {
                               setState(() => _subs = [..._subs]..removeAt(i));
                               await Store.saveSubscriptions(_subs);
@@ -942,16 +1189,34 @@ class _HomePageState extends State<HomePage> {
                           ],
                         ),
                       ),
+                    ],
                   ],
                   if (show('直播')) ...[
                     _sectionHead('直播  ${_lives.length}',
                         action: '+ 添加', onAction: _addLive),
-                    for (var i = 0; i < _lives.length; i++)
+                    for (final (gname, gidxs) in groupSections(
+                        List.generate(_lives.length, (i) => i),
+                        _groups,
+                        (i) => _lives[i].group)) ...[
+                      if (_groups.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(2, 12, 2, 8),
+                          child: Row(children: [
+                            const Icon(Icons.folder_outlined, size: 18),
+                            const SizedBox(width: 6),
+                            Text(gname,
+                                style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600)),
+                          ]),
+                        ),
+                      for (final i in gidxs)
                       _rowCard(
                         icon: Icons.sensors,
                         iconColor: Colors.redAccent,
                         title: _lives[i].name,
-                        subtitle: _hostOf(_lives[i].url),
+                        subtitle:
+                            withRemark(_hostOf(_lives[i].url), _lives[i].remark),
                         trailing: '1 个直播',
                         dim: !_lives[i].enabled,
                         onTap: () => _lives[i].enabled
@@ -967,6 +1232,10 @@ class _HomePageState extends State<HomePage> {
                           onSelected: (v) async {
                             if (v == 'copy') {
                               await _copyLink(_lives[i]);
+                            } else if (v == 'rename') {
+                              await _renameSource(i, true);
+                            } else if (v == 'group') {
+                              await _moveToGroup(i, true);
                             } else if (v == 'delete') {
                               setState(
                                   () => _lives = [..._lives]..removeAt(i));
@@ -984,6 +1253,7 @@ class _HomePageState extends State<HomePage> {
                           ],
                         ),
                       ),
+                    ],
                   ],
                   if (show('网盘')) ...[
                     _sectionHead('网盘'),
@@ -1059,12 +1329,55 @@ class _HomePageState extends State<HomePage> {
                             MediaKind.novel => Colors.greenAccent,
                           },
                           title: e.name,
-                          subtitle:
-                              '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}',
+                          subtitle: withRemark(
+                              '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎待接入'}${e.group.isEmpty ? '' : ' · ${e.group}'}',
+                              e.remark),
+                          menu: PopupMenuButton<String>(
+                            onSelected: (v) async {
+                              if (v == 'rename') {
+                                final r = await showNameRemarkDialog(context,
+                                    name: e.name, remark: e.remark);
+                                if (r == null) return;
+                                final entries =
+                                    await MediaSources.load(kind);
+                                final idx = entries
+                                    .indexWhere((x) => x.origin == e.origin);
+                                if (idx >= 0) {
+                                  entries[idx] = entries[idx].copyWith(
+                                      name: r.name,
+                                      remark: r.remark,
+                                      userNamed: true);
+                                  await MediaSources.save(kind, entries);
+                                  await _load();
+                                }
+                              } else if (v == 'group') {
+                                final picked = await pickGroup(context,
+                                    current: e.group);
+                                if (picked == null) return;
+                                final entries =
+                                    await MediaSources.load(kind);
+                                final idx = entries
+                                    .indexWhere((x) => x.origin == e.origin);
+                                if (idx >= 0) {
+                                  entries[idx] =
+                                      entries[idx].copyWith(group: picked);
+                                  await MediaSources.save(kind, entries);
+                                  await _load();
+                                }
+                              }
+                            },
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(
+                                  value: 'rename', child: Text('改名 / 备注')),
+                              PopupMenuItem(
+                                  value: 'group', child: Text('移动到分组')),
+                            ],
+                          ),
                           onTap: () => Navigator.push(
                             context,
                             MaterialPageRoute(
-                                builder: (_) => MediaHomePage(kind: kind)),
+                                builder: (_) =>
+                                    MediaHomePage(kind: kind, initialEntry: e)),
                           ).then((_) => _load()),
                         ),
                       if ((_media[kind] ?? []).isEmpty)
@@ -1085,9 +1398,16 @@ class _HomePageState extends State<HomePage> {
                     _rowCard(
                         icon: Icons.folder_outlined,
                         iconColor: Colors.lightBlue,
-                        title: '新建分组…',
-                        subtitle: '把订阅整理成分组',
-                        onTap: () => _soon('新建分组')),
+                        title: '分组管理',
+                        subtitle: '新建 / 重命名 / 删除分组',
+                        onTap: () async {
+                          await Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                                builder: (_) => const GroupManagePage()),
+                          );
+                          await _load();
+                        }),
                     _rowCard(
                         icon: Icons.visibility_off_outlined,
                         iconColor: cs.onSurfaceVariant,
@@ -1181,11 +1501,12 @@ class _CheckResult {
 
 class _SiteListPageState extends State<_SiteListPage> {
   final Map<int, _CheckResult> _results = {};
-  Map<String, ({bool pinned, bool enabled})> _prefs = {};
+  Map<String, ({bool pinned, bool enabled, String name, String remark})>
+      _prefs = {};
 
-  ({bool pinned, bool enabled}) _pref(Site site) =>
+  ({bool pinned, bool enabled, String name, String remark}) _pref(Site site) =>
       _prefs[Store.sitePrefKey(widget.sub.url, site)] ??
-      (pinned: false, enabled: true);
+      (pinned: false, enabled: true, name: '', remark: '');
 
   /// 显示顺序：置顶在前、禁用沉底，其余保持订阅原序。
   List<int> get _order {
@@ -1212,9 +1533,36 @@ class _SiteListPageState extends State<_SiteListPage> {
 
   Future<void> _togglePref(Site site, String action) async {
     final cur = _pref(site);
+    if (action == 'rename') {
+      final r = await showNameRemarkDialog(context,
+          name: cur.name.isEmpty ? site.name : cur.name,
+          remark: cur.remark);
+      if (r == null) return;
+      // 改回原名视为取消覆盖，存空。
+      final next = (
+        pinned: cur.pinned,
+        enabled: cur.enabled,
+        name: r.name == site.name ? '' : r.name,
+        remark: r.remark
+      );
+      final key = Store.sitePrefKey(widget.sub.url, site);
+      setState(() => _prefs = {..._prefs, key: next});
+      await Store.saveSitePref(key, next);
+      return;
+    }
     final next = action == 'pin'
-        ? (pinned: !cur.pinned, enabled: cur.enabled)
-        : (pinned: cur.pinned, enabled: !cur.enabled);
+        ? (
+            pinned: !cur.pinned,
+            enabled: cur.enabled,
+            name: cur.name,
+            remark: cur.remark
+          )
+        : (
+            pinned: cur.pinned,
+            enabled: !cur.enabled,
+            name: cur.name,
+            remark: cur.remark
+          );
     final key = Store.sitePrefKey(widget.sub.url, site);
     setState(() => _prefs = {..._prefs, key: next});
     await Store.saveSitePref(key, next);
@@ -1374,15 +1722,17 @@ class _SiteListPageState extends State<_SiteListPage> {
                         ? (r.ok ? Colors.green : Colors.red)
                         : (pref.enabled ? null : Colors.grey),
                   ),
-                  title: Text(site.name),
-                  subtitle: Text(r?.msg ??
-                      (!pref.enabled
-                          ? '已禁用'
-                          : (site.type == 7
-                          ? 'iDuanju 插件源'
-                          : (site.type == 3
-                              ? _spiderLabel(site)
-                              : 'CMS 源')))),
+                  title: Text(pref.name.isEmpty ? site.name : pref.name),
+                  subtitle: Text(withRemark(
+                      r?.msg ??
+                          (!pref.enabled
+                              ? '已禁用'
+                              : (site.type == 7
+                                  ? 'iDuanju 插件源'
+                                  : (site.type == 3
+                                      ? _spiderLabel(site)
+                                      : 'CMS 源'))),
+                      pref.remark)),
                   trailing: _checking && r == null && _inFlight.contains(i)
                       ? const SizedBox(
                           width: 20,
@@ -1392,6 +1742,8 @@ class _SiteListPageState extends State<_SiteListPage> {
                           icon: const Icon(Icons.more_vert),
                           onSelected: (v) => _togglePref(site, v),
                           itemBuilder: (_) => [
+                            const PopupMenuItem(
+                                value: 'rename', child: Text('改名 / 备注')),
                             PopupMenuItem(
                                 value: 'pin',
                                 child: Text(pref.pinned ? '取消置顶' : '置顶')),

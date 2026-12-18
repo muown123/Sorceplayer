@@ -93,6 +93,9 @@ class _PlayerPageState extends State<PlayerPage> {
 
   double _adsStrippedSec = 0; // 本次播放去掉的前置广告秒数（>0 显示提示）
   bool _downloading = false;
+  bool _seeking = false; // seek 后等缓冲，显示指示
+  Timer? _tapSeekTimer;
+  Duration? _tapSeekTarget;
 
   // 清晰度档位：[(标签, 地址)]，空表示单档/非 m3u8
   List<(String, String)> _qualities = [];
@@ -118,10 +121,15 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _init() async {
-    _skipIntro = await Store.loadSkipIntro();
-    _skipOutro = await Store.loadSkipOutro();
-    final defSpeed = await Store.loadDefaultSpeed();
-    _speed = defSpeed;
+    // 设置并行读，不串行挡起播
+    final vals = await Future.wait<dynamic>([
+      Store.loadSkipIntro(),
+      Store.loadSkipOutro(),
+      Store.loadDefaultSpeed(),
+    ]);
+    _skipIntro = vals[0] as int;
+    _skipOutro = vals[1] as int;
+    _speed = vals[2] as double;
     await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
     if (widget.record) {
       _saveTimer =
@@ -142,11 +150,14 @@ class _PlayerPageState extends State<PlayerPage> {
     VideoPlayerController? controller;
     try {
       var stripped = 0.0;
+      List<(String, String)> preparedQualities = const [];
       if (!url.startsWith('file://') && !bypassProxy) {
-        // m3u8 自动经本地代理去前置广告，失败回退直链
+        // m3u8 自动经本地代理去前置广告，失败回退直链；
+        // 档位顺带解析好，不再二次拉 master
         final prepared = await HlsProxy.prepare(url, headers);
         playUrl = prepared.url;
         stripped = prepared.strippedSeconds;
+        preparedQualities = prepared.qualities;
       }
       controller = url.startsWith('file://')
           ? VideoPlayerController.file(File(Uri.parse(url).toFilePath()))
@@ -158,6 +169,21 @@ class _PlayerPageState extends State<PlayerPage> {
       await c.initialize().timeout(const Duration(seconds: 30),
           onTimeout: () =>
               throw Exception('播放器初始化超时（30 秒），检查网络或换线路重试'));
+      // 首帧先上屏，再做续播 seek/播放，不等全部就绪才露面；
+      // 旧 controller 立刻释放解码器，避免双路并行抢资源
+      old?.removeListener(_onTick);
+      old?.dispose();
+      if (mounted) {
+        setState(() {
+          _video = c;
+          _url = url;
+          _headers = headers;
+          _adsStrippedSec = stripped;
+          _error = null;
+          _autoNextFired = false;
+          if (preparedQualities.isNotEmpty) _qualities = preparedQualities;
+        });
+      }
       var resumedAt = 0;
       final duration = c.value.duration.inSeconds;
       if (seekTo != null) {
@@ -190,15 +216,13 @@ class _PlayerPageState extends State<PlayerPage> {
         _error = null;
         _autoNextFired = false;
       });
-      old?.removeListener(_onTick);
-      old?.dispose();
       _save();
       if (resumedAt > 0 && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('已从 ${_fmt(resumedAt)} 继续播放')),
         );
       }
-      _loadQualities(url, headers);
+      if (preparedQualities.isEmpty) _loadQualities(url, headers);
     } catch (e) {
       controller?.dispose();
       // 代理地址初始化失败（多为 iOS ATS 拦 127.0.0.1）：自动用
@@ -230,8 +254,9 @@ class _PlayerPageState extends State<PlayerPage> {
         return;
       }
     }
+    if (_seeking && !v.value.isBuffering) _seeking = false;
     // 进度条刷新：控制栏可见或拖动中才重绘，省电
-    if (_showControls || _seekPreview != null) setState(() {});
+    if (_showControls || _seekPreview != null || _seeking) setState(() {});
   }
 
   Future<void> _playEpisode(int lineIdx, int epIdx) async {
@@ -341,6 +366,14 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_showControls) _armHideTimer();
   }
 
+  /// 统一 seek：标记缓冲中，位置到位/缓冲结束由 _onTick 清除。
+  void _seekTo(Duration target) {
+    final v = _video;
+    if (v == null) return;
+    setState(() => _seeking = true);
+    v.seekTo(target);
+  }
+
   void _hint(String text) {
     setState(() => _gestureHint = text);
   }
@@ -379,6 +412,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void dispose() {
     _saveTimer?.cancel();
     _hideTimer?.cancel();
+    _tapSeekTimer?.cancel();
     _save();
     _video?.removeListener(_onTick);
     _video?.dispose();
@@ -527,13 +561,22 @@ class _PlayerPageState extends State<PlayerPage> {
           onTap: _toggleControls,
           onDoubleTapDown: (d) {
             final x = d.localPosition.dx;
-            if (x < width / 3) {
-              final t = v.value.position - const Duration(seconds: 10);
-              v.seekTo(t < Duration.zero ? Duration.zero : t);
-              _hint('快退 10 秒');
-            } else if (x > width * 2 / 3) {
-              v.seekTo(v.value.position + const Duration(seconds: 10));
-              _hint('快进 10 秒');
+            if (x < width / 3 || x > width * 2 / 3) {
+              // 连点累积、停手 300ms 后只 seek 一次，避免连续 seek 堆积卡顿
+              final base = _tapSeekTarget ?? v.value.position;
+              var t = base +
+                  Duration(seconds: x < width / 3 ? -10 : 10);
+              if (t < Duration.zero) t = Duration.zero;
+              if (dur > Duration.zero && t > dur) t = dur;
+              _tapSeekTarget = t;
+              _hint('${_fmt(t.inSeconds)} / ${_fmt(dur.inSeconds)}');
+              _tapSeekTimer?.cancel();
+              _tapSeekTimer = Timer(const Duration(milliseconds: 300), () {
+                final target = _tapSeekTarget;
+                _tapSeekTarget = null;
+                if (target != null) _seekTo(target);
+                _clearHint();
+              });
             } else {
               v.value.isPlaying ? v.pause() : v.play();
               _hint(v.value.isPlaying ? '播放' : '暂停');
@@ -557,7 +600,7 @@ class _PlayerPageState extends State<PlayerPage> {
             _hint('${_fmt(target.inSeconds)} / ${_fmt(dur.inSeconds)}');
           },
           onHorizontalDragEnd: (_) {
-            if (_seekPreview != null) v.seekTo(_seekPreview!);
+            if (_seekPreview != null) _seekTo(_seekPreview!);
             setState(() => _seekPreview = null);
             _draggingSeek = false;
             _clearHint();
@@ -604,6 +647,33 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         if (_switching)
           const Center(child: CircularProgressIndicator()),
+        // seek/缓冲指示：转圈+文案，明确在加载而非卡死
+        if (!_switching && (_seeking || v.value.isBuffering))
+          Center(
+            child: IgnorePointer(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: Colors.white)),
+                    SizedBox(width: 10),
+                    Text('缓冲中…',
+                        style: TextStyle(color: Colors.white, fontSize: 14)),
+                  ],
+                ),
+              ),
+            ),
+          ),
         // 控制栏
         if (_showControls) ...[
           Positioned(
@@ -746,15 +816,20 @@ class _PlayerPageState extends State<PlayerPage> {
                           : (pos.inMilliseconds / dur.inMilliseconds)
                               .clamp(0.0, 1.0),
                       onChanged: (value) {
-                        setState(() => _seekPreview = Duration(
+                        // 拖动中只更新预览+时间气泡，松手才真正 seek
+                        final target = Duration(
                             milliseconds:
-                                (value * dur.inMilliseconds).round()));
+                                (value * dur.inMilliseconds).round());
+                        setState(() => _seekPreview = target);
+                        _hint(
+                            '${_fmt(target.inSeconds)} / ${_fmt(dur.inSeconds)}');
                       },
                       onChangeEnd: (value) {
-                        v.seekTo(Duration(
+                        _seekTo(Duration(
                             milliseconds:
                                 (value * dur.inMilliseconds).round()));
                         setState(() => _seekPreview = null);
+                        _clearHint();
                         _armHideTimer();
                       },
                     ),

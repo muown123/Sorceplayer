@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart';
+import 'package:file_picker/file_picker.dart' show FileType;
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
@@ -9,11 +9,15 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../services/file_pick.dart';
 import '../services/media_sources.dart';
 import '../services/tvbox.dart';
 import '../services/offline.dart';
+import '../services/zip_import.dart';
 import '../services/store.dart';
 import 'audiobook_page.dart';
+import 'group_picker.dart';
+import 'name_remark_dialog.dart';
 
 /// 音乐 / 漫画 / 小说页面：源管理（链接+文件）、浏览、搜索、
 /// 详情、漫画/小说阅读器、音乐播放器。排版仿映匣：
@@ -144,9 +148,9 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
   }
 
   // 文件导入：复制到 App 文档目录 media_sources/<kind>/
-  final result = await FilePicker.platform.pickFiles(
+  final result = await FilePick.pick(
     type: FileType.custom,
-    allowedExtensions: ['json', 'js', 'idjplugin', 'txt'],
+    allowedExtensions: ['json', 'js', 'idjplugin', 'txt', 'zip'],
     withData: true,
   );
   final f = result?.files.single;
@@ -159,6 +163,44 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     final bytes = f.bytes ??
         (f.path != null ? await File(f.path!).readAsBytes() : null);
     if (bytes == null) throw Exception('无法读取所选文件');
+    if (ZipImport.isZip(bytes) || f.name.toLowerCase().endsWith('.zip')) {
+      final zip = await ZipImport.extract(bytes, f.name);
+      if (!context.mounted) return false;
+      if (zip.format == 'ctts') {
+        final group = await pickGroup(context);
+        if (group == null || !context.mounted) return false;
+        final entry = MediaSourceEntry(
+          kind: MediaKind.novel,
+          name: zip.name,
+          origin: Uri.directory(zip.dir).toString(),
+          format: 'ctts',
+          addedAtMs: DateTime.now().millisecondsSinceEpoch,
+          version: zip.version,
+          group: group,
+        );
+        final entries = await MediaSources.load(MediaKind.novel);
+        final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
+        if (oldIdx >= 0) {
+          final old = entries.removeAt(oldIdx);
+          entries.add(entry.copyWith(
+              group: old.group,
+              remark: old.remark,
+              name: old.userNamed ? old.name : entry.name,
+              userNamed: old.userNamed));
+        } else {
+          entries.add(entry);
+        }
+        await MediaSources.save(MediaKind.novel, entries);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text('已导入听书插件「${zip.name}」，到「听书」页使用')));
+        return true;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(zip.format == 'cat'
+              ? '这是猫源（Node 服务端 bundle），请到点播源「导入文件」添加，引擎待接入'
+              : 'zip 里没有可识别的${kind.label}源')));
+      return false;
+    }
     origin = Uri.file(dest.path).toString();
     if (!context.mounted) return false;
     // 先识别/问覆盖再写文件，取消时不破坏旧文件。
@@ -197,6 +239,7 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
       'venera' || 'venera-repo' => MediaKind.comic,
       'legado' => MediaKind.novel,
       'lx' => MediaKind.music,
+      'ctts' => MediaKind.novel,
       _ => kind,
     };
     if (expect != kind) {
@@ -209,14 +252,32 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     final entries = await MediaSources.load(kind);
     final idx = entries.indexWhere((e) => e.origin == origin);
     final version = TvBox.parseVersion(text) ?? '';
-    final entry = MediaSourceEntry(
+    var group = idx >= 0 ? entries[idx].group : '';
+    if (idx < 0) {
+      if (!context.mounted) return false;
+      final picked = await pickGroup(context);
+      if (picked == null) return false;
+      group = picked;
+    }
+    var entry = MediaSourceEntry(
       kind: kind,
       name: name,
       origin: origin,
       format: format,
       addedAtMs: DateTime.now().millisecondsSinceEpoch,
       version: version,
+      group: group,
+      userNamed: manualName.isNotEmpty,
     );
+    if (idx >= 0) {
+      // 覆盖更新保留用户改的名/备注/分组，自动名不覆盖 userNamed。
+      final old = entries[idx];
+      entry = entry.copyWith(
+          group: old.group,
+          remark: old.remark,
+          name: old.userNamed && manualName.isEmpty ? old.name : entry.name,
+          userNamed: old.userNamed || entry.userNamed);
+    }
     var updated = false;
     if (idx >= 0) {
       if (!context.mounted) return false;
@@ -288,33 +349,14 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
   }
 
   Future<void> _rename(int i) async {
-    final ctl = TextEditingController(text: _entries[i].name);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('改名'),
-        content: TextField(
-          controller: ctl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '名称'),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('保存')),
-        ],
-      ),
-    );
-    final name = ctl.text.trim();
-    if (ok != true || name.isEmpty || name == _entries[i].name) return;
-    _entries[i] = _entries[i].copyWith(name: name);
+    final r = await showNameRemarkDialog(context,
+        name: _entries[i].name, remark: _entries[i].remark);
+    if (r == null) return;
+    _entries[i] = _entries[i]
+        .copyWith(name: r.name, remark: r.remark, userNamed: true);
     await MediaSources.save(widget.kind, _entries);
     await _load();
   }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -343,8 +385,9 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                             ? Icons.insert_drive_file_outlined
                             : Icons.link),
                         title: Text(e.name),
-                        subtitle: Text(
-                            '${MediaSources.formatLabel(e.format)}${e.version.isEmpty ? '' : ' · v${e.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}'),
+                        subtitle: Text(withRemark(
+                            '${MediaSources.formatLabel(e.format)}${e.version.isEmpty ? '' : ' · v${e.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}',
+                            e.remark)),
                         onLongPress: () async {
                           await Clipboard.setData(
                               ClipboardData(text: e.origin));
@@ -395,7 +438,7 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                           },
                           itemBuilder: (ctx) => [
                             const PopupMenuItem(
-                                value: 'rename', child: Text('改名')),
+                                value: 'rename', child: Text('改名 / 备注')),
                             const PopupMenuItem(
                                 value: 'copy', child: Text('复制链接')),
                             const PopupMenuItem(
@@ -425,11 +468,16 @@ class MediaHomePage extends StatefulWidget {
   /// 听书流程：选书进详情后章节点开进朗读/音频播放。
   final bool audiobook;
   final MediaPlugin? initialPlugin;
+
+  /// 从点播源页点某个源条目进来时带上，默认选中该条目展开的第一个插件
+  /// （仓库/订阅展开多个时定位到被点的那个源，不总是列表第一个）。
+  final MediaSourceEntry? initialEntry;
   const MediaHomePage(
       {super.key,
       required this.kind,
       this.audiobook = false,
-      this.initialPlugin});
+      this.initialPlugin,
+      this.initialEntry});
 
   @override
   State<MediaHomePage> createState() => _MediaHomePageState();
@@ -447,6 +495,9 @@ class _MediaHomePageState extends State<MediaHomePage> {
   List<Map<String, dynamic>> _favs = [];
   bool _loading = true;
   String? _error;
+
+  /// 加载步骤（崩溃/卡死时页面能看出卡在哪一步）。
+  String _step = '';
   final _searchCtl = TextEditingController();
 
   MediaKind get kind => widget.kind;
@@ -468,6 +519,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
     setState(() {
       _loading = true;
       _error = null;
+      _step = '读取源列表…';
     });
     try {
       _entries = await MediaSources.load(kind);
@@ -477,19 +529,34 @@ class _MediaHomePageState extends State<MediaHomePage> {
       _favs =
           (await _loadMediaFavs()).where((e) => e['kind'] == kind.name).toList();
       _plugins = [];
+      final pluginOrigins = <String>[];
       for (final e in _entries) {
+        if (mounted) setState(() => _step = '展开源：${e.name}…');
         try {
-          _plugins.addAll(await MediaSources.expand(e));
+          final expanded = await MediaSources.expand(e);
+          _plugins.addAll(expanded);
+          pluginOrigins.addAll(List.filled(expanded.length, e.origin));
         } catch (_) {}
       }
       if (_plugin == null ||
           !_plugins.any((p) => p.manifestUrl == _plugin!.manifestUrl)) {
-        final preferred = _plugins
-            .where((p) => p.manifestUrl == widget.initialPlugin?.manifestUrl)
-            .toList();
-        _plugin = preferred.isNotEmpty
-            ? preferred.first
-            : (_plugins.isEmpty ? null : _plugins.first);
+        MediaPlugin? preferred;
+        for (final p in _plugins) {
+          if (p.manifestUrl == widget.initialPlugin?.manifestUrl) {
+            preferred = p;
+            break;
+          }
+        }
+        if (preferred == null && widget.initialEntry != null) {
+          for (var i = 0; i < _plugins.length; i++) {
+            if (pluginOrigins[i] == widget.initialEntry!.origin) {
+              preferred = _plugins[i];
+              break;
+            }
+          }
+        }
+        _plugin =
+            preferred ?? (_plugins.isEmpty ? null : _plugins.first);
       }
       if (_plugin != null) await _loadBrowse();
     } catch (e) {
@@ -503,12 +570,16 @@ class _MediaHomePageState extends State<MediaHomePage> {
     if (plugin == null) return;
     final media = IdjMedia(plugin);
     if (_isMusic) {
-      // 音乐默认榜单，失败不报错（源后端不稳定），等用户搜索。
+      // 音乐默认榜单；失败显示原因（不再静默，用户能看出卡在哪），
+      // 仍可搜索。展开/加载全程有桥层超时兜底，不闪退。
+      if (mounted) setState(() => _step = '加载榜单：${plugin.name}…');
       try {
         final charts = await media.charts();
         _tracks = charts.isEmpty ? [] : charts.first.tracks;
-      } catch (_) {
+        if (_tracks.isEmpty) _error = '榜单为空，可直接搜索歌曲';
+      } catch (e) {
         _tracks = [];
+        _error = '榜单加载失败：$e（可直接搜索，或切换源）';
       }
       return;
     }
@@ -718,7 +789,16 @@ class _MediaHomePageState extends State<MediaHomePage> {
         ],
       ),
       body: _loading
-          ? const Center(child: CircularProgressIndicator())
+          ? Center(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                const CircularProgressIndicator(),
+                if (_step.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Text(_step,
+                      style: Theme.of(context).textTheme.bodySmall),
+                ],
+              ]),
+            )
           : RefreshIndicator(
               onRefresh: _loadAll,
               child: ListView(

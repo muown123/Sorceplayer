@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -22,6 +24,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int _skipIntro = 0;
   int _skipOutro = 0;
   bool _clearing = false;
+  bool _checking = false;
 
   @override
   void initState() {
@@ -50,13 +53,15 @@ class _SettingsPageState extends State<SettingsPage> {
       String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
   static const _actionsUrl =
       'https://github.com/muown123/muown-player/actions';
+  static const _versionJsonUrl =
+      'https://tanghulu-sources.pages.dev/sorce-version.json';
 
-  /// 检测版本：打开 GitHub 仓库 Actions 页下载最新构建产物。
-  Future<void> _checkVersion() async {
-    final uri = Uri.parse(_actionsUrl);
+  /// 打开外部链接；失败弹对话框给复制兜底。
+  Future<void> _openUrl(String url) async {
     var ok = false;
     try {
-      ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      ok = await launchUrl(Uri.parse(url),
+          mode: LaunchMode.externalApplication);
     } catch (_) {
       ok = false;
     }
@@ -65,16 +70,15 @@ class _SettingsPageState extends State<SettingsPage> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('打开下载页失败'),
-          content: const Text('请复制链接到浏览器打开，选最新一次成功构建，'
-              '下载对应平台产物：\n$_actionsUrl'),
+          content: Text('请复制链接到浏览器打开，选最新一次成功构建，'
+              '下载对应平台产物：\n$url'),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: const Text('取消')),
             FilledButton(
               onPressed: () async {
-                await Clipboard.setData(
-                    const ClipboardData(text: _actionsUrl));
+                await Clipboard.setData(ClipboardData(text: url));
                 if (ctx.mounted) Navigator.pop(ctx);
                 _toast('链接已复制');
               },
@@ -83,6 +87,100 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
         ),
       );
+    }
+  }
+
+  /// 版本号按段比较：返回 >0 表示 a 比 b 新。
+  static int _compareVersion(String a, String b) {
+    List<int> parts(String v) => v
+        .replaceFirst(RegExp(r'^[vV]'), '')
+        .split(RegExp(r'[^0-9]+'))
+        .where((e) => e.isNotEmpty)
+        .map((e) => int.tryParse(e) ?? 0)
+        .toList();
+    final pa = parts(a);
+    final pb = parts(b);
+    final n = pa.length > pb.length ? pa.length : pb.length;
+    for (var i = 0; i < n; i++) {
+      final x = i < pa.length ? pa[i] : 0;
+      final y = i < pb.length ? pb[i] : 0;
+      if (x != y) return x.compareTo(y);
+    }
+    return 0;
+  }
+
+  /// 检测版本：先查版本 JSON，有新版再进 GitHub 最新构建页下载。
+  Future<void> _checkVersion() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    try {
+      final uri = Uri.parse(
+          '$_versionJsonUrl?t=${DateTime.now().millisecondsSinceEpoch}');
+      final resp = await http.get(uri, headers: {
+        'Cache-Control': 'no-cache',
+      }).timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) {
+        throw Exception('HTTP ${resp.statusCode}');
+      }
+      final data = jsonDecode(utf8.decode(resp.bodyBytes));
+      if (data is! Map) throw Exception('版本信息格式不对');
+      final latest = '${data['version'] ?? ''}'.trim();
+      final url = '${data['url'] ?? ''}'.trim();
+      if (latest.isEmpty) throw Exception('版本信息缺少版本号');
+      // build 字段优先（与 1.0.<run> 的末段同口径），没有再比版本号。
+      final latestBuild = data['build'] is num
+          ? (data['build'] as num).toInt()
+          : int.tryParse('${data['build'] ?? ''}');
+      final currentBuild =
+          int.tryParse(_appVersion.split('.').last) ?? 0;
+      final hasNew = latestBuild != null
+          ? latestBuild > currentBuild
+          : _compareVersion(latest, _appVersion) > 0;
+      if (!mounted) return;
+      if (!hasNew) {
+        _toast('已是最新版 v$_appVersion');
+        return;
+      }
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('发现新版'),
+          content: Text('发现新版 v$latest，当前 v$_appVersion。'
+              '去 GitHub 最新构建页下载对应平台产物？'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('稍后再说')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('去下载')),
+          ],
+        ),
+      );
+      if (go == true) {
+        await _openUrl(url.isNotEmpty ? url : _actionsUrl);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('检测版本失败'),
+          content: Text('没能获取最新版本信息（$e）。'
+              '可以直接打开 GitHub 构建页查看最新包。'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('打开 GitHub')),
+          ],
+        ),
+      );
+      if (go == true) await _openUrl(_actionsUrl);
+    } finally {
+      if (mounted) setState(() => _checking = false);
     }
   }
 
@@ -255,10 +353,16 @@ class _SettingsPageState extends State<SettingsPage> {
             child: ListTile(
               leading: const Icon(Icons.system_update_outlined),
               title: const Text('检测版本'),
-              subtitle: const Text(
-                  '当前版本 v$_appVersion · 点开后选最新一次成功构建，下载对应平台产物'),
-              trailing: const Icon(Icons.open_in_new),
-              onTap: _checkVersion,
+              subtitle: Text(_checking
+                  ? '当前版本 v$_appVersion · 正在检测…'
+                  : '当前版本 v$_appVersion · 点击检测是否有新版'),
+              trailing: _checking
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.open_in_new),
+              onTap: _checking ? null : _checkVersion,
             ),
           ),
         ],
