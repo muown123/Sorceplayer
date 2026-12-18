@@ -112,6 +112,17 @@ class SorceApp extends StatelessWidget {
         theme: _theme(Brightness.light),
         darkTheme: _theme(Brightness.dark),
         themeMode: mode,
+        // iPad/大字体：字号缩放钳制，避免网格标题溢出
+        builder: (ctx, child) {
+          final mq = MediaQuery.of(ctx);
+          return MediaQuery(
+            data: mq.copyWith(
+              textScaler: mq.textScaler.clamp(
+                  minScaleFactor: 0.9, maxScaleFactor: 1.3),
+            ),
+            child: child ?? const SizedBox.shrink(),
+          );
+        },
         home: const ShellPage(),
       ),
     );
