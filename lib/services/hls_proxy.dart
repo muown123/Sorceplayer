@@ -293,6 +293,7 @@ class HlsProxy {
       await _ensureStarted();
       final result = await _fetchAndStrip(url, headers);
       var stripped = result.strippedSeconds;
+      var probeFailed = false;
       var qualities = empty;
       if (result.text.contains('#EXT-X-STREAM-INF')) {
         qualities = _parseQualities(result.text);
@@ -303,7 +304,11 @@ class HlsProxy {
             try {
               final sub = await _fetchAndStrip(variant, headers);
               stripped = sub.strippedSeconds;
-            } catch (_) {}
+            } catch (_) {
+              // 探测失败不等于没广告：结果不进缓存，播放时重试探测，
+              // 免得详情页预解析一次超时就 2 分钟内直连播广告
+              probeFailed = true;
+            }
           }
         }
       }
@@ -313,8 +318,12 @@ class HlsProxy {
       final out = stripped <= 0
           ? (url: url, strippedSeconds: 0.0, qualities: qualities)
           : (url: _wrap(url, headers), strippedSeconds: stripped, qualities: qualities);
-      if (_prepareCache.length >= 20) _prepareCache.remove(_prepareCache.keys.first);
-      _prepareCache[url] = (result: out, expiryMs: now + 120000);
+      if (!probeFailed) {
+        if (_prepareCache.length >= 20) {
+          _prepareCache.remove(_prepareCache.keys.first);
+        }
+        _prepareCache[url] = (result: out, expiryMs: now + 120000);
+      }
       return out;
     } catch (_) {
       return (url: url, strippedSeconds: 0.0, qualities: empty);

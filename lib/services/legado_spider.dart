@@ -5,6 +5,8 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 
+import 'plugin_guard.dart';
+
 /// Legado（阅读）小说书源引擎（纯 Dart，规则子集）。
 ///
 /// 支持：Default/JSOUP 规则（class./id./tag./.类/#id、@链、索引、
@@ -15,20 +17,103 @@ import 'package:http/http.dart' as http;
 /// 不支持：XPath、@js/<js>、AllInOne 正则切块——命中明确抛错。
 class LegadoSpider {
   final Map<String, dynamic> source;
-  LegadoSpider(this.source);
+  LegadoSpider(Map<String, dynamic> raw) : source = _normalize(raw);
+
+  /// 旧版阅读/MyBookshelf 扁平字段（ruleSearchUrl/ruleFindUrl/
+  /// ruleBookContent 等，ctmh 漫画包即此格式）归一化为新版嵌套规则；
+  /// 新版格式原样返回。@js/<js> 尾巴与 @Header:{...} 后缀剥掉
+  /// （JS 规则不支持，剥掉后至少主规则能跑；Referer 默认带源站）。
+  static Map<String, dynamic> _normalize(Map<String, dynamic> raw) {
+    final flat = raw['ruleSearchUrl'] != null ||
+        raw['ruleFindUrl'] != null ||
+        raw['ruleBookContent'] != null;
+    if (!flat) return raw;
+    final src = Map<String, dynamic>.from(raw);
+    String r(String key) => _cleanRule('${raw[key] ?? ''}');
+    String tpl(String key) => r(key)
+        .replaceAll('searchKey', '{{key}}')
+        .replaceAll('searchPage', '{{page}}');
+    src['searchUrl'] = tpl('ruleSearchUrl');
+    src['exploreUrl'] = tpl('ruleFindUrl');
+    final search = {
+      'bookList': r('ruleSearchList'),
+      'name': r('ruleSearchName'),
+      'author': r('ruleSearchAuthor'),
+      'kind': r('ruleSearchKind'),
+      'lastChapter': r('ruleSearchLastChapter'),
+      'coverUrl': r('ruleSearchCoverUrl'),
+      'bookUrl': r('ruleSearchNoteUrl'),
+    };
+    src['ruleSearch'] = search;
+    src['ruleExplore'] = search;
+    src['ruleBookInfo'] = {
+      'name': r('ruleBookName'),
+      'author': r('ruleBookAuthor'),
+      'kind': r('ruleBookKind'),
+      'lastChapter': r('ruleBookLastChapter'),
+      'intro': r('ruleIntroduce'),
+      'coverUrl': r('ruleCoverUrl'),
+      'tocUrl': '',
+    };
+    src['ruleToc'] = {
+      'chapterList': r('ruleChapterList'),
+      'chapterName': r('ruleChapterName').isEmpty ? 'text' : r('ruleChapterName'),
+      'chapterUrl':
+          r('ruleContentUrl').isEmpty ? 'href' : r('ruleContentUrl'),
+      'nextTocUrl': r('ruleChapterUrlNext'),
+    };
+    src['ruleContent'] = {
+      'content': r('ruleBookContent'),
+      'nextContentUrl': r('ruleContentUrlNext'),
+      'replaceRegex': '',
+    };
+    final ua = '${raw['httpUserAgent'] ?? ''}'.trim();
+    if (ua.isNotEmpty && raw['header'] == null) {
+      src['header'] = {'User-Agent': ua};
+    }
+    return src;
+  }
+
+  static String _cleanRule(String rule) {
+    var out = rule.trim();
+    // <js>...</js> 整段去掉
+    out = out.replaceAll(RegExp(r'<js>[\s\S]*?</js>'), '').trim();
+    // 行尾 @js: 之后是 JS 代码，截掉
+    final jsIdx = out.indexOf('@js:');
+    if (jsIdx >= 0) out = out.substring(0, jsIdx).trim();
+    // @Header:{...} 后缀（可带引号/嵌套一层）
+    out = out.replaceAll(RegExp(r'@Header:\{[^}]*\}'), '').trim();
+    // 尾部悬空组合符
+    out = out.replaceAll(RegExp(r'(\|\||&&|%%|\|)\s*$'), '').trim();
+    return out;
+  }
 
   static final Map<String, Map<String, dynamic>> _cache = {};
   static void seedSource(String id, Map<String, dynamic> source) =>
       _cache[id] = source;
   static Map<String, dynamic>? cached(String id) => _cache[id];
+  static void clearCache() => _cache.clear();
 
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
 
   String get _base => '${source['bookSourceUrl'] ?? ''}';
 
-  /// 有声书源（bookSourceType=1）：正文规则提取的是音频地址。
-  bool get isAudio => (source['bookSourceType'] as num?)?.toInt() == 1;
+  /// 有声书源（bookSourceType=1/听书/音频）：正文规则提取的是音频地址。
+  bool get isAudio {
+    final t = source['bookSourceType'];
+    if (t is num) return t.toInt() == 1;
+    final s = '$t';
+    return s.contains('听书') || s.contains('音频') || s.contains('有声');
+  }
+
+  /// 漫画源（bookSourceType=2/漫画/图片）：正文规则提取图片列表。
+  bool get isComic {
+    final t = source['bookSourceType'];
+    if (t is num) return t.toInt() == 2;
+    final s = '$t';
+    return s.contains('漫画') || s.contains('图片');
+  }
 
   Map<String, String> get _sourceHeaders {
     final headers = <String, String>{
@@ -64,6 +149,8 @@ class LegadoSpider {
         return _detail('${args['id'] ?? ''}');
       case 'content':
         return _content('${args['chapterId'] ?? ''}');
+      case 'pages':
+        return _pages('${args['chapterId'] ?? ''}');
       default:
         throw Exception('Legado 不支持的方法 $method');
     }
@@ -138,7 +225,7 @@ class LegadoSpider {
       _Page page, Map<String, dynamic> rule) {
     final listRule = '${rule['bookList'] ?? ''}';
     if (listRule.isEmpty) return [];
-    final elements = _RuleEngine.getElements(page.root, listRule);
+    final elements = _RuleEngine.getElementsDynamic(page.root, listRule);
     final items = <Map<String, dynamic>>[];
     for (final el in elements) {
       String field(String key) {
@@ -186,9 +273,24 @@ class LegadoSpider {
     for (var i = 0; i < 20; i++) {
       final listRule = '${toc['chapterList'] ?? ''}';
       if (listRule.isEmpty) break;
-      for (final el in _RuleEngine.getElements(current.root, listRule)) {
+      for (final el in _RuleEngine.getElementsDynamic(current.root, listRule)) {
         final nameRule = '${toc['chapterName'] ?? 'text'}';
         final urlRule = '${toc['chapterUrl'] ?? 'href'}';
+        // 旧版规则 chapterList 选中的是章节容器（一组 a），
+        // 展开容器内每个链接为一章。
+        if (el is dom.Element && urlRule.startsWith('a@')) {
+          final anchors = el.querySelectorAll('a[href]');
+          if (anchors.length > 1) {
+            for (final a in anchors) {
+              final name = a.text.replaceAll(RegExp(r'\s+'), ' ').trim();
+              final href = a.attributes['href'] ?? '';
+              if (name.isEmpty || href.isEmpty) continue;
+              final url = _abs(current.url, href);
+              if (seen.add(url)) chapters.add({'id': url, 'name': name});
+            }
+            continue;
+          }
+        }
         final name = _RuleEngine.getString(el, nameRule, current.url).trim();
         var url = _RuleEngine.getString(el, urlRule, current.url)
             .split('\n')
@@ -263,6 +365,74 @@ class LegadoSpider {
       'images': [
         for (final u in images) {'url': u}
       ],
+    };
+  }
+
+  /// 漫画章节图片：ruleBookContent 提取图片地址列表，
+  /// nextContentUrl 简单规则时跟随分页（@js 分页已在归一化剥掉）。
+  Future<Map<String, dynamic>> _pages(String chapterUrl) async {
+    final rule = _rule('ruleContent');
+    final contentRule = '${rule['content'] ?? ''}';
+    if (contentRule.isEmpty) throw Exception('该漫画源没有图片规则');
+    final images = <String>[];
+    final seen = <String>{};
+    final visited = <String>{};
+    var url = chapterUrl;
+    for (var i = 0; i < 20; i++) {
+      if (!visited.add(url)) break;
+      final page = await _fetchTemplate(url);
+      var values = _RuleEngine.getStringList(page.root, contentRule, page.url);
+      // 规则结果可能是整段 HTML：从中抽 img src
+      if (values.length == 1 && values.first.contains('<img')) {
+        values = [
+          for (final m in RegExp(r"""<(?:img|amp-img)[^>]+(?:data-src|src)=["']([^"']+)["']""")
+              .allMatches(values.first))
+            m.group(1)!
+        ];
+      }
+      for (final v in values) {
+        for (final part in v.split(RegExp(r'[\n,;]'))) {
+          final u = part.trim();
+          if (u.isEmpty || u.contains(' ')) continue;
+          final abs = _abs(page.url, u);
+          if (abs.startsWith('http') && seen.add(abs)) images.add(abs);
+        }
+      }
+      final nextRule = '${rule['nextContentUrl'] ?? ''}';
+      if (nextRule.isEmpty) break;
+      String next;
+      try {
+        next = _RuleEngine.getString(page.root, nextRule, page.url)
+            .split('\n')
+            .first
+            .trim();
+      } catch (_) {
+        break;
+      }
+      if (next.isEmpty) break;
+      final nextAbs = _abs(page.url, next);
+      if (nextAbs == url) break;
+      url = nextAbs;
+    }
+    if (images.isEmpty) {
+      // 规则未命中兜底：整页抽 amp-img/img 的 src/data-src
+      // （包子漫画已从 data-src 改 src，旧规则抽不到）。
+      try {
+        final page = await _fetchTemplate(chapterUrl);
+        for (final m in RegExp(
+                r'''<(?:amp-img|img)[^>]+(?:data-src|src)=["']([^"']+)["']''')
+            .allMatches(_pageHtml(page))) {
+          final abs = _abs(page.url, m.group(1)!);
+          if (abs.startsWith('http') && seen.add(abs)) images.add(abs);
+        }
+      } catch (_) {}
+    }
+    if (images.isEmpty) throw Exception('这一话没有图片（规则未命中）');
+    return {
+      'images': [
+        for (final u in images) {'url': u}
+      ],
+      'headers': _sourceHeaders,
     };
   }
 
@@ -396,20 +566,59 @@ class LegadoSpider {
       (options['headers'] as Map)
           .forEach((k, v) => headers['$k'] = '$v');
     }
-    http.Response resp;
+    final body = method == 'POST'
+        ? fill('${options['body'] ?? ''}', encodeKey: true)
+        : '';
     if (method == 'POST') {
-      final bodyTpl = '${options['body'] ?? ''}';
-      final body = fill(bodyTpl, encodeKey: true);
       headers.putIfAbsent(
           'Content-Type', () => 'application/x-www-form-urlencoded');
-      resp = await http
-          .post(Uri.parse(url),
-              headers: headers, body: _encodeBytes(body, charset))
-          .timeout(const Duration(seconds: 25));
-    } else {
-      resp = await http
-          .get(Uri.parse(url), headers: headers)
-          .timeout(const Duration(seconds: 25));
+    }
+    Future<http.Response> send() async {
+      final uri = Uri.parse(url);
+      final saved = await PluginGuard.cookieFor(uri.host);
+      final h = Map<String, String>.from(headers);
+      if (saved.isNotEmpty) {
+        final existing = h.entries
+            .where((e) => e.key.toLowerCase() == 'cookie')
+            .map((e) => e.value)
+            .firstOrNull;
+        h.removeWhere((k, _) => k.toLowerCase() == 'cookie');
+        h['Cookie'] = PluginGuard.mergeCookie(existing ?? '', saved);
+      }
+      return method == 'POST'
+          ? http
+              .post(uri, headers: h, body: _encodeBytes(body, charset))
+              .timeout(const Duration(seconds: 25))
+          : http.get(uri, headers: h).timeout(const Duration(seconds: 25));
+    }
+
+    var resp = await send();
+    // 真人验证：403/验证码/Cloudflare 特征时弹 WebView，拿到
+    // cookie 后重试一次，而不是直接报错空白。
+    if (PluginGuard.isChallenge(
+        status: resp.statusCode,
+        headers: resp.headers,
+        bodyText: utf8.decode(resp.bodyBytes, allowMalformed: true))) {
+      final solved = await PluginGuard.solveChallenge(
+        ctx: PluginGuardContext(
+            key: '${source['bookSourceUrl'] ?? url}',
+            name: '${source['bookSourceName'] ?? '书源'}'),
+        url: url,
+        method: method,
+        headers: headers,
+        body: body,
+      );
+      if (solved?.fetched != null &&
+          !PluginGuard.isChallenge(
+              status: solved!.fetched!.status,
+              headers: solved.fetched!.headers,
+              bodyText: utf8.decode(solved.fetched!.bytes,
+                  allowMalformed: true))) {
+        final f = solved.fetched!;
+        resp = http.Response.bytes(f.bytes, f.status, headers: f.headers);
+      } else if (solved != null && solved.cookie.isNotEmpty) {
+        resp = await send();
+      }
     }
     if (resp.statusCode >= 400) {
       throw Exception('HTTP ${resp.statusCode} $url');
@@ -507,6 +716,7 @@ class _RuleEngine {
       final lists = [for (final p in parts) getStringList(ctx, p, baseUrl, depth + 1)];
       switch (op) {
         case '||':
+        case '|':
           for (final l in lists) {
             if (l.any((s) => s.trim().isNotEmpty)) return l;
           }
@@ -561,7 +771,7 @@ class _RuleEngine {
   }
 
   static (String, List<String>)? _splitCombo(String r) {
-    for (final op in ['&&', '||', '%%']) {
+    for (final op in ['&&', '||', '%%', '|']) {
       if (!r.contains(op)) continue;
       final parts = <String>[];
       var depth = 0;
@@ -641,7 +851,7 @@ class _RuleEngine {
     if (combo != null) {
       final (op, parts) = combo;
       final lists = [for (final p in parts) getElements(ctx, p, depth + 1)];
-      if (op == '||') {
+      if (op == '||' || op == '|') {
         for (final l in lists) {
           if (l.isNotEmpty) return l;
         }
@@ -674,6 +884,46 @@ class _RuleEngine {
       if (elements.isEmpty) break;
     }
     return elements;
+  }
+
+  /// 列表元素（HTML 元素或 JSON 值）：API 类源的 bookList/
+  /// chapterList 是 JSONPath（$.data.list / data.chapters /
+  /// -$.data.chapters.*.*.*，'-' 前缀表示倒序）。
+  static List<dynamic> getElementsDynamic(dynamic ctx, String rule) {
+    var r = rule.trim();
+    var reverse = false;
+    if (r.startsWith('-')) {
+      reverse = true;
+      r = r.substring(1).trim();
+    }
+    final isJsonRule = ctx is! dom.Element && ctx is! dom.Document ||
+        r.startsWith(r'$') ||
+        r.startsWith('*.') ||
+        r.toLowerCase().startsWith('@json:');
+    List<dynamic> out;
+    if (isJsonRule) {
+      final combo = _splitCombo(r);
+      if (combo != null && (combo.$1 == '||' || combo.$1 == '|')) {
+        out = [];
+        for (final part in combo.$2) {
+          out = getElementsDynamic(ctx, part);
+          if (out.isNotEmpty) break;
+        }
+      } else {
+        var path = r;
+        if (path.toLowerCase().startsWith('@json:')) {
+          path = path.substring(6).trim();
+        }
+        out = _jsonPath(ctx, path);
+        // 结果是单个列表时摊平（$.data.list 指向数组）
+        if (out.length == 1 && out.first is List) {
+          out = List<dynamic>.from(out.first as List);
+        }
+      }
+    } else {
+      out = getElements(ctx, r);
+    }
+    return reverse ? out.reversed.toList() : out;
   }
 
   static dom.Element _asElement(dynamic ctx) {
@@ -885,6 +1135,7 @@ class _RuleEngine {
   static List<dynamic> _jsonPath(dynamic ctx, String path) {
     var p = path.trim();
     if (p == r'$') return [ctx];
+    if (p.startsWith('*.')) p = '\$${p.substring(1)}';
     if (!p.startsWith(r'$')) p = '\$.$p';
     var current = <dynamic>[ctx];
     var i = 1;

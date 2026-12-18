@@ -1,5 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show GZipCodec;
+import 'dart:io' show GZipCodec, ZLibCodec;
 import 'dart:math' show Random;
 import 'dart:typed_data' show Uint8List;
 
@@ -12,6 +13,8 @@ import 'package:http/http.dart' as http;
 import 'package:pointycastle/export.dart' as pc;
 
 import 'crypto_host.dart';
+import 'plugin_guard.dart';
+import 'source_config.dart';
 
 /// JS 插件重放桥（replay bridge）v2 —— 修 Build #11 真机闪退。
 ///
@@ -76,20 +79,49 @@ class JsBridge {
     bool freshRuntimePerRound = false,
     int maxRounds = _maxRounds,
     Duration timeout = const Duration(seconds: 90),
+    PluginGuardContext? guard,
   }) {
-    final run = _queue
-        .then((_) => _callInner(
+    final run = _withGuardTimeout(
+        _queue.then((_) => _callInner(
             bootstrap: bootstrap,
             pluginCode: pluginCode,
             method: method,
             args: args,
             freshRuntimePerRound: freshRuntimePerRound,
-            maxRounds: maxRounds))
-        .timeout(timeout,
-            onTimeout: () =>
-                throw Exception('插件执行超时（${timeout.inSeconds} 秒）'));
+            maxRounds: maxRounds,
+            guard: guard)),
+        timeout);
     _queue = run.then((_) {}, onError: (_) {});
     return run;
+  }
+
+  /// 超时计时在等用户操作（新域名弹窗/真人验证页）时暂停：
+  /// 否则用户验证到一半插件先报执行超时。
+  Future<dynamic> _withGuardTimeout(
+      Future<dynamic> future, Duration timeout) {
+    final completer = Completer<dynamic>();
+    var deadline = DateTime.now().add(timeout);
+    final timer = Timer.periodic(const Duration(milliseconds: 500), (t) {
+      if (completer.isCompleted) {
+        t.cancel();
+        return;
+      }
+      if (PluginGuard.isInteracting) {
+        deadline = DateTime.now().add(timeout);
+      } else if (DateTime.now().isAfter(deadline)) {
+        t.cancel();
+        completer.completeError(
+            Exception('插件执行超时（${timeout.inSeconds} 秒）'));
+      }
+    });
+    future.then((v) {
+      timer.cancel();
+      if (!completer.isCompleted) completer.complete(v);
+    }, onError: (Object e, StackTrace st) {
+      timer.cancel();
+      if (!completer.isCompleted) completer.completeError(e, st);
+    });
+    return completer.future;
   }
 
   Future<dynamic> _callInner({
@@ -102,6 +134,7 @@ class JsBridge {
     // 源码可避免（runtime 本身复用，见 _keptRuntime）。
     bool freshRuntimePerRound = false,
     int maxRounds = _maxRounds,
+    PluginGuardContext? guard,
   }) async {
     final snapshot = Map<String, dynamic>.from(_storage);
     final cache = <dynamic>[];
@@ -362,7 +395,7 @@ try {
 
           if (data['need'] != null) {
             final need = data['need'] as Map<String, dynamic>;
-            final value = await _fulfill(need['kind'] as String, need['args']);
+            final value = await _fulfill(need['kind'] as String, need['args'], guard);
             final encoded = jsonEncode(value);
             cacheBytes += encoded.length;
             if (cacheBytes > _maxCacheBytes) {
@@ -395,10 +428,10 @@ try {
       }
     }
   }
-  Future<dynamic> _fulfill(String kind, dynamic a) async {
+  Future<dynamic> _fulfill(String kind, dynamic a, PluginGuardContext? guard) async {
     switch (kind) {
       case 'fetch':
-        return _fetch(a as Map);
+        return _fetch(a as Map, guard);
       case 'htmlQuery':
         return _htmlQuery(a['html'] as String, a['selector'] as String);
       case 'ecdhCreate':
@@ -417,7 +450,7 @@ try {
       case 'aesCbcDecrypt':
         return _crypto.aesCbc(a['data'], a['key'], a['iv'], false);
       case 'req':
-        return _req(a as Map);
+        return _req(a as Map, guard);
       case 'pdfh':
         return _pdfh(a['html'] as String, a['parse'] as String);
       case 'pdfa':
@@ -430,7 +463,7 @@ try {
       case 'sha256':
         return cr.sha256.convert(utf8.encode(a as String)).toString();
       case 'idjHttp':
-        return _idjHttp(a as Map);
+        return _idjHttp(a as Map, guard);
       case 'idjHash':
         return _idjHash(a as Map);
       case 'idjAes':
@@ -444,19 +477,38 @@ try {
       case 'idjGunzip':
         final raw = base64.decode((a as Map)['data'] as String);
         return utf8.decode(GZipCodec().decode(raw), allowMalformed: true);
+      case 'lxZlib':
+        // LX utils.zlib.inflate/deflate：{op,data:base64} → base64
+        // （zlib 格式，非 gzip/raw deflate）。
+        final raw = base64.decode((a as Map)['data'] as String);
+        final out = a['op'] == 'deflate'
+            ? ZLibCodec().encode(raw)
+            : ZLibCodec().decode(raw);
+        return base64.encode(out);
       case 'idjRsa':
         return _idjRsa(a as Map);
       case 'cttsHttp':
-        return _cttsHttp(a as Map);
+        return _cttsHttp(a as Map, guard);
+      case 'rexLog':
+        // Rex 模块调试日志（源配置 debug 开时 bootstrap 才发）
+        SourceDebugLog.add('${(a as Map)['key'] ?? ''}',
+            '${a['line'] ?? ''}');
+        return null;
       default:
         throw Exception('未知宿主请求 $kind');
     }
   }
 
   Future<({int status, Map<String, String> headers, List<int> bytes})>
-      _fetchBytes(Map a) async {
+      _fetchBytes(Map a, PluginGuardContext? guard,
+          {bool isVerifyRetry = false}) async {
     final method = (a['method'] ?? 'GET') as String;
     final uri = Uri.parse(a['url'] as String);
+    // 新域名允许提示：插件请求未声明域名先问用户（对齐 i短剧），
+    // 拒绝时抛错由界面提示，不静默空白。
+    if (!await PluginGuard.ensureDomain(guard, uri)) {
+      throw Exception('已拒绝插件「${guard?.name ?? ''}」访问域名 ${uri.host}');
+    }
     // headers 原样透传（保留源给的大小写与值）；同名不同大小写只留
     // 第一个，避免 Dart http 拼出两个 User-Agent 被 WAF 判机器人
     // （FoamGirl 真机 403 的嫌疑之一）。
@@ -506,21 +558,71 @@ try {
         a['redirect'] == 'manual') {
       req.followRedirects = false;
     }
+    // 注入此前真人验证拿到的 cookie（同域名），验证过一次后
+    // 后续请求直接带上，不再反复被拦。
+    final savedCookie = await PluginGuard.cookieFor(uri.host);
+    if (savedCookie.isNotEmpty) {
+      final existing = headers.entries
+          .where((e) => e.key.toLowerCase() == 'cookie')
+          .map((e) => e.value)
+          .firstOrNull;
+      headers.removeWhere((k, _) => k.toLowerCase() == 'cookie');
+      headers['Cookie'] =
+          PluginGuard.mergeCookie(existing ?? '', savedCookie);
+      req.headers
+        ..removeWhere((k, _) => k.toLowerCase() == 'cookie')
+        ..['Cookie'] = headers['Cookie']!;
+    }
     final client = http.Client();
+    late ({int status, Map<String, String> headers, List<int> bytes}) result;
     try {
       final resp = await client.send(req).timeout(
           Duration(milliseconds: ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 15000));
       final bytes = await resp.stream.toBytes();
       final hdrs = <String, String>{};
       resp.headers.forEach((k, v) => hdrs[k.toLowerCase()] = v);
-      return (status: resp.statusCode, headers: hdrs, bytes: bytes);
+      result = (status: resp.statusCode, headers: hdrs, bytes: bytes);
     } finally {
       client.close();
     }
+    // 真人验证：403/验证码/Cloudflare 特征时弹 WebView 让用户
+    // 完成验证，拿到 cookie 后重试原请求（只重试一次防死循环），
+    // 而不是把 403 空白页丢给插件。
+    if (!isVerifyRetry &&
+        PluginGuard.isChallenge(
+          status: result.status,
+          headers: result.headers,
+          bodyText: utf8.decode(result.bytes, allowMalformed: true),
+          cloudflareDeclared: guard?.cloudflare ?? false,
+        )) {
+      final solved = await PluginGuard.solveChallenge(
+        ctx: guard,
+        url: uri.toString(),
+        method: method,
+        headers: headers,
+        body: a['body'] is String ? a['body'] as String : '',
+      );
+      if (solved != null) {
+        final fetched = solved.fetched;
+        if (fetched != null &&
+            !PluginGuard.isChallenge(
+              status: fetched.status,
+              headers: fetched.headers,
+              bodyText: utf8.decode(fetched.bytes, allowMalformed: true),
+              cloudflareDeclared: guard?.cloudflare ?? false,
+            )) {
+          return fetched;
+        }
+        if (solved.cookie.isNotEmpty) {
+          return _fetchBytes(a, guard, isVerifyRetry: true);
+        }
+      }
+    }
+    return result;
   }
 
-  Future<Map<String, dynamic>> _fetch(Map a) async {
-    final r = await _fetchBytes(a);
+  Future<Map<String, dynamic>> _fetch(Map a, PluginGuardContext? guard) async {
+    final r = await _fetchBytes(a, guard);
     return {
       'ok': r.status >= 200 && r.status < 300,
       'status': r.status,
@@ -535,9 +637,9 @@ try {
   /// 引擎只用 res.content / res.headers（已核查，无 res.url），
   /// withHeaders 由引擎自己拼；buffer=2（toBase64，验证码图）时
   /// content 为 base64。encoding 非 utf-8 暂按 utf8 容错解码。
-  Future<Map<String, dynamic>> _req(Map a) async {
+  Future<Map<String, dynamic>> _req(Map a, PluginGuardContext? guard) async {
     try {
-      final r = await _fetchBytes(a);
+      final r = await _fetchBytes(a, guard);
       final content = (a['buffer'] == 2)
           ? base64.encode(r.bytes)
           : utf8.decode(r.bytes, allowMalformed: true);
@@ -552,8 +654,8 @@ try {
 
   /// 听书插件 host.* HTTP：{status,text,headers,url,setCookie}。
   /// encoding=gb2312/gbk 时按 GBK 解码（charset 包）。
-  Future<Map<String, dynamic>> _cttsHttp(Map a) async {
-    final r = await _fetchBytes(a);
+  Future<Map<String, dynamic>> _cttsHttp(Map a, PluginGuardContext? guard) async {
+    final r = await _fetchBytes(a, guard);
     final enc = '${a['encoding'] ?? ''}'.toLowerCase();
     String text;
     if (enc.contains('gb')) {
@@ -582,8 +684,8 @@ try {
   /// iDuanju host.http.request：{status, body, headers, url}，
   /// responseType=base64 时 body 为 base64，否则 UTF-8 容错文本。
   /// 最终 URL 拿不到重定向落点时回请求 URL（插件主要用 body/status）。
-  Future<Map<String, dynamic>> _idjHttp(Map a) async {
-    final r = await _fetchBytes(a);
+  Future<Map<String, dynamic>> _idjHttp(Map a, PluginGuardContext? guard) async {
+    final r = await _fetchBytes(a, guard);
     return {
       'status': r.status,
       'body': a['responseType'] == 'base64'
@@ -606,9 +708,10 @@ try {
     return base64.encode(digest.bytes);
   }
 
-  /// iDuanju crypto.aes：{op,mode:cbc|gcm,key/iv/aad/data 均 base64,
-  /// padding:'none'} → base64。CBC 无填充逐块处理（数据须 16 对齐，
-  /// 不齐时尾部零填充）；GCM 密文含末尾 16B tag。
+  /// iDuanju crypto.aes：{op,mode:cbc|ecb|gcm,key/iv/aad/data 均
+  /// base64, padding:'none'} → base64。CBC/ECB 无填充逐块处理
+  /// （数据须 16 对齐，不齐时尾部零填充；LX 的 PKCS7 在 JS 侧
+  /// 补/剥）；GCM 密文含末尾 16B tag。
   String _idjAes(Map a) {
     final encrypt = a['op'] == 'encrypt';
     final key = base64.decode(a['key'] as String);
@@ -625,11 +728,17 @@ try {
                     : Uint8List(0)));
       return base64.encode(cipher.process(data));
     }
-    final cipher = pc.CBCBlockCipher(pc.AESEngine())
-      ..init(
-          encrypt,
-          pc.ParametersWithIV(
-              pc.KeyParameter(key), iv ?? Uint8List(16)));
+    final pc.BlockCipher cipher;
+    if (a['mode'] == 'ecb') {
+      cipher = pc.ECBBlockCipher(pc.AESEngine())
+        ..init(encrypt, pc.KeyParameter(key));
+    } else {
+      cipher = pc.CBCBlockCipher(pc.AESEngine())
+        ..init(
+            encrypt,
+            pc.ParametersWithIV(
+                pc.KeyParameter(key), iv ?? Uint8List(16)));
+    }
     final padded = Uint8List(((data.length + 15) ~/ 16) * 16)
       ..setAll(0, data);
     final out = Uint8List(padded.length);

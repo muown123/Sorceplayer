@@ -99,6 +99,8 @@ class Store {
   static const _skipIntroKey = 'setting_skip_intro_sec';
   static const _skipOutroKey = 'setting_skip_outro_sec';
   static const _sitePrefsKey = 'site_prefs';
+  static const _watchlistKey = 'watchlist';
+  static const _followCountsKey = 'follow_episode_counts';
 
   // ---- 收藏/追剧（最新在前）----
   static Future<List<Favorite>> loadFavorites() async {
@@ -145,6 +147,66 @@ class Store {
   static Future<void> clearFavorites() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_favKey);
+  }
+
+  // ---- 待看清单（与收藏同形状，独立一份）----
+  static Future<List<Favorite>> loadWatchlist() async {
+    final prefs = await SharedPreferences.getInstance();
+    final list = <Favorite>[];
+    for (final item in prefs.getStringList(_watchlistKey) ?? []) {
+      try {
+        list.add(Favorite.fromJson(jsonDecode(item) as Map<String, dynamic>));
+      } catch (_) {}
+    }
+    list.sort((a, b) => b.addedAtMs.compareTo(a.addedAtMs));
+    return list;
+  }
+
+  static Future<void> _saveWatchlist(List<Favorite> list) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+        _watchlistKey, list.map((f) => jsonEncode(f.toJson())).toList());
+  }
+
+  static Future<bool> isInWatchlist(String key) async =>
+      (await loadWatchlist()).any((f) => f.key == key);
+
+  /// 切换待看，返回切换后是否在待看清单。
+  static Future<bool> toggleWatchlist(Favorite fav) async {
+    final list = await loadWatchlist();
+    final i = list.indexWhere((f) => f.key == fav.key);
+    if (i >= 0) {
+      list.removeAt(i);
+      await _saveWatchlist(list);
+      return false;
+    }
+    list.insert(0, fav);
+    await _saveWatchlist(list);
+    return true;
+  }
+
+  static Future<void> removeWatchlist(String key) async {
+    final list = await loadWatchlist()
+      ..removeWhere((f) => f.key == key);
+    await _saveWatchlist(list);
+  }
+
+  // ---- 追剧新集基线：收藏 key -> 上次已知总集数 ----
+  static Future<Map<String, int>> loadFollowCounts() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_followCountsKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      return j.map((k, v) => MapEntry(k, (v as num?)?.toInt() ?? 0));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> saveFollowCounts(Map<String, int> counts) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_followCountsKey, jsonEncode(counts));
   }
 
   // ---- 搜索历史（最新在前，去重，最多 30 条）----

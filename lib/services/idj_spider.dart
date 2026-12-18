@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
 import 'js_bridge.dart';
+import 'plugin_guard.dart';
 import 'spider.dart';
 
 /// iDuanju 插件源（Site.type=7）。
@@ -40,18 +41,45 @@ class IdjSpider implements Spider {
 
   IdjSpider({required this.name, required this.manifestUrl});
 
-  static final _cache = <String, Future<String>>{};
+  /// 代码缓存带 10 分钟 TTL，源更新后自动拉新。
+  static final _cache = <String, (Future<String>, int)>{};
+  static const _codeTtlMs = 10 * 60 * 1000;
+
+  static void clearCodeCache() => _cache.clear();
+
+  /// manifest 声明的域名/Cloudflare 权限（拉 manifest 时记录），
+  /// 供新域名弹窗与真人验证判定。
+  static final _guardInfo =
+      <String, ({List<String> domains, bool cloudflare})>{};
 
   /// 本地文件导入的单插件：把代码直接种进缓存，manifestUrl 用
   /// 'local:<标识>' 占位，不发网络请求。
-  static void seedLocalCode(String key, String code, String type) {
+  static void seedLocalCode(String key, String code, String type,
+      {Map<String, dynamic>? manifest}) {
+    if (manifest != null) {
+      _guardInfo[key] = (
+        domains: PluginGuard.domainsFromManifest(manifest),
+        cloudflare: PluginGuard.cloudflareFromManifest(manifest),
+      );
+    }
     var c = code.replaceFirst(
         RegExp(r'export\s+default\s+'), 'var __idjPlugin = ');
     if (type.isNotEmpty) c = c.replaceAll('__adType__', type);
-    _cache[key] = Future.value(c);
+    _cache[key] = (Future.value(c), 1 << 62); // 本地插件不过期
   }
 
-  Future<String> _code() => _cache.putIfAbsent(manifestUrl, () async {
+  Future<String> _code() {
+    final hit = _cache[manifestUrl];
+    if (hit != null &&
+        DateTime.now().millisecondsSinceEpoch - hit.$2 < _codeTtlMs) {
+      return hit.$1;
+    }
+    final fut = () async {
+        final uri = Uri.tryParse(manifestUrl);
+        if (uri == null || uri.host.isEmpty) {
+          throw Exception('插件链接不完整（$manifestUrl），'
+              '请重新打开订阅刷新后再试');
+        }
         final resp = await http
             .get(Uri.parse(manifestUrl), headers: const {
               'User-Agent':
@@ -64,6 +92,12 @@ class IdjSpider implements Spider {
         final data = jsonDecode(utf8.decode(resp.bodyBytes));
         if (data is! Map) throw Exception('插件格式不正确');
         final manifest = (data['manifest'] ?? {}) as Map;
+        _guardInfo[manifestUrl] = (
+          domains: PluginGuard.domainsFromManifest(
+              manifest.cast<String, dynamic>()),
+          cloudflare: PluginGuard.cloudflareFromManifest(
+              manifest.cast<String, dynamic>()),
+        );
         final files = (data['files'] ?? {}) as Map;
         final entry = '${manifest['entry'] ?? 'main.js'}';
         var code = '${files[entry] ?? files['main.js'] ?? ''}';
@@ -76,7 +110,10 @@ class IdjSpider implements Spider {
         final type = '${manifest['type'] ?? ''}';
         if (type.isNotEmpty) code = code.replaceAll('__adType__', type);
         return code;
-      });
+      }();
+    _cache[manifestUrl] = (fut, DateTime.now().millisecondsSinceEpoch);
+    return fut;
+  }
 
   // 宿主 bootstrap。保持无插值的 raw 字符串，Node mock 可直接抽取复用。
   static const _bootstrap = r'''
@@ -151,8 +188,18 @@ function __call(method, args) { return __idjPlugin[method](args); }
 
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     final code = await _code();
+    final info = _guardInfo[manifestUrl];
     return _bridge.call(
-        bootstrap: _bootstrap, pluginCode: code, method: method, args: args);
+        bootstrap: _bootstrap,
+        pluginCode: code,
+        method: method,
+        args: args,
+        guard: PluginGuardContext(
+          key: manifestUrl,
+          name: name,
+          declaredDomains: info?.domains ?? const [],
+          cloudflare: info?.cloudflare ?? false,
+        ));
   }
 
   Vod _vod(Map j) => Vod(

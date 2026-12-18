@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 
 import 'js_bridge.dart';
+import 'plugin_guard.dart';
 import 'tvbox.dart';
 
 /// MusicFree 音乐源引擎，兼容两种写法：
@@ -33,19 +34,33 @@ class MusicFreeSpider {
   static final _bridges = <String, JsBridge>{};
   JsBridge get _bridge => _bridges.putIfAbsent(id, JsBridge.new);
 
-  static final _codeCache = <String, String>{};
+  /// 代码缓存带 10 分钟 TTL：源更新后不会永久用旧代码。
+  static final _codeCache = <String, (String, int)>{};
+  static const _codeTtlMs = 10 * 60 * 1000;
 
-  static void seedCode(String id, String code) => _codeCache[id] = code;
+  static void clearCodeCache() => _codeCache.clear();
+
+  static void seedCode(String id, String code) =>
+      _codeCache[id] = (code, DateTime.now().millisecondsSinceEpoch);
 
   Future<String> _code() async {
     final cached = _codeCache[id];
-    if (cached != null) return cached;
+    if (cached != null &&
+        DateTime.now().millisecondsSinceEpoch - cached.$2 < _codeTtlMs) {
+      return cached.$1;
+    }
     final origin = id.startsWith('musicfree:') ? id.substring(10) : id;
     String code;
     if (origin.startsWith('file://')) {
       code = await File(TvBox.filePath(origin)).readAsString();
     } else {
-      final resp = await http.get(Uri.parse(origin), headers: const {
+      final _u = Uri.parse(origin);
+      final resp = await http.get(
+          _u.replace(queryParameters: {
+            ..._u.queryParameters,
+            '_sorce_t': '${DateTime.now().millisecondsSinceEpoch}'
+          }),
+          headers: const {
         'User-Agent':
             'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36'
       }).timeout(const Duration(seconds: 30));
@@ -57,7 +72,7 @@ class MusicFreeSpider {
     if (code.length > 2 * 1024 * 1024) {
       throw Exception('音乐源代码过大（${code.length ~/ 1024} KB），已中止加载');
     }
-    _codeCache[id] = code;
+    _codeCache[id] = (code, DateTime.now().millisecondsSinceEpoch);
     return code;
   }
 
@@ -68,6 +83,7 @@ class MusicFreeSpider {
       pluginCode: code,
       method: method,
       args: args,
+      guard: PluginGuardContext(key: id, name: name),
       freshRuntimePerRound: true,
       // 榜单翻页类源宿主调用多，但给上限+总超时，超限抛错进
       // 错误页，不拖死进程（Build #24 点音乐源闪退防御）。
@@ -302,6 +318,43 @@ function __mfTracks(list) {
   return (Array.isArray(list) ? list : []).map(__mfTrack)
     .filter(function (t) { return t.id && t.title; });
 }
+
+function __mfLyricText(v) {
+  v = __mfUnwrap(v);
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) {
+    return v.map(function (x) {
+      if (typeof x === 'string') return x;
+      if (x && typeof x === 'object') {
+        var t = String(x.text || x.lyric || x.lrc || x.content || '');
+        var sec = Number(x.time != null ? x.time : (x.sec != null ? x.sec : -1));
+        if (t && sec >= 0) {
+          if (sec > 10000) sec = sec / 1000;
+          var mm = Math.floor(sec / 60), ss = Math.floor(sec % 60);
+          return '[' + (mm < 10 ? '0' : '') + mm + ':' + (ss < 10 ? '0' : '') + ss + ']' + t;
+        }
+        return t;
+      }
+      return '';
+    }).filter(Boolean).join('\n');
+  }
+  if (typeof v === 'object') {
+    var keys = ['rawLrc', 'lrc', 'lyric', 'lyrics', 'text', 'content', 'data'];
+    for (var i = 0; i < keys.length; i++) {
+      var t2 = __mfLyricText(v[keys[i]]);
+      if (t2) return t2;
+    }
+  }
+  return '';
+}
+function __mfLyricTrans(v) {
+  v = __mfUnwrap(v);
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    return __mfLyricText(v.translation || v.tlyric || v.translatedLyric || '');
+  }
+  return '';
+}
 function __mfStd() {
   var e = module.exports;
   return (e && (typeof e.getMediaSource === 'function' ||
@@ -422,17 +475,31 @@ async function __call(method, args) {
     throw new Error('该音乐源不支持播放');
   }
   if (method === 'lyrics') {
-    try {
-      if (std && typeof std.getLyric === 'function') {
-        var ly = __mfUnwrap(await std.getLyric(args.mfRaw || args)) || {};
-        return { lrc: String(ly.rawLrc || ly.lrc || ''), tlyric: String(ly.translation || '') };
+    // 各源 getLyric 入参/返回形状不一：函数名、传原对象还是 JSON
+    // 字符串、返回字符串还是 {rawLrc} 都试，拿到非空即返回。
+    var attempts = [];
+    if (std) {
+      var stdFn = std.getLyric || std.getLyrics || std.getLyricText;
+      if (typeof stdFn === 'function') {
+        attempts.push(function () { return stdFn.call(std, args.mfRaw || args); });
+        attempts.push(function () { return stdFn.call(std, args); });
       }
-      if (typeof getLyric === 'function') {
-        var ly2 = __mfUnwrap(await getLyric(JSON.stringify(args.ext || args))) || {};
-        return { lrc: String(ly2.rawLrc || ly2.lrc || ly2.lyric || ''), tlyric: '' };
+    }
+    var tabFn = (typeof getLyric === 'function') ? getLyric
+      : (typeof getLyrics === 'function') ? getLyrics : null;
+    if (tabFn) {
+      attempts.push(function () { return tabFn(JSON.stringify(args.ext || args.mfRaw || args)); });
+      attempts.push(function () { return tabFn(args.ext || args.mfRaw || args); });
+      attempts.push(function () { return tabFn(JSON.stringify(args)); });
+    }
+    for (var ai = 0; ai < attempts.length; ai++) {
+      try {
+        var ly = await attempts[ai]();
+        var lrc = __mfLyricText(ly);
+        if (lrc) return { lrc: lrc, tlyric: __mfLyricTrans(ly) };
+      } catch (e) {
+        if (e && e.__need) throw e;
       }
-    } catch (e) {
-      if (e && e.__need) throw e;
     }
     return { lrc: '', tlyric: '' };
   }

@@ -1,9 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 
 import 'js_bridge.dart';
+import 'plugin_guard.dart';
 import 'tvbox.dart';
 
 /// Venera 漫画源引擎（class X extends ComicSource 的 .js 源）。
@@ -32,20 +35,71 @@ class VeneraSpider {
   static final _bridges = <String, JsBridge>{};
   JsBridge get _bridge => _bridges.putIfAbsent(id, JsBridge.new);
 
-  static final _codeCache = <String, String>{};
+  /// 代码缓存带 10 分钟 TTL：源更新后不会永久用旧代码。
+  static final _codeCache = <String, (String, int)>{};
+  static const _codeTtlMs = 10 * 60 * 1000;
+
+  static void clearCodeCache() {
+    _codeCache.clear();
+    // 磁盘缓存一并清（覆盖导入后强制拉新代码）
+    () async {
+      try {
+        final dir = await _diskDir();
+        if (await dir.exists()) await dir.delete(recursive: true);
+      } catch (_) {}
+    }();
+  }
+
+  static Future<Directory> _diskDir() async {
+    final base = await getApplicationSupportDirectory();
+    return Directory('${base.path}/venera_code_cache');
+  }
+
+  Future<File> _diskFile() async {
+    final dir = await _diskDir();
+    return File(
+        '${dir.path}/${sha256.convert(utf8.encode(id))}.js');
+  }
 
   /// expand 时把已拉到的代码种进缓存，避免重复下载。
-  static void seedCode(String id, String code) => _codeCache[id] = code;
+  static void seedCode(String id, String code) =>
+      _codeCache[id] = (code, DateTime.now().millisecondsSinceEpoch);
 
   Future<String> _code() async {
     final cached = _codeCache[id];
-    if (cached != null) return cached;
+    if (cached != null &&
+        DateTime.now().millisecondsSinceEpoch - cached.$2 < _codeTtlMs) {
+      return cached.$1;
+    }
     final origin = id.startsWith('venera:') ? id.substring(7) : id;
+    // 磁盘缓存（1 天）：重启后点源秒开，不重拉代码
+    if (!origin.startsWith('file://')) {
+      try {
+        final f = await _diskFile();
+        if (await f.exists()) {
+          final age = DateTime.now().difference(await f.lastModified());
+          if (age < const Duration(days: 1)) {
+            final disk = await f.readAsString();
+            if (disk.contains('extends ComicSource')) {
+              _codeCache[id] =
+                  (disk, DateTime.now().millisecondsSinceEpoch);
+              return disk;
+            }
+          }
+        }
+      } catch (_) {}
+    }
     String code;
     if (origin.startsWith('file://')) {
       code = await File(TvBox.filePath(origin)).readAsString();
     } else {
-      final resp = await http.get(Uri.parse(origin), headers: const {
+      final _u = Uri.parse(origin);
+      final resp = await http.get(
+          _u.replace(queryParameters: {
+            ..._u.queryParameters,
+            '_sorce_t': '${DateTime.now().millisecondsSinceEpoch}'
+          }),
+          headers: const {
         'User-Agent':
             'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36'
       }).timeout(const Duration(seconds: 30));
@@ -57,7 +111,14 @@ class VeneraSpider {
     if (!code.contains('extends ComicSource')) {
       throw Exception('不是 Venera 漫画源（缺少 extends ComicSource）');
     }
-    _codeCache[id] = code;
+    _codeCache[id] = (code, DateTime.now().millisecondsSinceEpoch);
+    if (!origin.startsWith('file://')) {
+      try {
+        final f = await _diskFile();
+        await f.parent.create(recursive: true);
+        await f.writeAsString(code);
+      } catch (_) {}
+    }
     return code;
   }
 
@@ -77,7 +138,8 @@ class VeneraSpider {
         bootstrap: _bootstrap,
         pluginCode: pluginCode,
         method: method,
-        args: args);
+        args: args,
+        guard: PluginGuardContext(key: id, name: name));
   }
 
   // 宿主 bootstrap。保持无插值的 raw 字符串，Node 测试可直接抽取复用
@@ -709,7 +771,17 @@ function __vItems(result) {
         comics = comics.concat(section.comics);
       }
     });
-  } else if (Array.isArray(result)) comics = result;
+  } else if (Array.isArray(result)) {
+    // multiPartPage 首页返回分区数组 [{title, comics}]，展开合并；
+    // 普通数组则是 Comic 列表本身。
+    result.forEach(function(section) {
+      if (section && Array.isArray(section.comics)) {
+        comics = comics.concat(section.comics);
+      } else if (section && (section.id != null || section.title)) {
+        comics.push(section);
+      }
+    });
+  }
   return comics.map(function(c) {
     var tags = Array.isArray(c.tags) ? c.tags.join(' ') : '';
     return {
@@ -735,6 +807,14 @@ function __vChapters(chapters) {
   var groups = chapters instanceof Map
     ? Array.from(chapters.entries())
     : Object.entries(chapters);
+  // 扁平形状 {章节id: 章节名}（无分组）直接展开
+  if (groups.length && groups.every(function(e) {
+        return typeof e[1] === 'string' || typeof e[1] === 'number';
+      })) {
+    return groups.map(function(e) {
+      return {id: __vStr(e[0]), name: __vStr(e[1])};
+    });
+  }
   var multi = groups.length > 1;
   groups.forEach(function(entry) {
     var groupName = entry[0], eps = entry[1];
@@ -804,17 +884,34 @@ async function __call(method, args) {
     }
     var ep = await src.comic.loadEp(__vStr(args.id), __vStr(args.chapterId));
     var images = (ep && ep.images) || [];
-    var headers = {};
-    if (images.length && typeof src.comic.onImageLoad === 'function') {
-      try {
-        var info = src.comic.onImageLoad(
-          __vStr(images[0]), __vStr(args.id), __vStr(args.chapterId));
-        if (info && info.headers) headers = info.headers;
-      } catch (e) { __vRethrowNeed(e); }
-    }
     return {images: images.map(function(u) {
-      return {url: __vStr(u), headers: headers};
+      var url = __vStr(u && u.url ? u.url : u);
+      var headers = (u && u.headers) || {};
+      var transform = false;
+      if (typeof src.comic.onImageLoad === 'function') {
+        try {
+          var info = src.comic.onImageLoad(
+            url, __vStr(args.id), __vStr(args.chapterId));
+          if (info) {
+            if (info.headers) headers = info.headers;
+            if (info.url) url = __vStr(info.url);
+            // onResponse 图片解密（如漫蛙 AES）：标记后由宿主本地代理
+            // 拉字节再回调 transformImage 解密，阅读器才能显示。
+            if (typeof info.onResponse === 'function') transform = true;
+          }
+        } catch (e) { __vRethrowNeed(e); }
+      }
+      return {url: url, headers: headers, transform: transform};
     })};
+  }
+  if (method === 'transformImage') {
+    var info2 = src.comic.onImageLoad(
+      __vStr(args.url), __vStr(args.id), __vStr(args.chapterId));
+    if (!info2 || typeof info2.onResponse !== 'function') {
+      return {data: args.data};
+    }
+    var out = info2.onResponse(__vB64Decode(args.data).buffer);
+    return {data: __vB64Encode(__vBytes(out))};
   }
   throw new Error('未知方法 ' + method);
 }

@@ -3,9 +3,11 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import 'cover_proxy.dart';
 import 'ctts_spider.dart';
 import 'idj_spider.dart';
 import 'legado_spider.dart';
+import 'lx_spider.dart';
 import 'musicfree_spider.dart';
 import 'venera_spider.dart';
 import 'store.dart';
@@ -54,6 +56,12 @@ class MediaSourceEntry {
   /// 名字是用户手填/改的：覆盖更新时不被自动名覆盖。
   final bool userNamed;
 
+  /// 置顶（旧数据无此字段默认 false）。
+  final bool pinned;
+
+  /// 启用（旧数据无此字段默认 true）；禁用不展开、不进浏览页。
+  final bool enabled;
+
   const MediaSourceEntry({
     required this.kind,
     required this.name,
@@ -64,6 +72,8 @@ class MediaSourceEntry {
     this.group = '',
     this.remark = '',
     this.userNamed = false,
+    this.pinned = false,
+    this.enabled = true,
   });
 
   MediaSourceEntry copyWith(
@@ -73,7 +83,9 @@ class MediaSourceEntry {
           String? format,
           String? group,
           String? remark,
-          bool? userNamed}) =>
+          bool? userNamed,
+          bool? pinned,
+          bool? enabled}) =>
       MediaSourceEntry(
         kind: kind ?? this.kind,
         name: name ?? this.name,
@@ -84,9 +96,20 @@ class MediaSourceEntry {
         group: group ?? this.group,
         remark: remark ?? this.remark,
         userNamed: userNamed ?? this.userNamed,
+        pinned: pinned ?? this.pinned,
+        enabled: enabled ?? this.enabled,
       );
 
   bool get isFile => origin.startsWith('file://');
+
+  /// 仓库/订阅/源包类条目：点进去先展示源列表，点单个源才进浏览。
+  bool get isRepo => const {
+        'venera-repo',
+        'legado',
+        'idj-sub',
+        'musicfree-sub',
+        'ctts',
+      }.contains(format);
   String get key => '${kind.name}|$origin';
 
   Map<String, dynamic> toJson() => {
@@ -99,6 +122,8 @@ class MediaSourceEntry {
         'group': group,
         'remark': remark,
         'userNamed': userNamed,
+        'pinned': pinned,
+        'enabled': enabled,
       };
 
   factory MediaSourceEntry.fromJson(Map<String, dynamic> j) =>
@@ -113,6 +138,8 @@ class MediaSourceEntry {
         group: '${j['group'] ?? ''}',
         remark: '${j['remark'] ?? ''}',
         userNamed: j['userNamed'] == true,
+        pinned: j['pinned'] == true,
+        enabled: j['enabled'] != false,
       );
 }
 
@@ -132,6 +159,10 @@ class MediaPlugin {
   /// Legado 有声书源（bookSourceType=1）：章节是音频，走播放器不进阅读页。
   final bool audio;
 
+  /// 仓库列表展示用（Venera 仓库 index.json 的 version/description）。
+  final String version;
+  final String description;
+
   const MediaPlugin({
     required this.name,
     required this.manifestUrl,
@@ -139,6 +170,8 @@ class MediaPlugin {
     this.adult = false,
     this.format = 'idj',
     this.audio = false,
+    this.version = '',
+    this.description = '',
   });
 
   Map<String, dynamic> toJson() => {
@@ -147,6 +180,8 @@ class MediaPlugin {
         'type': type,
         'format': format,
         'audio': audio,
+        'version': version,
+        'description': description,
       };
 
   factory MediaPlugin.fromJson(Map<String, dynamic> j) => MediaPlugin(
@@ -155,6 +190,8 @@ class MediaPlugin {
         type: '${j['type'] ?? ''}',
         format: '${j['format'] ?? 'idj'}',
         audio: j['audio'] == true,
+        version: '${j['version'] ?? ''}',
+        description: '${j['description'] ?? ''}',
       );
 }
 
@@ -218,7 +255,7 @@ class MediaSources {
         .map(MediaSourceEntry.fromJson)
         .map((e) => e.kind == kind ? e : e.copyWith(kind: kind))
         .toList();
-    list.sort((a, b) => a.addedAtMs.compareTo(b.addedAtMs));
+    // 保持保存顺序（上移/下移的手动排序），不再按添加时间重排。
     return list;
   }
 
@@ -233,16 +270,113 @@ class MediaSources {
     if (origin.startsWith('file://')) {
       return File(TvBox.filePath(origin)).readAsString();
     }
-    final resp = await http
-        .get(Uri.parse(TvBox.normalizeUrl(origin)),
-            headers: {'User-Agent': _ua})
-        .timeout(const Duration(seconds: 25));
+    // 源代码拉取不走 HTTP/CDN 缓存：覆盖更新后必须拿到新版代码
+    // （FoamGirl v1.1.0 中转版曾因缓存旧代码覆盖后仍 403）。
+    final uri = Uri.parse(TvBox.normalizeUrl(origin));
+    final fresh = uri.replace(queryParameters: {
+      ...uri.queryParameters,
+      '_sorce_t': '${DateTime.now().millisecondsSinceEpoch}',
+    });
+    final resp = await http.get(fresh, headers: {
+      'User-Agent': _ua,
+      'Cache-Control': 'no-cache',
+      'Pragma': 'no-cache',
+    }).timeout(const Duration(seconds: 25));
     if (resp.statusCode != 200) throw Exception('HTTP ${resp.statusCode}');
     return utf8.decode(resp.bodyBytes, allowMalformed: true);
   }
 
+  /// 展开结果缓存（仓库源列表秒显，重复进入不重拉 index）。
+  static final _expandCache = <String, (List<MediaPlugin>, int)>{};
+  static const _expandTtlMs = 10 * 60 * 1000;
+
+  static void invalidateCaches() {
+    _expandCache.clear();
+    VeneraSpider.clearCodeCache();
+    MusicFreeSpider.clearCodeCache();
+    LxSpider.clearCodeCache();
+    IdjSpider.clearCodeCache();
+    LegadoSpider.clearCache();
+  }
+
+  /// 压缩 Legado 源解码：base64 + zlib/gzip（ctmh.txt 这类 .txt
+  /// 链接/文件）。解出且是 Legado JSON 时返回原文，否则 null。
+  static String? tryDecodeCompressedLegado(String text) {
+    final t = text.trim().replaceAll(RegExp(r'\s+'), '');
+    if (t.length < 40 || t.startsWith('{') || t.startsWith('[')) return null;
+    if (!RegExp(r'^[A-Za-z0-9+/=_-]+$').hasMatch(t)) return null;
+    List<int> bytes;
+    try {
+      var b64 = t.replaceAll('-', '+').replaceAll('_', '/');
+      while (b64.length % 4 != 0) {
+        b64 += '=';
+      }
+      bytes = base64Decode(b64);
+    } catch (_) {
+      return null;
+    }
+    for (final codec in [zlib, gzip]) {
+      try {
+        final decoded = utf8.decode(codec.decode(bytes));
+        final data = jsonDecode(decoded.trim());
+        final first = data is List && data.isNotEmpty
+            ? data.first
+            : data is Map
+                ? data
+                : null;
+        if (first is Map && first['bookSourceName'] != null) return decoded;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  /// 原文若是压缩 Legado 则解码，否则原样返回（展开/识别共用）。
+  static String maybeDecodeLegado(String text) =>
+      tryDecodeCompressedLegado(text) ?? text;
+
+  /// 单个 Legado 源的归属分类：bookSourceType 数字（0文本/1音频/
+  /// 2图片漫画）或旧版字符串（漫画/小说/听书/音频）。
+  static MediaKind legadoSourceKind(Map src) {
+    final t = src['bookSourceType'];
+    if (t is num) {
+      return switch (t.toInt()) {
+        1 => MediaKind.audiobook,
+        2 => MediaKind.comic,
+        _ => MediaKind.novel,
+      };
+    }
+    final s = '$t';
+    if (s.contains('漫画') || s.contains('图片')) return MediaKind.comic;
+    if (s.contains('听书') || s.contains('音频') || s.contains('有声')) {
+      return MediaKind.audiobook;
+    }
+    return MediaKind.novel;
+  }
+
+  /// 一份 Legado 文件整体归属：按源数量最多的类型（混合包取多数）。
+  static MediaKind legadoKindOf(String text) {
+    try {
+      final data = jsonDecode(maybeDecodeLegado(text).trim());
+      final list = data is List
+          ? data.whereType<Map>().toList()
+          : data is Map
+              ? [data]
+              : <Map>[];
+      final counts = <MediaKind, int>{};
+      for (final src in list) {
+        final k = legadoSourceKind(src);
+        counts[k] = (counts[k] ?? 0) + 1;
+      }
+      if (counts.isEmpty) return MediaKind.novel;
+      return counts.entries.reduce((a, b) => b.value > a.value ? b : a).key;
+    } catch (_) {
+      return MediaKind.novel;
+    }
+  }
+
   /// 内容特征识别格式（文件与链接共用，内容优先于扩展名）。
   static String detectFormat(String text) {
+    if (tryDecodeCompressedLegado(text) != null) return 'legado';
     final t = text.trim();
     if (t.startsWith('gz_')) return 'lx';
     try {
@@ -317,12 +451,13 @@ class MediaSources {
       format == 'musicfree' ||
       format == 'musicfree-sub' ||
       format == 'legado' ||
+      format == 'lx' ||
       format == 'ctts';
 
   /// 自动备注名：订阅 name / 插件 manifest name / 书源名 / 文件名。
   static String suggestName(String origin, String text, String format) {
     try {
-      final data = jsonDecode(text.trim());
+      final data = jsonDecode(maybeDecodeLegado(text).trim());
       if (data is Map) {
         final n = '${data['name'] ?? ''}'.trim();
         if (n.isNotEmpty) return n;
@@ -335,7 +470,13 @@ class MediaSources {
       }
       if (data is List && data.isNotEmpty && data.first is Map) {
         final bn = '${(data.first as Map)['bookSourceName'] ?? ''}'.trim();
-        if (bn.isNotEmpty) return bn;
+        if (bn.isNotEmpty) {
+          // 多源包不用第一个源名冒充整包
+          if (data.length > 1) {
+            return '${legadoKindOf(text).label}书源包（${data.length}个）';
+          }
+          return bn;
+        }
       }
     } catch (_) {}
     final m = RegExp(r"@name\s+(.+)").firstMatch(text);
@@ -356,6 +497,7 @@ class MediaSources {
   /// 重新识别一条源的格式并回写保存（存量迁移/手动重试共用）。
   /// 识别结果与现 format 相同或仍未知时返回原条目。
   static Future<MediaSourceEntry> redetect(MediaSourceEntry entry) async {
+    invalidateCaches();
     final text = await fetchText(entry.origin);
     final detected = detectFormat(text);
     if (detected == entry.format || detected == 'unknown') return entry;
@@ -379,6 +521,20 @@ class MediaSources {
   /// iDuanju 订阅）展开为空/报错时，用已拉到的原文重新识别，
   /// 修正 format 并回写保存后重试一次；链接源与本地文件源都覆盖。
   static Future<List<MediaPlugin>> expand(MediaSourceEntry entry) async {
+    final cacheKey = '${entry.kind.name}|${entry.format}|${entry.origin}';
+    final hit = _expandCache[cacheKey];
+    if (hit != null &&
+        DateTime.now().millisecondsSinceEpoch - hit.$2 < _expandTtlMs) {
+      return hit.$1;
+    }
+    final plugins = await _expandUncached(entry);
+    _expandCache[cacheKey] =
+        (plugins, DateTime.now().millisecondsSinceEpoch);
+    return plugins;
+  }
+
+  static Future<List<MediaPlugin>> _expandUncached(
+      MediaSourceEntry entry) async {
     if (entry.format == 'ctts') {
       // origin 是解压目录的 file:// URI，展开为插件内全部听书源
       final dir = TvBox.filePath(entry.origin);
@@ -396,7 +552,7 @@ class MediaSources {
       if (plugins.isEmpty) throw Exception('听书插件里没有注册任何源');
       return plugins;
     }
-    final text = await fetchText(entry.origin);
+    final text = maybeDecodeLegado(await fetchText(entry.origin));
     try {
       return await _expandAs(entry, text);
     } catch (e) {
@@ -423,6 +579,7 @@ class MediaSources {
           manifestUrl: id,
           type: 'comic',
           format: 'venera',
+          version: TvBox.parseVersion(text) ?? entry.version,
         )
       ];
     }
@@ -435,6 +592,20 @@ class MediaSources {
           manifestUrl: id,
           type: 'music',
           format: 'musicfree',
+          version: TvBox.parseVersion(text) ?? entry.version,
+        )
+      ];
+    }
+    if (entry.format == 'lx') {
+      final id = 'lx:${entry.origin}';
+      LxSpider.seedCode(id, text);
+      return [
+        MediaPlugin(
+          name: entry.name,
+          manifestUrl: id,
+          type: 'music',
+          format: 'lx',
+          version: TvBox.parseVersion(text) ?? entry.version,
         )
       ];
     }
@@ -442,31 +613,38 @@ class MediaSources {
     if (entry.format == 'musicfree-sub' && data is Map) {
       final plugins = <MediaPlugin>[];
       for (final item in ((data['plugins'] as List?) ?? []).whereType<Map>()) {
-        final url = '${item['url'] ?? ''}';
-        if (url.isEmpty) continue;
+        final urlRaw = '${item['url'] ?? ''}';
+        if (urlRaw.isEmpty) continue;
+        // 订阅里插件地址可能是相对路径，按订阅链接解析
+        final url = TvBox.resolveRelative(entry.origin, urlRaw);
         plugins.add(MediaPlugin(
           name: '${item['name'] ?? url}',
           manifestUrl: 'musicfree:$url',
           type: 'music',
           format: 'musicfree',
+          version: '${item['version'] ?? ''}',
         ));
       }
       if (plugins.isEmpty) throw Exception('订阅里没有音乐源');
       return plugins;
     }
     if (entry.format == 'venera-repo' && data is List) {
-      final base = Uri.parse(entry.origin);
       final plugins = <MediaPlugin>[];
       for (final item in data.whereType<Map>()) {
         final fileName = '${item['fileName'] ?? ''}';
         if (fileName.isEmpty) continue;
-        // fileName 相对仓库链接解析（仓库与 .js 同目录分发）
-        final jsUrl = base.resolve(fileName).toString();
+        // fileName 相对仓库链接解析（子目录 sources/... 同样适用）；
+        // fileName 本身是绝对/协议相对链接时 resolve 原样保留。
+        // 源代码懒加载：点进单个源浏览时才拉（VeneraSpider 自带缓存），
+        // 仓库列表秒显，不再预拉全部源代码堵展开。
+        final jsUrl = TvBox.resolveRelative(entry.origin, fileName);
         plugins.add(MediaPlugin(
           name: '${item['name'] ?? fileName}',
           manifestUrl: 'venera:$jsUrl',
           type: 'comic',
           format: 'venera',
+          version: '${item['version'] ?? ''}',
+          description: '${item['description'] ?? ''}',
         ));
       }
       if (plugins.isEmpty) throw Exception('仓库里没有漫画源');
@@ -481,18 +659,34 @@ class MediaSources {
           sources.add(e.cast<String, dynamic>());
         }
       }
+      // 按条目分类过滤：漫画包只展开漫画源、小说包只展开文本源等；
+      // 存量误路由（分类下没有对应类型）时展开全部并按各自类型标记。
+      final matched = [
+        for (var i = 0; i < sources.length; i++)
+          if (sources[i]['bookSourceName'] != null &&
+              legadoSourceKind(sources[i]) == entry.kind)
+            i
+      ];
+      final indexes = matched.isNotEmpty
+          ? matched
+          : [
+              for (var i = 0; i < sources.length; i++)
+                if (sources[i]['bookSourceName'] != null) i
+            ];
       final plugins = <MediaPlugin>[];
-      for (var i = 0; i < sources.length; i++) {
+      for (final i in indexes) {
         final src = sources[i];
-        if (src['bookSourceName'] == null) continue;
+        final kind = legadoSourceKind(src);
         final id = 'legado:${entry.origin}#$i';
         LegadoSpider.seedSource(id, src);
         plugins.add(MediaPlugin(
           name: '${src['bookSourceName']}',
           manifestUrl: id,
-          type: 'novel',
+          type: kind.name,
           format: 'legado',
-          audio: (src['bookSourceType'] as num?)?.toInt() == 1,
+          audio: kind == MediaKind.audiobook,
+          version: '${src['bookSourceVersion'] ?? ''}',
+          description: '${src['bookSourceComment'] ?? ''}',
         ));
       }
       if (plugins.isEmpty) throw Exception('书源文件里没有可用书源');
@@ -502,13 +696,19 @@ class MediaSources {
       final plugins = <MediaPlugin>[];
       for (final p in ((data['plugins'] as List?) ?? []).whereType<Map>()) {
         if ('${p['type'] ?? ''}' != entry.kind.typeName) continue;
-        final manifest = '${p['manifest'] ?? ''}';
-        if (manifest.isEmpty) continue;
+        final manifestRaw =
+            '${p['manifest'] ?? p['url'] ?? p['downloadUrl'] ?? ''}';
+        if (manifestRaw.isEmpty) continue;
+        // manifest 常是相对订阅链接的路径（packages/xx.idjplugin），
+        // 必须按订阅 URL 解析，否则点开报 No host in URI。
+        final manifest = TvBox.resolveRelative(entry.origin, manifestRaw);
         plugins.add(MediaPlugin(
           name: '${p['name'] ?? '插件'}',
           manifestUrl: manifest,
           type: entry.kind.typeName,
           adult: p['adult'] == true,
+          version: '${p['version'] ?? ''}',
+          description: '${p['author'] ?? p['description'] ?? ''}',
         ));
       }
       if (plugins.isEmpty) {
@@ -523,13 +723,15 @@ class MediaSources {
       final code = '${files[manifest['entry'] ?? 'main.js'] ?? files['main.js'] ?? ''}';
       if (code.isEmpty) throw Exception('插件缺少代码');
       final key = 'local:${entry.origin}';
-      IdjSpider.seedLocalCode(key, code, type);
+      IdjSpider.seedLocalCode(key, code, type,
+          manifest: manifest.cast<String, dynamic>());
       return [
         MediaPlugin(
           name: '${manifest['name'] ?? entry.name}',
           manifestUrl: key,
           type: type,
           adult: manifest['adult'] == true,
+          version: '${manifest['version'] ?? ''}',
         )
       ];
     }
@@ -548,15 +750,21 @@ class IdjMedia {
       VeneraSpider(id: plugin.manifestUrl, name: plugin.name);
   late final MusicFreeSpider _musicFree =
       MusicFreeSpider(id: plugin.manifestUrl, name: plugin.name);
+  late final LxSpider _lx =
+      LxSpider(id: plugin.manifestUrl, name: plugin.name);
   late final LegadoSpider _legado =
       LegadoSpider(LegadoSpider.cached(plugin.manifestUrl) ?? {});
 
   bool get _isMusicFree => plugin.format == 'musicfree';
 
+  bool get _isLx => plugin.format == 'lx';
+
   Future<dynamic> _invokeMusic(String method, Map<String, dynamic> args) =>
-      _isMusicFree
-          ? _musicFree.invokeRaw(method, args)
-          : _spider.invokeRaw(method, args);
+      _isLx
+          ? _lx.invokeRaw(method, args)
+          : _isMusicFree
+              ? _musicFree.invokeRaw(method, args)
+              : _spider.invokeRaw(method, args);
 
   IdjMedia(this.plugin);
 
@@ -696,7 +904,12 @@ class IdjMedia {
       } else if (img is Map) {
         final h = Map<String, String>.from(baseHeaders);
         ((img['headers'] as Map?) ?? {}).forEach((k, v) => h['$k'] = '$v');
-        final url = '${img['url'] ?? ''}';
+        var url = '${img['url'] ?? ''}';
+        if (url.isNotEmpty && img['transform'] == true && _isVenera) {
+          await CoverProxy.ensureStarted();
+          url = CoverProxy.wrapVeneraImage(
+              url, plugin.manifestUrl, id, chapterId, h);
+        }
         if (url.isNotEmpty) images.add((url: url, headers: h));
       }
     }
@@ -772,8 +985,13 @@ class IdjMedia {
     if (isAudio || _isLegado) return (lrc: '', tlyric: '');
     try {
       final r = await _invokeMusic('lyrics', {...track});
+      if (r is String && r.trim().isNotEmpty) return (lrc: r, tlyric: '');
       if (r is Map) {
-        return (lrc: '${r['lrc'] ?? ''}', tlyric: '${r['tlyric'] ?? ''}');
+        final lrc = '${r['lrc'] ?? r['rawLrc'] ?? r['lyric'] ?? r['lyrics'] ?? ''}';
+        return (
+          lrc: lrc == 'null' ? '' : lrc,
+          tlyric: '${r['tlyric'] ?? r['translation'] ?? ''}'
+        );
       }
     } catch (_) {}
     return (lrc: '', tlyric: '');

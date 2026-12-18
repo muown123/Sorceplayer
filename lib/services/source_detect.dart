@@ -8,7 +8,8 @@ import 'media_sources.dart';
 class DetectedSource {
   /// tvbox / m3u / py / drpy / hg / webox / idj-sub / idj-plugin /
   /// venera / venera-repo / legado / lx / musicfree / musicfree-sub /
-  /// rss / alist / angellive / ctts / cat / unknown
+  /// rex / rexenc /
+  /// rss / alist / angellive / sqlite / ctts / cat / unknown
   final String format;
 
   /// 归属：video（点播）/ live / music / comic / novel / audiobook
@@ -34,14 +35,17 @@ class DetectedSource {
         'rss' => 'RSS 订阅',
         'alist' => 'AList 网盘',
         'angellive' => 'AngelLive 直播源',
+        'sqlite' => 'SQLite 本地源库',
         'ctts' => '听书插件',
         'cat' => '猫源',
+        'rex' => 'Rex JS 模块',
+        'rexenc' => 'Rex 加密模块',
         _ => '未知格式',
       };
 
   /// 引擎是否已接入（false 时 UI 明确提示待接入）。
   bool get engineReady => switch (format) {
-        'lx' || 'rss' || 'alist' || 'angellive' || 'cat' => false,
+        'cat' || 'rexenc' => false,
         'unknown' => false,
         _ => true,
       };
@@ -51,13 +55,20 @@ class SourceDetect {
   static DetectedSource detect(String text, {String fileName = ''}) {
     final t = text.trim();
     final lowerName = fileName.toLowerCase();
+    // SQLite 文件头（.db 导入，文本解码后仍保留头串）
+    if (t.startsWith('SQLite format 3') ||
+        lowerName.endsWith('.db') ||
+        lowerName.endsWith('.sqlite')) {
+      return const DetectedSource('sqlite', 'video');
+    }
 
     // 媒体格式先走既有识别（venera/legado/lx/musicfree/idj）
     final media = MediaSources.detectFormat(t);
     if (media != 'unknown' && media != 'idj-sub' && media != 'idj-plugin') {
       final target = switch (media) {
         'venera' || 'venera-repo' => 'comic',
-        'legado' => 'novel',
+        // Legado 按 bookSourceType 路由：漫画/小说/听书
+        'legado' => MediaSources.legadoKindOf(t).name,
         _ => 'music',
       };
       return DetectedSource(media, target);
@@ -109,20 +120,33 @@ class SourceDetect {
         return const DetectedSource('tvbox', 'video');
       }
       if (m['bookSourceName'] != null) {
-        return const DetectedSource('legado', 'novel');
+        return DetectedSource('legado', MediaSources.legadoKindOf(t).name);
       }
     }
     if (j is List && j.isNotEmpty && j.first is Map) {
       final first = (j.first as Map).cast<String, dynamic>();
       if (first['bookSourceName'] != null) {
-        return const DetectedSource('legado', 'novel');
+        return DetectedSource('legado', MediaSources.legadoKindOf(t).name);
       }
       if (first['api'] != null || first['name'] != null) {
         return const DetectedSource('tvbox', 'video');
       }
     }
 
+    // Rex / Forward JS 模块（WidgetMetadata 明文）与 REXENC 加密版
+    if (t.startsWith('REXENC') || t.startsWith('FWENC')) {
+      return const DetectedSource('rexenc', 'video');
+    }
+    if (t.contains('WidgetMetadata')) {
+      return const DetectedSource('rex', 'video');
+    }
+
     // 代码类
+    if ((t.contains('getRoomList') || t.contains('getPlayQualites') ||
+            t.contains('getPlayQualities')) &&
+        (t.contains('qualitys') || t.contains('roomId'))) {
+      return const DetectedSource('angellive', 'live');
+    }
     if (t.contains('registerSource') && t.contains('bookDetail')) {
       return const DetectedSource('ctts', 'audiobook');
     }
@@ -140,12 +164,14 @@ class SourceDetect {
         (lowerName.endsWith('.js') && t.contains('host:'))) {
       return const DetectedSource('drpy', 'video');
     }
-    if (lowerName.endsWith('.txt') && t.contains(',')) {
-      // TVBox 直播 txt（频道名,url 每行）
-      final lines = t.split('\n').take(5);
-      if (lines.any((l) => l.contains(',http'))) {
-        return const DetectedSource('m3u', 'live');
-      }
+    // TVBox 直播 txt（频道名,url 每行，#genre# 分组）：文件和链接都认，
+    // 不依赖 .txt 后缀（链接常无后缀/带参数）。
+    {
+      final lines = t.split('\n').where((l) => l.trim().isNotEmpty).take(10);
+      final hits = lines
+          .where((l) => l.contains(',http') || l.contains('#genre#'))
+          .length;
+      if (hits >= 2) return const DetectedSource('m3u', 'live');
     }
     if (media == 'idj-sub' || media == 'idj-plugin') {
       return DetectedSource(media, 'video');

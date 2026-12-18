@@ -52,6 +52,29 @@ class TvBox {
     }
   }
 
+  /// 相对路径按基准链接解析为绝对 URL：订阅里插件 manifest 常写
+  /// 相对路径（packages/xx.idjplugin、./xx.js、/xx.json、//cdn/xx），
+  /// 不解析直接 Uri.parse 会报 No host specified in URI。
+  /// 已是绝对 URL / file:// / csp_ jar 名时原样返回；基准不是
+  /// http(s)（本地文件订阅）时按 file:// 目录解析。
+  static String resolveRelative(String base, String rel) {
+    final t = rel.trim();
+    if (t.isEmpty) return rel;
+    if (RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(t) ||
+        t.startsWith('csp_')) {
+      return rel;
+    }
+    try {
+      final b = Uri.parse(base.startsWith('file://')
+          ? base
+          : normalizeUrl(base));
+      if (b.host.isEmpty && b.scheme != 'file') return rel;
+      return b.resolve(t).toString();
+    } catch (_) {
+      return rel;
+    }
+  }
+
   /// file:// URI → 本地路径。存量条目可能存坏（二次编码 %25XX、
   /// 裸中文未编码、% 后非十六进制），逐级兜底自愈，不抛
   /// Illegal percent encoding。
@@ -113,6 +136,11 @@ class TvBox {
           .timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) return fallback();
       final text = utf8.decode(resp.bodyBytes, allowMalformed: true).trim();
+      if (text.contains('WidgetMetadata')) {
+        final m = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
+            .firstMatch(text);
+        if (m != null) return m.group(1)!;
+      }
       if (text.contains('WeBox.define')) {
         final m = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(text);
         if (m != null) return m.group(1)!;
@@ -274,6 +302,9 @@ class TvBox {
           .whereType<Map>()
           .map((e) => Site.fromJson(e.cast<String, dynamic>()))
           .where((s) => s.api.isNotEmpty)
+          // 旧缓存里 iDuanju manifest 可能是相对路径（修复前存的），
+          // 按订阅链接解析自愈，不必等后台刷新才可用。
+          .map((s) => _resolveSite(s, url))
           .toList();
       if (sites.isEmpty) return null;
       _sitesCache[url] = (sites: sites, at: at);
@@ -328,11 +359,171 @@ class TvBox {
     return sites;
   }
 
+  /// RSS / AList 配置原文 -> 单站点（type 11=RSS，10=AList）。
+  /// 不是这两类返回 null，走原订阅解析。
+  static Site? _siteFromText(String origin, String rawText) {
+    final t = rawText.trim();
+    if ((t.startsWith('<?xml') || t.startsWith('<rss') ||
+            t.startsWith('<feed')) &&
+        (t.contains('<rss') || t.contains('<feed') ||
+            t.contains('<channel'))) {
+      final title = RegExp(r'<title>(?:<!\[CDATA\[)?([^<\]]+)')
+          .firstMatch(t)
+          ?.group(1)
+          ?.trim();
+      return Site(
+          key: 'rss:$origin',
+          name: (title == null || title.isEmpty) ? 'RSS订阅' : title,
+          type: 11,
+          api: origin,
+          ext: origin.startsWith('file://') ? t : null);
+    }
+    if (t.startsWith('REXENC') || t.startsWith('FWENC')) {
+      throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
+          '请导入明文版 .js 模块');
+    }
+    if (t.contains('WidgetMetadata')) {
+      final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
+          .firstMatch(t)
+          ?.group(1);
+      final id = RegExp(r'id\s*:\s*["\x27]([^"\x27]+)["\x27]')
+          .firstMatch(t)
+          ?.group(1);
+      return Site(
+          key: id ?? 'rex',
+          name: title ?? 'Rex模块',
+          type: 8,
+          api: origin,
+          ext: t);
+    }
+    if (t.contains('WeBox.define')) {
+      final nameM = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(t);
+      final idM = RegExp(r"id\s*:\s*'([^']+)'").firstMatch(t);
+      return Site(
+          key: idM?.group(1) ?? 'webox',
+          name: nameM?.group(1) ?? 'WeBox源',
+          type: 6,
+          api: origin,
+          ext: t);
+    }
+    try {
+      final j = jsonDecode(t);
+      if (j is Map) {
+        final m = j.cast<String, dynamic>();
+        // 单个 HGhubX 插件 {schemaVersion,manifest,code}：
+        // 一个 type=5 站直接打开，不能当订阅/py 爬虫。
+        if (m['manifest'] is Map && m['code'] is String) {
+          final mf = (m['manifest'] as Map).cast<String, dynamic>();
+          return Site(
+              key: '${mf['id'] ?? 'hg'}',
+              name: '${mf['name'] ?? 'HG插件'}',
+              type: 5,
+              api: origin,
+              ext: t,
+              version: '${mf['version'] ?? ''}');
+        }
+        // 单个 iDuanju 插件 {manifest,files}
+        if (m['manifest'] is Map && m['files'] is Map) {
+          final mf = (m['manifest'] as Map).cast<String, dynamic>();
+          return Site(
+              key: '${mf['id'] ?? 'idj'}',
+              name: '${mf['name'] ?? 'iDuanju插件'}',
+              type: 7,
+              api: origin,
+              ext: '${mf['type'] ?? 'video'}',
+              version: '${mf['version'] ?? ''}');
+        }
+        final isAlist = m.containsKey('alist') ||
+            '${m['type'] ?? ''}'.toLowerCase() == 'alist' ||
+            (m['server'] is String && m['username'] != null);
+        if (isAlist) {
+          final server =
+              '${m['server'] ?? m['address'] ?? m['url'] ?? m['alist'] ?? ''}'
+                  .trim();
+          if (server.startsWith('http')) {
+            return Site(
+                key: 'alist:$server',
+                name: '${m['name'] ?? Uri.tryParse(server)?.host ?? 'AList'}',
+                type: 10,
+                api: server,
+                ext: t);
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   static Future<List<Site>> _fetchSitesRaw(String subscriptionUrl,
       {int depth = 0}) async {
+    // Emby/Jellyfin 服务器：订阅链接形如 emby://http://host:8096
+    // （添加服务器时生成），展开为一个 type=9 站，账号/token
+    // 在源配置里（键=服务器地址）。
+    if (subscriptionUrl.startsWith('emby://') ||
+        subscriptionUrl.startsWith('jellyfin://')) {
+      final server = subscriptionUrl
+          .replaceFirst(RegExp(r'^(emby|jellyfin)://'), '');
+      final host = Uri.tryParse(server)?.host ?? server;
+      return [
+        Site(key: 'emby:$host', name: host, type: 9, api: server)
+      ];
+    }
+    // SQLite 本地源库 .db：一个 type=12 站（文件导入/链接下载后）。
+    if (subPath.endsWith('.db') || subPath.endsWith('.sqlite')) {
+      final seg = Uri.tryParse(subscriptionUrl)
+              ?.pathSegments
+              .where((e) => e.isNotEmpty)
+              .toList() ??
+          [];
+      final name = seg.isEmpty
+          ? '本地源库'
+          : safeDecode(seg.last)
+              .replaceAll(RegExp(r'\.(db|sqlite)$', caseSensitive: false), '');
+      return [
+        Site(key: 'sqlite:$subscriptionUrl', name: name, type: 12, api: subscriptionUrl)
+      ];
+    }
     // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
     final subPath =
         Uri.tryParse(normalizeUrl(subscriptionUrl))?.path.toLowerCase() ?? '';
+    if (subscriptionUrl.startsWith('file://') &&
+        subPath.endsWith('.js')) {
+      // 本地 Rex 模块文件：读代码识别，明文存 ext，REXENC 明确报错
+      final code = await File(filePath(subscriptionUrl)).readAsString();
+      if (code.trimLeft().startsWith('REXENC') ||
+          code.trimLeft().startsWith('FWENC')) {
+        throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
+            '请导入明文版 .js 模块');
+      }
+      if (code.contains('WidgetMetadata')) {
+        final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
+            .firstMatch(code)
+            ?.group(1);
+        final id = RegExp(r'id\s*:\s*["\x27]([^"\x27]+)["\x27]')
+            .firstMatch(code)
+            ?.group(1);
+        return [
+          Site(
+              key: id ?? 'rex',
+              name: title ?? 'Rex模块',
+              type: 8,
+              api: subscriptionUrl,
+              ext: code)
+        ];
+      }
+    }
+    if (subscriptionUrl.startsWith('file://') &&
+        !subPath.endsWith('.py')) {
+      // 本地导入的 RSS/AList 配置文件：读内容识别成对应站点，
+      // 不能一律当 py 源（导入文件分流存的就是 file:// 条目）。
+      try {
+        final text = await File(filePath(subscriptionUrl)).readAsString();
+        final site = _siteFromText(subscriptionUrl, text);
+        if (site != null) return [site];
+      } catch (e) {
+        if (e is Exception && '$e'.contains('REXENC')) rethrow;
+      }
+    }
     if (subscriptionUrl.startsWith('file://') || subPath.endsWith('.py')) {
       final seg = Uri.tryParse(subscriptionUrl)
               ?.pathSegments
@@ -361,6 +552,8 @@ class TvBox {
       throw Exception('HTTP ${rawResp.statusCode}');
     }
     final rawText = utf8.decode(rawResp.bodyBytes).trim();
+    final textSite = _siteFromText(subscriptionUrl, rawText);
+    if (textSite != null) return [textSite];
     if (rawText.startsWith('WBXJS1.')) {
       throw Exception('这是 WeBox 加密源（WBXJS1），解密方式未知，暂不支持，请用明文版');
     }
@@ -372,6 +565,26 @@ class TvBox {
             key: idM?.group(1) ?? 'webox',
             name: nameM?.group(1) ?? 'WeBox源',
             type: 6,
+            api: subscriptionUrl,
+            ext: rawText)
+      ];
+    }
+    if (rawText.startsWith('REXENC') || rawText.startsWith('FWENC')) {
+      throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
+          '请导入明文版 .js 模块');
+    }
+    if (rawText.contains('WidgetMetadata')) {
+      final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
+          .firstMatch(rawText)
+          ?.group(1);
+      final id = RegExp(r'id\s*:\s*["\x27]([^"\x27]+)["\x27]')
+          .firstMatch(rawText)
+          ?.group(1);
+      return [
+        Site(
+            key: id ?? 'rex',
+            name: title ?? 'Rex模块',
+            type: 8,
             api: subscriptionUrl,
             ext: rawText)
       ];
@@ -401,14 +614,19 @@ class TvBox {
       for (final p in (data['plugins'] as List).whereType<Map>()) {
         final type = '${p['type'] ?? ''}';
         if (type != 'video' && type != 'shortdrama') continue;
-        final manifest = '${p['manifest'] ?? ''}';
-        if (manifest.isEmpty) continue;
+        final manifestRaw =
+            '${p['manifest'] ?? p['url'] ?? p['downloadUrl'] ?? ''}';
+        if (manifestRaw.isEmpty) continue;
+        // manifest 常是相对订阅链接的路径（packages/xx.idjplugin），
+        // 必须按订阅 URL 解析，否则点开报 No host in URI。
+        final manifest = resolveRelative(subscriptionUrl, manifestRaw);
         sites.add(Site(
           key: '${p['id'] ?? manifest}',
           name: '${p['name'] ?? 'iDuanju插件'}',
           type: 7,
           api: manifest,
           ext: type,
+          version: '${p['version'] ?? ''}',
         ));
       }
       if (sites.isEmpty) {
@@ -427,7 +645,8 @@ class TvBox {
             name: '${m['name'] ?? 'iDuanju插件'}',
             type: 7,
             api: subscriptionUrl,
-            ext: '${m['type'] ?? 'video'}')
+            ext: '${m['type'] ?? 'video'}',
+            version: '${m['version'] ?? ''}')
       ];
     }
     // HGhubX 同族插件格式 {schemaVersion, manifest, code, updateUrls}
@@ -442,7 +661,8 @@ class TvBox {
             name: '${m['name'] ?? 'HG插件'}',
             type: 5,
             api: subscriptionUrl,
-            ext: rawText)
+            ext: rawText,
+            version: '${m['version'] ?? ''}')
       ];
     }
     if (data is List) {
@@ -468,7 +688,8 @@ class TvBox {
       final subs = <String>[
         for (final u in urls)
           if ((u is Map ? '${u['url'] ?? ''}' : '$u').isNotEmpty)
-            u is Map ? '${u['url'] ?? ''}' : '$u',
+            resolveRelative(subscriptionUrl,
+                u is Map ? '${u['url'] ?? ''}' : '$u'),
       ];
       final parts = List<List<Site>?>.filled(subs.length, null);
       var next = 0;
@@ -495,19 +716,20 @@ class TvBox {
   /// ./xx.py 等）按订阅链接所在目录解析为绝对 URL；已是绝对 URL、
   /// csp_ jar 名、或 ext 为 JSON/代码字符串时原样保留。
   static Site _resolveSite(Site s, String subscriptionUrl) {
-    final base = Uri.parse(normalizeUrl(subscriptionUrl));
-    String resolve(String v) {
+    bool pathLike(String v) {
       final t = v.trim();
       if (t.isEmpty ||
-          t.startsWith('http://') ||
-          t.startsWith('https://') ||
-          t.startsWith('csp_')) {
-        return v;
+          RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*:').hasMatch(t) ||
+          t.startsWith('csp_') ||
+          t.startsWith('{') ||
+          t.startsWith('[')) {
+        return false;
       }
-      if (t.startsWith('./') || t.startsWith('../') || t.startsWith('/')) {
-        return base.resolve(t).toString();
-      }
-      return v;
+      // ./ ../ / 开头，或裸相对路径 packages/xx.idjplugin、dr/js/xx.js
+      return t.startsWith('./') ||
+          t.startsWith('../') ||
+          t.startsWith('/') ||
+          (t.contains('/') && !t.contains(' '));
     }
 
     final ext = s.ext;
@@ -515,17 +737,16 @@ class TvBox {
       key: s.key,
       name: s.name,
       type: s.type,
-      api: resolve(s.api),
+      api: pathLike(s.api) ? resolveRelative(subscriptionUrl, s.api) : s.api,
       // ext 只有长得像路径时才解析，避免误伤 JSON 参数/规则代码
       ext: ext == null
           ? null
-          : (ext.trim().startsWith('./') ||
-                  ext.trim().startsWith('../') ||
-                  ext.trim().startsWith('/'))
-              ? resolve(ext)
+          : pathLike(ext)
+              ? resolveRelative(subscriptionUrl, ext)
               : ext,
       searchable: s.searchable,
       quickSearch: s.quickSearch,
+      version: s.version,
     );
   }
 

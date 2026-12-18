@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../models/models.dart';
 import 'cover_proxy.dart';
 import 'js_bridge.dart';
+import 'plugin_guard.dart';
 import 'spider.dart';
 
 /// HGhubX 插件源（{manifest, code}，QuickJS 同步宿主接口）。
@@ -82,6 +83,10 @@ var host = {
     set: function(k,v){ if (v === null || v === undefined) delete __storage[k]; else __storage[k] = v; }
   },
   fetch: function(o){ return __hostCall('fetch', o); },
+  // 新版 HG 插件用异步 host.fetchAsync（Promise）+ async 导出函数；
+  // 同步 throw __need 让桥层逐个履行后重放（并发 enrich 会串行化，
+  // 轮次上限内完成），不能吞掉 need 否则封面/列表会静默降级。
+  fetchAsync: function(o){ return Promise.resolve(__hostCall('fetch', o)); },
   htmlQuery: function(html, sel){ return __hostCall('htmlQuery', {html: html, selector: sel}); },
   crypto: {
     ecdhP256Create: function(){ return __hostCall('ecdhCreate', {}); },
@@ -103,7 +108,13 @@ function __call(method, args){ return module.exports[method](args); }
               bootstrap: _bootstrap,
               pluginCode: code,
               method: method,
-              args: args)
+              args: args,
+              guard: PluginGuardContext(
+                key: '${manifest['id'] ?? name}',
+                name: name,
+                declaredDomains: PluginGuard.domainsFromManifest(manifest),
+                cloudflare: PluginGuard.cloudflareFromManifest(manifest),
+              ))
           .timeout(const Duration(seconds: 45),
               onTimeout: () =>
                   throw Exception('插件 $method 响应超时（45 秒）'));

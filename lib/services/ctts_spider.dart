@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'js_bridge.dart';
+import 'plugin_guard.dart';
 
 /// 听书插件引擎（ShunSources，ctts.zip：manifest.json + scripts[]）。
 ///
@@ -54,7 +55,11 @@ class CttsSpider {
   Future<dynamic> invokeRaw(String method, Map<String, dynamic> args) async {
     final code = await _code();
     return _bridge.call(
-        bootstrap: _bootstrap, pluginCode: code, method: method, args: args);
+        bootstrap: _bootstrap,
+        pluginCode: code,
+        method: method,
+        args: args,
+        guard: PluginGuardContext(key: dir, name: '听书插件'));
   }
 
   static const _bootstrap = r'''
