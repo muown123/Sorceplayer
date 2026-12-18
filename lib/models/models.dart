@@ -244,7 +244,10 @@ class WatchHistory {
 }
 
 /// 收藏/追剧一条：站点快照 + 影片标识，点开直达详情页。
+/// kind 固定 video（旧数据无此字段，读时归影片）；其余类型
+/// （音乐/漫画/小说/听书/直播）收藏见 services/favorites.dart。
 class Favorite {
+  final String kind;
   final Site site;
   final String vodId;
   final String name;
@@ -256,6 +259,7 @@ class Favorite {
   final int addedAtMs;
 
   const Favorite({
+    this.kind = 'video',
     required this.site,
     required this.vodId,
     required this.name,
@@ -271,19 +275,24 @@ class Favorite {
   Vod toVod() => Vod(id: vodId, name: name, pic: pic, remarks: remarks);
 
   Map<String, dynamic> toJson() => {
+        'kind': kind,
         'site': site.toJson(),
         'vodId': vodId,
         'name': name,
         'pic': pic,
+        'picHeaders': picHeaders,
         'remarks': remarks,
         'addedAtMs': addedAtMs,
       };
 
   factory Favorite.fromJson(Map<String, dynamic> j) => Favorite(
+        kind: '${j['kind'] ?? 'video'}',
         site: Site.fromJson((j['site'] as Map).cast<String, dynamic>()),
         vodId: '${j['vodId'] ?? ''}',
         name: (j['name'] ?? '') as String,
         pic: (j['pic'] ?? '') as String,
+        picHeaders: ((j['picHeaders'] as Map?) ?? {})
+            .map((k, v) => MapEntry('$k', '$v')),
         remarks: (j['remarks'] ?? '') as String,
         addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
       );
