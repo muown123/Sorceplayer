@@ -42,6 +42,15 @@ dependencies:
   # video_player 同步位置（2026-12-18 查 pub.dev 最新稳定版 1.0.1，
   # 要求 Dart ^3.12.1 / Android API 26+ / iOS 14+）
   native_picture_in_picture: ^1.0.1
+  # 音乐退桌面不停 + 锁屏/通知栏控制（2026-12-18 查 pub.dev 最新稳定版
+  # 0.18.19，要求 Flutter >=3.27；自带 audio_session 设 iOS playback 类别，
+  # Android 走 mediaPlayback 前台服务，注入见 后台音乐注入说明.md）
+  audio_service: ^0.18.19
+  audio_session: ^0.2.4
+  # SQLite 本地源库（.db 导入读 videos 表）；Windows/Linux 无原生
+  # sqflite，走 ffi 实现（sqlite_spider 里按平台初始化）。
+  sqflite: ^2.4.1
+  sqflite_common_ffi: ^2.3.4
 
 dev_dependencies:
   flutter_test:
