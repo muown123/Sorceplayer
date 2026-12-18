@@ -168,11 +168,12 @@ jobs:
               copied = 0
               for root in [pathlib.Path.home() / ".pub-cache", pathlib.Path.cwd()]:
                   if not root.exists(): continue
-                  for xc in root.rglob("extra-xcframeworks/*.xcframework"):
-                      for inner in xc.glob("ios-arm64/*.framework"):
-                          dst = fw_dir / inner.name
-                          if not dst.exists():
-                              shutil.copytree(inner, dst, symlinks=True); copied += 1
+                  for pattern in ("extra-xcframeworks/*.xcframework","python-xcframeworks/*.xcframework"):
+                      for xc in root.rglob(pattern):
+                          for inner in xc.glob("ios-arm64/*.framework"):
+                              dst = fw_dir / inner.name
+                              if not dst.exists():
+                                      shutil.copytree(inner, dst, symlinks=True); copied += 1
                   if has_socket(): break
               print(f"补拷扩展 framework: {copied} 个")
           ext = sorted(p.name for p in fw_dir.glob("_*.framework"))
