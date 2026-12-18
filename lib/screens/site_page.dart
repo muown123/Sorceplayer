@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../services/cover_image.dart';
 import '../services/source_router.dart';
 import '../services/spider.dart';
 import '../services/store.dart';
@@ -11,6 +12,9 @@ import 'detail_page.dart';
 class SitePage extends StatefulWidget {
   final Site site;
   const SitePage({super.key, required this.site});
+
+  /// 预取站点首页（进入订阅时调用，见 _SitePageState.prefetchHome）。
+  static void prefetchHome(Site site) => _SitePageState.prefetchHome(site);
 
   @override
   State<SitePage> createState() => _SitePageState();
@@ -25,22 +29,69 @@ class _SitePageState extends State<SitePage> {
   String? _error;
   Spider? _spider;
 
+  // 站点首页/分类第一页内存缓存（5 分钟）：返回站点页、切回
+  // 「最新」、点已预取分类都秒显，不再每步等一轮网络。
+  // 只缓存 CMS 直连结果；JS/py spider 有自己的引擎缓存与
+  // 并发约束，不在这里叠加。
+  static final _homeCache =
+      <String, ({List<Category> cats, List<Vod> vods, DateTime at})>{};
+  static final _catCache =
+      <String, ({List<Vod> vods, DateTime at})>{};
+  static const _cacheTtl = Duration(minutes: 5);
+
+  static String _siteKey(Site s) => '${s.key}|${s.api}';
+
+  /// 预取站点首页（进入订阅时调用）：用户还在站点列表里选，
+  /// 第一个站首页已在后台拉好，点进去直接显示。仅 CMS 站，
+  /// spider 站启动引擎成本高且有并发约束，不预取。
+  static void prefetchHome(Site site) {
+    // 只预取 CMS 直连站（type 0/1/4），不为判断而构造 spider。
+    if (site.type != 0 && site.type != 1 && site.type != 4) return;
+    final key = _siteKey(site);
+    final hit = _homeCache[key];
+    if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+      return;
+    }
+    TvBox.home(site).then((r) {
+      _homeCache[key] = (cats: r.$1, vods: r.$2, at: DateTime.now());
+    }).catchError((_) {});
+  }
+
   @override
   void initState() {
     super.initState();
     _loadHome();
   }
 
-  Future<void> _loadHome() async {
+  Future<void> _loadHome({bool force = false}) async {
+    _spider ??= spiderFor(widget.site);
+    if (!force && _spider == null) {
+      final hit = _homeCache[_siteKey(widget.site)];
+      if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+        setState(() {
+          _cats = hit.cats;
+          _vods = hit.vods;
+          _currentCat = null;
+          _page = 1;
+          _loading = false;
+          _error = null;
+        });
+        _prefetchCategories(hit.cats);
+        return;
+      }
+    }
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      _spider ??= spiderFor(widget.site);
       final (cats, vods) = _spider != null
           ? await _spider!.home()
           : await TvBox.home(widget.site);
+      if (_spider == null) {
+        _homeCache[_siteKey(widget.site)] =
+            (cats: cats, vods: vods, at: DateTime.now());
+      }
       if (!mounted) return;
       setState(() {
         _cats = cats;
@@ -49,6 +100,7 @@ class _SitePageState extends State<SitePage> {
         _page = 1;
         _loading = false;
       });
+      _prefetchCategories(cats);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -58,7 +110,36 @@ class _SitePageState extends State<SitePage> {
     }
   }
 
+  /// 首页出来后并发预取前 3 个分类第一页（仅 CMS），
+  /// 点分类 chip 秒显；失败静默，点时正常拉。
+  void _prefetchCategories(List<Category> cats) {
+    if (_spider != null) return;
+    for (final cat in cats.take(3)) {
+      final key = '${_siteKey(widget.site)}|${cat.id}';
+      final hit = _catCache[key];
+      if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+        continue;
+      }
+      TvBox.category(widget.site, cat.id, 1).then((vods) {
+        _catCache[key] = (vods: vods, at: DateTime.now());
+      }).catchError((_) {});
+    }
+  }
+
   Future<void> _loadCategory(Category cat) async {
+    if (_spider == null) {
+      final hit = _catCache['${_siteKey(widget.site)}|${cat.id}'];
+      if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+        setState(() {
+          _currentCat = cat.id;
+          _page = 1;
+          _vods = hit.vods;
+          _loading = false;
+          _error = null;
+        });
+        return;
+      }
+    }
     setState(() {
       _loading = true;
       _error = null;
@@ -67,6 +148,10 @@ class _SitePageState extends State<SitePage> {
     });
     try {
       final vods = _spider != null ? await _spider!.category(cat.id, 1) : await TvBox.category(widget.site, cat.id, 1);
+      if (_spider == null) {
+        _catCache['${_siteKey(widget.site)}|${cat.id}'] =
+            (vods: vods, at: DateTime.now());
+      }
       if (!mounted) return;
       setState(() {
         _vods = vods;
@@ -181,6 +266,41 @@ class _SitePageState extends State<SitePage> {
     }
   }
 
+  /// 加载骨架屏：与真实网格同布局占位，内容到达不跳版，
+  /// 体感比转圈快（用户能预判版式、封面逐个填充）。
+  Widget _skeletonGrid() {
+    final base = Theme.of(context).colorScheme.surfaceContainerHighest;
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 140,
+        childAspectRatio: 0.58,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 10,
+      ),
+      itemCount: 12,
+      itemBuilder: (_, __) => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Container(
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: base,
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Container(height: 12, width: 72, color: base),
+          const SizedBox(height: 4),
+          Container(height: 10, width: 48, color: base),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -188,7 +308,9 @@ class _SitePageState extends State<SitePage> {
         title: Text(widget.site.name),
         actions: [
           IconButton(onPressed: _search, icon: const Icon(Icons.search)),
-          IconButton(onPressed: _loadHome, icon: const Icon(Icons.refresh)),
+          IconButton(
+              onPressed: () => _loadHome(force: true),
+              icon: const Icon(Icons.refresh)),
         ],
       ),
       body: Column(
@@ -222,7 +344,7 @@ class _SitePageState extends State<SitePage> {
             ),
           Expanded(
             child: _loading
-                ? const Center(child: CircularProgressIndicator())
+                ? _skeletonGrid()
                 : _error != null
                     ? Center(
                         child: Padding(
@@ -293,16 +415,12 @@ class _SitePageState extends State<SitePage> {
                                                   child: const Icon(
                                                       Icons.movie),
                                                 )
-                                              : Image.network(
-                                                  vod.pic,
-                                                  headers: vod.picHeaders.isEmpty
-                                                      ? null
-                                                      : vod.picHeaders,
+                                              : CoverImage(
+                                                  url: vod.pic,
+                                                  headers: vod.picHeaders,
                                                   width: double.infinity,
                                                   fit: BoxFit.cover,
-                                                  errorBuilder:
-                                                      (_, __, ___) =>
-                                                          Container(
+                                                  placeholder: Container(
                                                     color: Colors.white10,
                                                     width: double.infinity,
                                                     child: const Icon(

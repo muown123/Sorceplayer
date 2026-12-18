@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../services/favorites.dart';
 import '../services/live.dart';
 import 'player_page.dart';
 
-/// 直播页：M3U/TXT 频道按分组展示，点击播放。
+/// 直播页：M3U/TXT 频道按分组展示，点击播放，爱心/长按收藏频道。
 class LivePage extends StatefulWidget {
   final Subscription source;
   const LivePage({super.key, required this.source});
@@ -15,6 +16,7 @@ class LivePage extends StatefulWidget {
 
 class _LivePageState extends State<LivePage> {
   List<LiveChannel> _channels = [];
+  Set<String> _favKeys = {};
   bool _loading = true;
   String? _error;
 
@@ -27,9 +29,14 @@ class _LivePageState extends State<LivePage> {
   Future<void> _load() async {
     try {
       final channels = await LiveParser.fetch(widget.source.url);
+      final favs = await Favorites.loadMedia();
       if (!mounted) return;
       setState(() {
         _channels = channels;
+        _favKeys = {
+          for (final e in favs)
+            if (e['kind'] == 'live') '${e['key']}'
+        };
         _loading = false;
       });
     } catch (e) {
@@ -39,6 +46,26 @@ class _LivePageState extends State<LivePage> {
         _error = '直播源加载失败：$e';
       });
     }
+  }
+
+  Future<void> _toggleFav(LiveChannel ch) async {
+    final now = await Favorites.toggleMedia(Favorites.liveEntry(
+      name: ch.name,
+      url: ch.url,
+      group: ch.group,
+      sourceName: widget.source.name,
+      sourceUrl: widget.source.url,
+    ));
+    if (!mounted) return;
+    setState(() {
+      if (now) {
+        _favKeys.add(Favorites.liveKey(ch.url));
+      } else {
+        _favKeys.remove(Favorites.liveKey(ch.url));
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(now ? '已收藏频道「${ch.name}」' : '已取消收藏')));
   }
 
   @override
@@ -63,6 +90,23 @@ class _LivePageState extends State<LivePage> {
                             ListTile(
                               leading: const Icon(Icons.live_tv),
                               title: Text(ch.name),
+                              trailing: IconButton(
+                                tooltip: _favKeys
+                                        .contains(Favorites.liveKey(ch.url))
+                                    ? '取消收藏'
+                                    : '收藏频道',
+                                icon: Icon(
+                                  _favKeys.contains(Favorites.liveKey(ch.url))
+                                      ? Icons.favorite
+                                      : Icons.favorite_border,
+                                  color:
+                                      _favKeys.contains(Favorites.liveKey(ch.url))
+                                          ? Colors.pinkAccent
+                                          : null,
+                                ),
+                                onPressed: () => _toggleFav(ch),
+                              ),
+                              onLongPress: () => _toggleFav(ch),
                               onTap: () => Navigator.push(
                                 context,
                                 MaterialPageRoute(

@@ -1,6 +1,9 @@
+import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../services/favorites.dart';
 import '../services/media_sources.dart';
 import '../services/store.dart';
 import 'audiobook_page.dart';
@@ -37,7 +40,19 @@ class _ShellPageState extends State<ShellPage> {
 
   @override
   Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    // 毛玻璃底栏配色：半透明底 + 细亮边，深浅色各一套。
+    final glassColor =
+        dark ? const Color(0x8C1C1C1F) : const Color(0x8CFFFFFF);
+    final glassBorder =
+        dark ? Colors.white.withValues(alpha: 0.14) : Colors.white.withValues(alpha: 0.65);
+    final selectedPill =
+        dark ? Colors.white.withValues(alpha: 0.14) : Colors.black.withValues(alpha: 0.07);
+    final fg = dark ? Colors.white : const Color(0xFF1C1C1F);
+    final fgDim = dark ? Colors.white60 : Colors.black45;
     return Scaffold(
+      // 内容延伸到底栏下方，毛玻璃才有东西可透。
+      extendBody: true,
       body: NotificationListener<ScrollNotification>(
         onNotification: (n) {
           if (n.metrics.axis == Axis.vertical &&
@@ -74,78 +89,93 @@ class _ShellPageState extends State<ShellPage> {
                 alignment: Alignment.centerLeft,
                 heightFactor: 1,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 0, 10),
+                  padding: const EdgeInsets.fromLTRB(16, 4, 0, 8),
                   child: GestureDetector(
                     onTap: () => setState(() => _barCollapsed = false),
-                    child: Container(
-                      width: 56,
-                      height: 56,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFF2A2A2E),
-                        shape: BoxShape.circle,
+                    child: ClipOval(
+                      child: BackdropFilter(
+                        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                        child: Container(
+                          width: 50,
+                          height: 50,
+                          decoration: BoxDecoration(
+                            color: glassColor,
+                            shape: BoxShape.circle,
+                            border: Border.all(color: glassBorder),
+                          ),
+                          child: Icon(Icons.grid_view_rounded,
+                              size: 22, color: fg),
+                        ),
                       ),
-                      child: const Icon(Icons.grid_view_rounded,
-                          color: Colors.white),
                     ),
                   ),
                 ),
               )
             : Container(
-          margin: const EdgeInsets.fromLTRB(14, 6, 14, 10),
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-          decoration: BoxDecoration(
-            color: const Color(0xFF1C1C1F),
-            borderRadius: BorderRadius.circular(36),
-            border: Border.all(color: Colors.white10),
-          ),
-          child: Row(
-            children: [
-              for (var i = 0; i < _tabs.length; i++)
-                Expanded(
-                  child: GestureDetector(
-                    onTap: () => setState(() {
-                      _barCollapsed = false;
-                      _index = i;
-                      if (i == 4) _moreTick++; // 更多页计数刷新
-                    }),
+                // 收窄一丢丢：左右边距 14→20、上下 6/10→4/8。
+                margin: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(32),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 7),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 5, vertical: 5),
                       decoration: BoxDecoration(
-                        color: _index == i
-                            ? const Color(0xFF3A3A3E)
-                            : Colors.transparent,
-                        borderRadius: BorderRadius.circular(28),
+                        color: glassColor,
+                        borderRadius: BorderRadius.circular(32),
+                        border: Border.all(color: glassBorder),
                       ),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
+                      child: Row(
                         children: [
-                          Icon(_tabs[i].$1,
-                              size: 24,
-                              color: _index == i
-                                  ? Colors.white
-                                  : Colors.white54),
-                          const SizedBox(height: 2),
-                          Text(_tabs[i].$2,
-                              style: TextStyle(
-                                  fontSize: 11,
-                                  color: _index == i
-                                      ? Colors.white
-                                      : Colors.white54)),
+                          for (var i = 0; i < _tabs.length; i++)
+                            Expanded(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => setState(() {
+                                  _barCollapsed = false;
+                                  _index = i;
+                                  if (i == 4) _moreTick++; // 更多页计数刷新
+                                }),
+                                child: Container(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: _index == i
+                                        ? selectedPill
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(26),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(_tabs[i].$1,
+                                          size: 23,
+                                          color: _index == i ? fg : fgDim),
+                                      const SizedBox(height: 1),
+                                      Text(_tabs[i].$2,
+                                          style: TextStyle(
+                                              fontSize: 10.5,
+                                              color:
+                                                  _index == i ? fg : fgDim)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),
                   ),
                 ),
-            ],
-          ),
-        ),
+              ),
       ),
     );
   }
 }
 
 Widget _poster(BuildContext context, String pic,
-    {double progress = -1, bool fav = false}) {
+    {double progress = -1, bool fav = false, IconData icon = Icons.movie_outlined}) {
   return Stack(
     children: [
       ClipRRect(
@@ -153,9 +183,8 @@ Widget _poster(BuildContext context, String pic,
         child: pic.isEmpty
             ? Container(
                 color: const Color(0xFF2A2A2E),
-                child: const Center(
-                    child: Icon(Icons.movie_outlined,
-                        color: Colors.white38, size: 36)),
+                child: Center(
+                    child: Icon(icon, color: Colors.white38, size: 36)),
               )
             : Image.network(pic,
                 width: double.infinity,
@@ -213,6 +242,66 @@ void _resume(BuildContext context, WatchHistory h) {
           title: h.title, episode: h.episode, url: h.url, pic: h.pic),
     ),
   );
+}
+
+IconData _favIcon(String kind) => switch (kind) {
+      'music' => Icons.music_note,
+      'comic' => Icons.menu_book,
+      'novel' => Icons.book,
+      'audiobook' => Icons.headphones,
+      'live' => Icons.live_tv,
+      _ => Icons.movie_outlined,
+    };
+
+/// 收藏点开按 kind 跳转：影片详情 / 歌曲播放 / 漫画小说听书详情 / 直播播放。
+Future<void> _openFav(BuildContext context, FavEntry f) async {
+  Widget? page;
+  final e = f.media;
+  switch (f.kind) {
+    case 'video':
+      if (f.video != null) {
+        page = DetailPage(site: f.video!.site, vod: f.video!.toVod());
+      }
+    case 'live':
+      final url = '${e?['url'] ?? e?['itemId'] ?? ''}';
+      if (url.isNotEmpty) {
+        page = PlayerPage(title: f.title, url: url, record: false);
+      }
+    case 'music':
+      if (e != null && e['plugin'] is Map && e['track'] is Map) {
+        page = MusicPlayerPage(
+          plugin:
+              MediaPlugin.fromJson((e['plugin'] as Map).cast<String, dynamic>()),
+          tracks: [(e['track'] as Map).cast<String, dynamic>()],
+          index: 0,
+        );
+      }
+    default: // comic / novel / audiobook
+      if (e != null && e['plugin'] is Map) {
+        final plugin =
+            MediaPlugin.fromJson((e['plugin'] as Map).cast<String, dynamic>());
+        page = MediaDetailPage(
+          kind: switch (f.kind) {
+            'comic' => MediaKind.comic,
+            'audiobook' when plugin.format == 'ctts' => MediaKind.audiobook,
+            _ => MediaKind.novel,
+          },
+          plugin: plugin,
+          item: MediaItem(
+            id: '${e['itemId'] ?? ''}',
+            title: f.title,
+            cover: f.cover,
+          ),
+          audiobook: f.kind == 'audiobook',
+        );
+      }
+  }
+  if (page == null) {
+    ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('这条收藏信息不完整，无法打开')));
+    return;
+  }
+  await Navigator.push(context, MaterialPageRoute(builder: (_) => page!));
 }
 
 /// 现在观看：继续观看网格。
@@ -316,7 +405,7 @@ class _DiscoverPage extends StatefulWidget {
 
 class _DiscoverPageState extends State<_DiscoverPage> {
   List<WatchHistory> _history = [];
-  List<Favorite> _favs = [];
+  List<FavEntry> _favs = [];
 
   @override
   void initState() {
@@ -326,7 +415,7 @@ class _DiscoverPageState extends State<_DiscoverPage> {
 
   Future<void> _load() async {
     final h = await Store.loadHistory();
-    final f = await Store.loadFavorites();
+    final f = await Favorites.loadAll();
     if (mounted) {
       setState(() {
         _history = h;
@@ -373,6 +462,20 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                         ),
                       ),
                     ),
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: FilledButton.tonalIcon(
+                        onPressed: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => const AudiobookPage()),
+                        ),
+                        icon: const Icon(Icons.headphones),
+                        label: const Text('听书'),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
@@ -427,22 +530,17 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                   itemBuilder: (ctx, i) {
                     final f = _favs[i];
                     return GestureDetector(
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) =>
-                              DetailPage(site: f.site, vod: f.toVod()),
-                        ),
-                      ).then((_) => _load()),
+                      onTap: () => _openFav(context, f).then((_) => _load()),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Expanded(
-                              child: _poster(context, f.pic, fav: true)),
+                              child: _poster(context, f.cover,
+                                  fav: true, icon: _favIcon(f.kind))),
                           const SizedBox(height: 6),
-                          Text(f.name,
+                          Text(f.title,
                               maxLines: 2, overflow: TextOverflow.ellipsis),
-                          Text(f.remarks,
+                          Text(f.subtitle,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -497,7 +595,7 @@ class _MorePageState extends State<_MorePage> {
 
   Future<void> _load() async {
     final h = await Store.loadHistory();
-    final f = await Store.loadFavorites();
+    final f = await Favorites.loadAll();
     final inc = await Store.loadIncognito();
     if (mounted) {
       setState(() {
@@ -528,6 +626,15 @@ class _MorePageState extends State<_MorePage> {
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
           ),
+          // 玻璃感：细亮边 + 柔和投影，不上 blur 保性能。
+          border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.18),
+              blurRadius: 16,
+              offset: const Offset(0, 6),
+            ),
+          ],
           borderRadius: BorderRadius.circular(24),
         ),
         child: Column(
@@ -889,7 +996,7 @@ class _HistoryPageState extends State<_HistoryPage> {
       '${(sec ~/ 60).toString().padLeft(2, '0')}:${(sec % 60).toString().padLeft(2, '0')}';
 }
 
-/// 收藏（仿映匣：分类胶囊 + 网格）。
+/// 收藏（仿映匣：分类页签横向滚动 + 网格，长按取消收藏）。
 class _FavoritesPage extends StatefulWidget {
   const _FavoritesPage();
 
@@ -898,8 +1005,21 @@ class _FavoritesPage extends StatefulWidget {
 }
 
 class _FavoritesPageState extends State<_FavoritesPage> {
-  List<Favorite> _favs = [];
-  String _filter = '全部';
+  List<FavEntry> _favs = [];
+  bool _loading = true;
+
+  /// all / video / music / comic / novel / audiobook / live
+  String _filter = 'all';
+
+  static const _tabs = [
+    ('all', '全部'),
+    ('video', '影片'),
+    ('music', '音乐'),
+    ('comic', '漫画'),
+    ('novel', '小说'),
+    ('audiobook', '听书'),
+    ('live', '直播'),
+  ];
 
   @override
   void initState() {
@@ -908,85 +1028,108 @@ class _FavoritesPageState extends State<_FavoritesPage> {
   }
 
   Future<void> _load() async {
-    final f = await Store.loadFavorites();
-    if (mounted) setState(() => _favs = f);
+    final f = await Favorites.loadAll();
+    if (mounted) {
+      setState(() {
+        _favs = f;
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _remove(FavEntry f) async {
+    await Favorites.remove(f);
+    await _load();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已取消收藏「${f.title}」')));
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final list = _filter == '我喜欢的歌曲' ? <Favorite>[] : _favs;
+    final list =
+        _filter == 'all' ? _favs : _favs.where((f) => f.kind == _filter).toList();
+    final emptyLabel = _filter == 'all'
+        ? '暂无收藏'
+        : '暂无${FavEntry.labelOf(_filter)}收藏';
     return Scaffold(
       appBar: AppBar(title: const Text('收藏')),
       body: Column(
         children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: Row(
+          SizedBox(
+            height: 52,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
               children: [
-                for (final f in ['全部', '影片', '我喜欢的歌曲'])
+                for (final (kind, label) in _tabs)
                   Padding(
                     padding: const EdgeInsets.only(right: 10),
                     child: ChoiceChip(
-                      label: Text(f),
-                      selected: _filter == f,
-                      onSelected: (_) => setState(() => _filter = f),
+                      label: Text(label),
+                      selected: _filter == kind,
+                      onSelected: (_) => setState(() => _filter = kind),
                     ),
                   ),
               ],
             ),
           ),
           Expanded(
-            child: list.isEmpty
-                ? Center(
-                    child: Text('暂无收藏',
-                        style: TextStyle(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurfaceVariant)))
-                : GridView.builder(
-                    padding: const EdgeInsets.all(16),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      mainAxisSpacing: 16,
-                      crossAxisSpacing: 12,
-                      childAspectRatio: 0.52,
-                    ),
-                    itemCount: list.length,
-                    itemBuilder: (ctx, i) {
-                      final f = list[i];
-                      return GestureDetector(
-                        onTap: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) =>
-                                DetailPage(site: f.site, vod: f.toVod()),
-                          ),
-                        ).then((_) => _load()),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                                child: _poster(context, f.pic, fav: true)),
-                            const SizedBox(height: 6),
-                            Text(f.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontSize: 15, fontWeight: FontWeight.w600)),
-                            Text(f.remarks,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 12,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant)),
-                          ],
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : list.isEmpty
+                    ? Center(
+                        child: Text(emptyLabel,
+                            style: TextStyle(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant)))
+                    : GridView.builder(
+                        padding: const EdgeInsets.all(16),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 3,
+                          mainAxisSpacing: 16,
+                          crossAxisSpacing: 12,
+                          childAspectRatio: 0.52,
                         ),
-                      );
-                    },
-                  ),
+                        itemCount: list.length,
+                        itemBuilder: (ctx, i) {
+                          final f = list[i];
+                          return GestureDetector(
+                            onTap: () =>
+                                _openFav(context, f).then((_) => _load()),
+                            onLongPress: () => _remove(f),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                    child: _poster(context, f.cover,
+                                        fav: true, icon: _favIcon(f.kind))),
+                                const SizedBox(height: 6),
+                                Text(f.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w600)),
+                                Text(
+                                    _filter == 'all'
+                                        ? '${FavEntry.labelOf(f.kind)}${f.subtitle.isEmpty ? '' : ' · ${f.subtitle}'}'
+                                        : f.subtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant)),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
           ),
         ],
       ),

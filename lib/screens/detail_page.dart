@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../models/models.dart';
+import '../services/cover_image.dart';
+import '../services/hls_proxy.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
@@ -52,6 +54,7 @@ class _DetailPageState extends State<DetailPage> {
         _loading = false;
         if (d == null) _error = '详情加载失败';
       });
+      _prefetchFirstEpisode();
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -64,10 +67,39 @@ class _DetailPageState extends State<DetailPage> {
   bool _isDirect(String url) =>
       url.contains('.m3u8') || url.contains('.mp4') || url.contains('.flv');
 
+  // 预解析缓存：详情页打开即后台解析第一集并预热 HLS 清单
+  // （HlsProxy.prepare 结果有 2 分钟缓存），用户点播放时
+  // 解析+清单探测已完成，起播只剩播放器初始化。
+  // 签名播放链接一般小时级有效，缓存 10 分钟内复用安全；
+  // 解析失败不缓存，点播时走原路径重试并提示。
+  final _resolveCache =
+      <String, ({String url, Map<String, String> headers, DateTime at})>{};
+
+  void _prefetchFirstEpisode() {
+    final lines = (_detail ?? widget.vod).episodes;
+    if (lines.isEmpty || lines.first.$2.isEmpty) return;
+    final (line, eps) = lines.first;
+    final (epName, rawUrl) = eps.first;
+    _resolve(line, epName, rawUrl, quiet: true).then((r) {
+      if (r != null) {
+        // 预热清单去广告探测；无广告仍直连，不改变播放路径。
+        HlsProxy.prepare(r.url, r.headers);
+      }
+    }).catchError((_) {});
+  }
+
   /// 解析一集的播放地址（爬虫源先经 spider.play，直链直接用）。
-  /// 失败返回 null 并 toast 原因；播放页切集/切线路也走这里。
+  /// 失败返回 null 并 toast 原因（quiet 预取时静默）；
+  /// 播放页切集/切线路也走这里。
   Future<({String url, Map<String, String> headers})?> _resolve(
-      String line, String epName, String url) async {
+      String line, String epName, String url,
+      {bool quiet = false}) async {
+    final cacheKey = '$line|$epName|$url';
+    final hit = _resolveCache[cacheKey];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 10)) {
+      return (url: hit.url, headers: hit.headers);
+    }
     var headers = <String, String>{};
     final spider = spiderFor(widget.site);
     if (spider != null && !_isDirect(url)) {
@@ -76,7 +108,7 @@ class _DetailPageState extends State<DetailPage> {
         url = r.url;
         headers = r.headers;
         if (r.parse && !_isDirect(url)) {
-          if (mounted) {
+          if (!quiet && mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
             );
@@ -84,7 +116,7 @@ class _DetailPageState extends State<DetailPage> {
           return null;
         }
       } catch (e) {
-        if (mounted) {
+        if (!quiet && mounted) {
           ScaffoldMessenger.of(context)
               .showSnackBar(SnackBar(content: Text('获取播放地址失败：$e')));
         }
@@ -92,13 +124,15 @@ class _DetailPageState extends State<DetailPage> {
       }
     }
     if (!_isDirect(url)) {
-      if (mounted) {
+      if (!quiet && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
         );
       }
       return null;
     }
+    _resolveCache[cacheKey] =
+        (url: url, headers: headers, at: DateTime.now());
     return (url: url, headers: headers);
   }
 
@@ -166,12 +200,14 @@ class _DetailPageState extends State<DetailPage> {
                     if (vod.pic.isNotEmpty)
                       ClipRRect(
                         borderRadius: BorderRadius.circular(8),
-                        child: Image.network(vod.pic,
-                            headers: vod.picHeaders.isEmpty
-                                ? null
-                                : vod.picHeaders,
-                            width: 110, height: 154, fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) =>
+                        child: CoverImage(
+                            url: vod.pic,
+                            headers: vod.picHeaders,
+                            width: 110,
+                            height: 154,
+                            fit: BoxFit.cover,
+                            cacheWidth: 330,
+                            placeholder:
                                 const SizedBox(width: 110, height: 154)),
                       ),
                     const SizedBox(width: 16),

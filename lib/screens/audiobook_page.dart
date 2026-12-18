@@ -46,9 +46,12 @@ Widget _bookCover(String url, {double width = 54, double height = 72}) {
   );
 }
 
-/// 听书主页（更多 → 听书）。
+/// 听书主页（更多 → 听书 / 点播源点听书源）：独立听书页，
+/// 继续听 / 我的书架 / 听书源，不经小说页。
 class AudiobookPage extends StatefulWidget {
-  const AudiobookPage({super.key});
+  /// 从点播源点某个听书源进来时带上，该源展开的插件排最前。
+  final MediaSourceEntry? initialEntry;
+  const AudiobookPage({super.key, this.initialEntry});
 
   @override
   State<AudiobookPage> createState() => _AudiobookPageState();
@@ -60,6 +63,7 @@ class _AudiobookPageState extends State<AudiobookPage> {
   List<Map<String, dynamic>> _shelf = [];
   List<MediaPlugin> _plugins = [];
   List<MediaSourceEntry> _entries = [];
+  final List<String> _pluginOrigins = [];
 
   @override
   void initState() {
@@ -73,22 +77,44 @@ class _AudiobookPageState extends State<AudiobookPage> {
       _continue = prog.isEmpty ? null : prog.first;
       // 书架：小说收藏 + 阅读历史，按书去重（收藏在前）
       final favs = (await Store.loadJsonList('media_favorites'))
-          .where((e) => e['kind'] == 'novel')
+          .where((e) => e['kind'] == 'novel' || e['kind'] == 'audiobook')
           .toList();
       final hist = (await Store.loadJsonList('media_read_progress'))
-          .where((e) => e['kind'] == 'novel')
+          .where((e) => e['kind'] == 'novel' || e['kind'] == 'audiobook')
           .toList();
       final seen = <String>{};
       _shelf = [
         for (final e in [...favs, ...hist])
           if (e['plugin'] is Map && seen.add('${e['key']}')) e
       ];
-      _entries = await MediaSources.load(MediaKind.novel);
+      // 听书源 = audiobook 条目（ctts 插件）+ novel 条目（Legado
+      // 文本源走 TTS、有声源走音频），按 origin 去重。
+      final audioEntries = await MediaSources.load(MediaKind.audiobook);
+      final novelEntries = await MediaSources.load(MediaKind.novel);
+      final seenOrigins = <String>{};
+      _entries = [
+        for (final e in [...audioEntries, ...novelEntries])
+          if (seenOrigins.add(e.origin)) e
+      ];
       _plugins = [];
+      _pluginOrigins.clear();
       for (final e in _entries) {
         try {
-          _plugins.addAll(await MediaSources.expand(e));
+          final expanded = await MediaSources.expand(e);
+          _plugins.addAll(expanded);
+          _pluginOrigins.addAll(List.filled(expanded.length, e.origin));
         } catch (_) {}
+      }
+      // 点播源点进来的那个源排最前，方便直接点开。
+      final initialOrigin = widget.initialEntry?.origin;
+      if (initialOrigin != null && _plugins.length > 1) {
+        final order = List.generate(_plugins.length, (i) => i)
+          ..sort((a, b) {
+            final aHit = _pluginOrigins[a] == initialOrigin ? 0 : 1;
+            final bHit = _pluginOrigins[b] == initialOrigin ? 0 : 1;
+            return aHit != bHit ? aHit - bHit : a - b;
+          });
+        _plugins = [for (final i in order) _plugins[i]];
       }
     } catch (_) {}
     if (mounted) setState(() => _loading = false);
@@ -148,7 +174,9 @@ class _AudiobookPageState extends State<AudiobookPage> {
       context,
       MaterialPageRoute(
         builder: (_) => MediaDetailPage(
-          kind: MediaKind.novel,
+          kind: plugin.format == 'ctts'
+              ? MediaKind.audiobook
+              : MediaKind.novel,
           plugin: plugin,
           item: MediaItem(
             id: '${e['itemId']}',
@@ -253,7 +281,7 @@ class _AudiobookPageState extends State<AudiobookPage> {
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: Text(
                           _entries.isEmpty
-                              ? '还没有小说源，点右上角添加（Legado 书源 / iDuanju 订阅）'
+                              ? '还没有听书源，点右上角添加（听书插件 zip / Legado 书源）'
                               : '已保存 ${_entries.length} 个源，但没有可用的',
                           style: TextStyle(color: cs.onSurfaceVariant)),
                     ),
@@ -272,7 +300,9 @@ class _AudiobookPageState extends State<AudiobookPage> {
                         context,
                         MaterialPageRoute(
                           builder: (_) => MediaHomePage(
-                            kind: MediaKind.novel,
+                            kind: p.format == 'ctts'
+                                ? MediaKind.audiobook
+                                : MediaKind.novel,
                             audiobook: true,
                             initialPlugin: p,
                           ),

@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../services/favorites.dart';
 import '../services/file_pick.dart';
 import '../services/media_sources.dart';
 import '../services/tvbox.dart';
@@ -24,7 +25,7 @@ import 'name_remark_dialog.dart';
 /// 继续阅读 / 收藏 / 浏览 + 源选择器，海报网格，黑底大标题。
 
 const _progressKey = 'media_read_progress';
-const _mediaFavKey = 'media_favorites';
+const _mediaFavKey = Favorites.mediaKey;
 
 Future<List<Map<String, dynamic>>> _loadProgress() =>
     Store.loadJsonList(_progressKey);
@@ -170,7 +171,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
         final group = await pickGroup(context);
         if (group == null || !context.mounted) return false;
         final entry = MediaSourceEntry(
-          kind: MediaKind.novel,
+          kind: MediaKind.audiobook,
           name: zip.name,
           origin: Uri.directory(zip.dir).toString(),
           format: 'ctts',
@@ -178,7 +179,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
           version: zip.version,
           group: group,
         );
-        final entries = await MediaSources.load(MediaKind.novel);
+        final entries = await MediaSources.load(MediaKind.audiobook);
         final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
         if (oldIdx >= 0) {
           final old = entries.removeAt(oldIdx);
@@ -190,7 +191,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
         } else {
           entries.add(entry);
         }
-        await MediaSources.save(MediaKind.novel, entries);
+        await MediaSources.save(MediaKind.audiobook, entries);
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: Text('已导入听书插件「${zip.name}」，到「听书」页使用')));
         return true;
@@ -239,17 +240,22 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
       'venera' || 'venera-repo' => MediaKind.comic,
       'legado' => MediaKind.novel,
       'lx' => MediaKind.music,
-      'ctts' => MediaKind.novel,
+      'ctts' => MediaKind.audiobook,
       _ => kind,
     };
-    if (expect != kind) {
+    // 听书页添加 Legado 书源：存小说名下，听书页书架/源列表会一并读取。
+    final targetKind =
+        (kind == MediaKind.audiobook && format == 'legado')
+            ? MediaKind.novel
+            : kind;
+    if (expect != kind && targetKind == kind) {
       toast('这是${expect.label}源，请到「${expect.label}」页添加');
       return false;
     }
     final name = manualName.isNotEmpty
         ? manualName
         : MediaSources.suggestName(origin, text, format);
-    final entries = await MediaSources.load(kind);
+    final entries = await MediaSources.load(targetKind);
     final idx = entries.indexWhere((e) => e.origin == origin);
     final version = TvBox.parseVersion(text) ?? '';
     var group = idx >= 0 ? entries[idx].group : '';
@@ -260,7 +266,7 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
       group = picked;
     }
     var entry = MediaSourceEntry(
-      kind: kind,
+      kind: targetKind,
       name: name,
       origin: origin,
       format: format,
@@ -304,7 +310,7 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
       entries.add(entry);
     }
     await writeFile?.call();
-    await MediaSources.save(kind, entries);
+    await MediaSources.save(targetKind, entries);
     final vText = version.isEmpty
         ? ''
         : ' v${version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}';
@@ -459,6 +465,7 @@ String _emptyHint(MediaKind kind) => switch (kind) {
       MediaKind.music => '可添加 MusicFree .js 源/订阅或 iDuanju 订阅',
       MediaKind.comic => '可添加 Venera .js 源/仓库或 iDuanju 订阅',
       MediaKind.novel => '可添加 Legado 书源或 iDuanju 订阅',
+      MediaKind.audiobook => '可导入听书插件 zip，或添加 Legado 书源',
     };
 
 /// 音乐/漫画/小说主页（仿映匣漫画页排版）。
@@ -503,6 +510,11 @@ class _MediaHomePageState extends State<MediaHomePage> {
   MediaKind get kind => widget.kind;
   bool get _isMusic => kind == MediaKind.music;
 
+  /// 听书流程：kind=audiobook 或从听书页带 audiobook 标记进来，
+  /// 标题/浏览/搜索都按听书显示，不再落成「小说」。
+  bool get _isAudiobook => widget.audiobook || kind == MediaKind.audiobook;
+  String get _label => _isAudiobook ? '听书' : kind.label;
+
   @override
   void initState() {
     super.initState();
@@ -526,8 +538,12 @@ class _MediaHomePageState extends State<MediaHomePage> {
       _progress = (await _loadProgress())
           .where((e) => e['kind'] == kind.name)
           .toList();
-      _favs =
-          (await _loadMediaFavs()).where((e) => e['kind'] == kind.name).toList();
+      // 听书流程收藏 kind=audiobook，Legado 书源旧收藏 kind=novel，一并显示。
+      _favs = (await _loadMediaFavs())
+          .where((e) => _isAudiobook
+              ? (e['kind'] == 'audiobook' || e['kind'] == 'novel')
+              : e['kind'] == kind.name)
+          .toList();
       _plugins = [];
       final pluginOrigins = <String>[];
       for (final e in _entries) {
@@ -674,7 +690,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                 kind: kind,
                 plugin: plugin,
                 item: item,
-                audiobook: widget.audiobook),
+                audiobook: _isAudiobook),
       ),
     ).then((_) => _loadAll());
   }
@@ -682,6 +698,19 @@ class _MediaHomePageState extends State<MediaHomePage> {
   void _openProgress(Map<String, dynamic> e) {
     final plugin = MediaPlugin.fromJson(
         (e['plugin'] as Map).cast<String, dynamic>());
+    if (e['kind'] == 'music' && e['track'] is Map) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => MusicPlayerPage(
+            plugin: plugin,
+            tracks: [(e['track'] as Map).cast<String, dynamic>()],
+            index: 0,
+          ),
+        ),
+      ).then((_) => _loadAll());
+      return;
+    }
     _plugin = plugin;
     _openItem(MediaItem(
       id: '${e['itemId']}',
@@ -754,9 +783,39 @@ class _MediaHomePageState extends State<MediaHomePage> {
           '${t['artist'] ?? ''}${(t['album'] ?? '').toString().isNotEmpty ? ' · ${t['album']}' : ''}',
           maxLines: 1,
           overflow: TextOverflow.ellipsis),
-      trailing: Text(
-          _fmtDur((t['duration'] as num?)?.toInt() ?? 0),
-          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(_fmtDur((t['duration'] as num?)?.toInt() ?? 0),
+              style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          Builder(builder: (ctx) {
+            final plugin = _plugin;
+            final fav = plugin != null &&
+                _favs.any((e) => e['key'] == Favorites.musicKey(plugin, t));
+            return IconButton(
+              tooltip: fav ? '取消收藏' : '收藏',
+              icon: Icon(fav ? Icons.favorite : Icons.favorite_border,
+                  color: fav ? Colors.pinkAccent : null),
+              onPressed: plugin == null
+                  ? null
+                  : () async {
+                      final now = await Favorites.toggleMedia(
+                          Favorites.musicEntry(plugin, t));
+                      _favs = (await _loadMediaFavs())
+                          .where((e) => e['kind'] == 'music')
+                          .toList();
+                      if (mounted) {
+                        setState(() {});
+                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                            content:
+                                Text(now ? '已收藏到我喜欢的歌曲' : '已取消收藏')));
+                      }
+                    },
+            );
+          }),
+        ],
+      ),
       onTap: () {
         final plugin = _plugin;
         if (plugin == null) return;
@@ -775,7 +834,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.audiobook ? '听书 · ${kind.label}' : kind.label),
+        title: Text(_label),
         actions: [
           IconButton(
             tooltip: '源管理',
@@ -804,7 +863,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
               child: ListView(
                 children: [
                   if (!_isMusic && _progress.isNotEmpty) ...[
-                    _sectionTitle('继续阅读'),
+                    _sectionTitle(_isAudiobook ? '继续听' : '继续阅读'),
                     SizedBox(
                       height: 205,
                       child: ListView.separated(
@@ -824,8 +883,8 @@ class _MediaHomePageState extends State<MediaHomePage> {
                       ),
                     ),
                   ],
-                  if (!_isMusic && _favs.isNotEmpty) ...[
-                    _sectionTitle('收藏'),
+                  if (_favs.isNotEmpty) ...[
+                    _sectionTitle(_isMusic ? '我喜欢的歌曲' : '收藏'),
                     SizedBox(
                       height: 205,
                       child: ListView.separated(
@@ -845,7 +904,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                       ),
                     ),
                   ],
-                  _sectionTitle(_isMusic ? '浏览音乐' : '浏览${kind.label}'),
+                  _sectionTitle(_isMusic ? '浏览音乐' : '浏览$_label'),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Row(
@@ -894,7 +953,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                     child: TextField(
                       controller: _searchCtl,
                       decoration: InputDecoration(
-                        hintText: _isMusic ? '搜索歌曲 / 歌手' : '搜索${kind.label}',
+                        hintText: _isMusic ? '搜索歌曲 / 歌手' : '搜索$_label',
                         prefixIcon: const Icon(Icons.search),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(28),
@@ -919,7 +978,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                         children: [
                           Text(
                               _entries.isEmpty
-                                  ? '还没有${kind.label}源\n${_emptyHint(kind)}'
+                                  ? '还没有$_label源\n${_emptyHint(kind)}'
                                   : '已保存 ${_entries.length} 个源，但暂时没能展开\n${_emptyHint(kind)}\n可在源管理里点「重新识别」重试',
                               textAlign: TextAlign.center,
                               style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
@@ -930,7 +989,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                                 await _loadAll();
                               }
                             },
-                            child: Text('添加${kind.label}源'),
+                            child: Text('添加$_label源'),
                           ),
                         ],
                       ),
@@ -1063,23 +1122,28 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   }
 
   Future<void> _toggleFav() async {
-    final favs = await _loadMediaFavs();
-    if (_fav) {
-      favs.removeWhere((e) => e['key'] == _key);
-    } else {
-      favs.insert(0, {
-        'key': _key,
-        'kind': widget.kind.name,
-        'itemId': widget.item.id,
-        'title': _title,
-        'cover': _coverUrl,
-        'pluginName': widget.plugin.name,
-        'plugin': widget.plugin.toJson(),
-        'addedAtMs': DateTime.now().millisecondsSinceEpoch,
-      });
+    // 听书流程（ctts 或从听书页进的 Legado 书）收藏归听书分类，
+    // 不再混进小说；key 保持旧格式，旧收藏仍能识别/取消。
+    final favKind =
+        (widget.audiobook || widget.kind == MediaKind.audiobook)
+            ? 'audiobook'
+            : widget.kind.name;
+    final now = await Favorites.toggleMedia({
+      'key': _key,
+      'kind': favKind,
+      'itemId': widget.item.id,
+      'title': _title,
+      'cover': _coverUrl,
+      'subtitle': _author.isNotEmpty ? _author : widget.plugin.name,
+      'pluginName': widget.plugin.name,
+      'plugin': widget.plugin.toJson(),
+      'addedAtMs': DateTime.now().millisecondsSinceEpoch,
+    });
+    if (mounted) {
+      setState(() => _fav = now);
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(now ? '已收藏' : '已取消收藏')));
     }
-    await Store.saveJsonList(_mediaFavKey, favs);
-    if (mounted) setState(() => _fav = !_fav);
   }
 
   Future<void> _downloadChapter(int index) async {
@@ -1150,7 +1214,8 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
       ).then((_) => _load());
       return;
     }
-    if (widget.audiobook && widget.kind == MediaKind.novel) {
+    if ((widget.audiobook || widget.kind == MediaKind.audiobook) &&
+        widget.kind != MediaKind.comic) {
       Navigator.push(
         context,
         MaterialPageRoute(
@@ -1201,6 +1266,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
         title: Text(_title, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
           IconButton(
+            tooltip: _fav ? '取消收藏' : '收藏',
             icon: Icon(_fav ? Icons.favorite : Icons.favorite_border,
                 color: _fav ? Colors.pinkAccent : null),
             onPressed: _toggleFav,
@@ -1254,14 +1320,14 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                                     ? null
                                     : () => _openChapter(
                                         continueIndex < 0 ? 0 : continueIndex),
-                                icon: Icon(widget.plugin.audio || widget.audiobook
+                                icon: Icon(widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook
                                     ? Icons.headphones
                                     : Icons.play_arrow),
                                 label: Text(_progress == null
-                                    ? (widget.plugin.audio || widget.audiobook
+                                    ? (widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook
                                         ? '开始收听'
                                         : '开始阅读')
-                                    : '${widget.plugin.audio || widget.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}'),
+                                    : '${widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}'),
                               ),
                               const SizedBox(height: 8),
                               OutlinedButton.icon(
@@ -1782,6 +1848,7 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
   String? _error;
   String _quality = '320k';
   bool _showLyrics = false;
+  bool _fav = false;
   List<({int sec, String text})> _lyrics = [];
 
   Map<String, dynamic> get _track => widget.tracks[_index];
@@ -1798,7 +1865,15 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
     super.dispose();
   }
 
+  Future<void> _refreshFav() async {
+    if (widget.plugin.audio) return; // 有声书章节不按歌曲收藏
+    final fav = await Favorites.isMediaFav(
+        Favorites.musicKey(widget.plugin, _track));
+    if (mounted) setState(() => _fav = fav);
+  }
+
   Future<void> _play() async {
+    _refreshFav();
     setState(() {
       _loading = true;
       _error = null;
@@ -1863,6 +1938,21 @@ class _MusicPlayerPageState extends State<MusicPlayerPage> {
       appBar: AppBar(
         title: Text(widget.plugin.name),
         actions: [
+          if (!widget.plugin.audio)
+            IconButton(
+              tooltip: _fav ? '取消收藏' : '收藏',
+              icon: Icon(_fav ? Icons.favorite : Icons.favorite_border,
+                  color: _fav ? Colors.pinkAccent : null),
+              onPressed: () async {
+                final now = await Favorites.toggleMedia(
+                    Favorites.musicEntry(widget.plugin, _track));
+                if (mounted) {
+                  setState(() => _fav = now);
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                      content: Text(now ? '已收藏到我喜欢的歌曲' : '已取消收藏')));
+                }
+              },
+            ),
           IconButton(
             tooltip: '下载到离线缓存',
             icon: const Icon(Icons.download),

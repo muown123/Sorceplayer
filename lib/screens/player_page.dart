@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
+import 'package:native_picture_in_picture/native_picture_in_picture.dart';
+import 'package:native_picture_in_picture/pip_event.dart';
 import 'package:video_player/video_player.dart';
 
 import '../models/models.dart';
@@ -102,6 +104,18 @@ class _PlayerPageState extends State<PlayerPage> {
   List<(String, String)> _qualities = [];
   String? _qualityLabel;
 
+  // 画中画：video_player 是纹理渲染拿不到 AVPlayerLayer，PiP 用
+  // native_picture_in_picture 的第二原生播放器（iOS AVKit /
+  // Android ExoPlayer），与主播放器同步位置、互斥出声。
+  // 仅 iOS/Android；Windows 无实现，按钮隐藏。
+  final NativePictureInPicture _pip = NativePictureInPicture();
+  StreamSubscription<PipEvent>? _pipSub;
+  bool _pipSupported = false;
+  bool _pipReady = false;
+  bool _pipActive = false;
+  bool _wasPlayingBeforePip = false;
+  String? _pipSourceUrl; // 已喂给原生播放器的原始地址，去重防重复 init
+
   bool get _hasContext => widget.lines.isNotEmpty && widget.resolver != null;
   bool get _hasNext =>
       _hasContext && _epIdx + 1 < widget.lines[_lineIdx].$2.length;
@@ -133,8 +147,14 @@ class _PlayerPageState extends State<PlayerPage> {
     _speed = vals[2] as double;
     await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
     if (widget.record) {
-      _saveTimer =
-          Timer.periodic(const Duration(seconds: 5), (_) => _save());
+      _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+        _save();
+        // PiP 待命位置跟随主播放器，切后台自动 PiP 才从当前处续上
+        final v = _video;
+        if (_pipReady && !_pipActive && v != null && v.value.isPlaying) {
+          unawaited(_pip.seekTo(v.value.position).catchError((_) {}));
+        }
+      });
     }
     _armHideTimer();
   }
@@ -227,6 +247,9 @@ class _PlayerPageState extends State<PlayerPage> {
         _autoNextFired = false;
       });
       _save();
+      // PiP 原生播放器提前备好（切后台自动 PiP 要求进后台前已 init）；
+      // 异步不挡播放，失败只隐藏按钮不打扰。
+      unawaited(_setupPip(playUrl, url, headers));
       if (preparedQualities.isEmpty) _loadQualities(url, headers);
     } catch (e) {
       controller?.dispose();
@@ -287,6 +310,78 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_seeking && !v.value.isBuffering) _seeking = false;
     // 进度条刷新：控制栏可见或拖动中才重绘，省电
     if (_showControls || _seekPreview != null || _seeking) setState(() {});
+  }
+
+  /// 备好 PiP 原生播放器：地址经本地代理带 headers（原生播放器
+  /// 带不了 Referer 等头），本地文件直接给 file://。
+  Future<void> _setupPip(
+      String playUrl, String rawUrl, Map<String, String> headers) async {
+    if (!Platform.isIOS && !Platform.isAndroid) return;
+    if (_pipSourceUrl == rawUrl && _pipReady) return;
+    try {
+      if (!_pipSupported) {
+        _pipSupported = await _pip.isPipSupported();
+        if (!_pipSupported) return;
+        _pipSub ??= _pip.onPipEvent.listen(_onPipEvent);
+        // Android 自动 PiP 显示的是 Activity 界面而非视频，只手动进；
+        // iOS 保留自动（上滑回桌面自动进 PiP）。
+        if (Platform.isAndroid) await _pip.setAutoPipEnabled(false);
+      }
+      final pipUrl = rawUrl.startsWith('file://')
+          ? rawUrl
+          : await HlsProxy.wrapForExternalPlayer(playUrl, headers);
+      await _pip.initialize(pipUrl);
+      await _pip.pause(); // 原生播放器只在 PiP 里出声，平时静默待命
+      final pos = _video?.value.position;
+      if (pos != null && pos > Duration.zero) await _pip.seekTo(pos);
+      _pipSourceUrl = rawUrl;
+      _pipReady = true;
+      if (mounted) setState(() {});
+    } catch (_) {
+      _pipReady = false;
+    }
+  }
+
+  void _onPipEvent(PipEvent event) {
+    final v = _video;
+    if (event == PipEvent.willStart) {
+      _pipActive = true;
+      _wasPlayingBeforePip = v?.value.isPlaying ?? false;
+      // 原生播放器接管：先对齐位置再暂停主播放器，避免双路出声
+      if (v != null) {
+        unawaited(() async {
+          try {
+            await _pip.seekTo(v.value.position);
+            await _pip.play();
+          } catch (_) {}
+        }());
+        v.pause();
+      }
+    } else if (event == PipEvent.restoreUI || event == PipEvent.didStop) {
+      _pipActive = false;
+      unawaited(() async {
+        try {
+          final pos = await _pip.getPosition();
+          await _pip.pause();
+          if (v != null && mounted) {
+            await v.seekTo(pos);
+            if (_wasPlayingBeforePip) await v.play();
+          }
+        } catch (_) {}
+      }());
+      _save();
+    }
+  }
+
+  Future<void> _startPip() async {
+    final v = _video;
+    if (v == null || !_pipReady) return;
+    try {
+      await _pip.seekTo(v.value.position);
+      await _pip.startPiP();
+    } catch (e) {
+      if (mounted) _hint('画中画启动失败');
+    }
   }
 
   Future<void> _playEpisode(int lineIdx, int epIdx) async {
@@ -444,6 +539,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _hideTimer?.cancel();
     _tapSeekTimer?.cancel();
     _save();
+    _pipSub?.cancel();
+    if (Platform.isIOS || Platform.isAndroid) {
+      unawaited(_pip.dispose().catchError((_) {}));
+    }
     _video?.removeListener(_onTick);
     _video?.dispose();
     SystemChrome.setPreferredOrientations(DeviceOrientation.values);
@@ -895,6 +994,13 @@ class _PlayerPageState extends State<PlayerPage> {
                           onPressed: _showEpisodes,
                           child: const Text('选集',
                               style: TextStyle(color: Colors.white)),
+                        ),
+                      if (_pipSupported && _pipReady)
+                        IconButton(
+                          tooltip: '画中画',
+                          icon: const Icon(Icons.picture_in_picture_alt,
+                              color: Colors.white),
+                          onPressed: _startPip,
                         ),
                       IconButton(
                         tooltip: _landscape ? '退出全屏' : '全屏',

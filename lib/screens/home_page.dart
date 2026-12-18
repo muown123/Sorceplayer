@@ -14,6 +14,7 @@ import '../services/media_sources.dart';
 import '../services/source_detect.dart';
 import '../services/zip_import.dart';
 import '../services/tvbox.dart';
+import 'audiobook_page.dart';
 import 'detail_page.dart';
 import 'group_picker.dart';
 import 'live_page.dart';
@@ -190,7 +191,7 @@ class _HomePageState extends State<HomePage> {
           userNamed: _subs[idx].userNamed || sub.userNamed);
       setState(() => _subs = [..._subs]..[idx] = sub);
       await Store.saveSubscriptions(_subs);
-      await _openSubscription(sub);
+      await _openSubscription(sub, forceFresh: true);
       return;
     }
     setState(() => _subs = [..._subs, sub]);
@@ -264,6 +265,7 @@ class _HomePageState extends State<HomePage> {
       setState(() => _subs = [..._subs, sub]);
     }
     await Store.saveSubscriptions(_subs);
+    if (updated) await TvBox.invalidateCache(sub.url);
     if (updated && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           content: Text(sub.version.isEmpty
@@ -322,7 +324,7 @@ class _HomePageState extends State<HomePage> {
         final zip = await ZipImport.extract(bytes, f.name);
         if (zip.format == 'ctts') {
           final entry = MediaSourceEntry(
-            kind: MediaKind.novel,
+            kind: MediaKind.audiobook,
             name: zip.name,
             origin: Uri.directory(zip.dir).toString(),
             format: 'ctts',
@@ -330,7 +332,7 @@ class _HomePageState extends State<HomePage> {
             version: zip.version,
             group: group,
           );
-          final entries = await MediaSources.load(MediaKind.novel);
+          final entries = await MediaSources.load(MediaKind.audiobook);
           final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
           if (oldIdx >= 0) {
             final old = entries.removeAt(oldIdx);
@@ -342,7 +344,7 @@ class _HomePageState extends State<HomePage> {
           } else {
             entries.add(entry);
           }
-          await MediaSources.save(MediaKind.novel, entries);
+          await MediaSources.save(MediaKind.audiobook, entries);
           await _load();
           _toast('已导入听书插件「${zip.name}」，到「听书」页展开使用');
           return;
@@ -393,11 +395,12 @@ class _HomePageState extends State<HomePage> {
         RegExp(r'\.(py|js|json|m3u|txt|zip)$', caseSensitive: false), '');
     final version = TvBox.parseVersion(text) ?? '';
 
-    // 媒体类：存到对应 kind（听书插件单文件存 novel）
+    // 媒体类：存到对应 kind（听书独立 audiobook，不再混进小说）
     final mediaKind = switch (detected.target) {
       'music' => MediaKind.music,
       'comic' => MediaKind.comic,
-      'novel' || 'audiobook' => MediaKind.novel,
+      'novel' => MediaKind.novel,
+      'audiobook' => MediaKind.audiobook,
       _ => null,
     };
     if (mediaKind != null) {
@@ -520,7 +523,8 @@ class _HomePageState extends State<HomePage> {
     await Store.saveLiveSources(_lives);
   }
 
-  Future<void> _openSubscription(Subscription sub) async {
+  Future<void> _openSubscription(Subscription sub,
+      {bool forceFresh = false}) async {
     if (sub.url.startsWith('file://') &&
         sub.url.toLowerCase().endsWith('/index.js')) {
       final dir = TvBox.filePath(sub.url).replaceAll(RegExp(r'/[^/]+$'), '');
@@ -531,13 +535,33 @@ class _HomePageState extends State<HomePage> {
       }
     }
     if (!mounted) return;
+    // 有磁盘/内存缓存先秒进站点列表，后台刷新回写缓存与计数，
+    // 下次进入即新版；覆盖更新后 forceFresh 强制拉新。
+    if (!forceFresh) {
+      final cached = await TvBox.cachedSites(sub.url);
+      if (!mounted) return;
+      if (cached != null && cached.isNotEmpty) {
+        TvBox.refreshInBackground(sub.url, onUpdated: (count) {
+          _saveCount(sub.url, count);
+        });
+        // 预取第一个站首页，用户选站期间后台拉好。
+        SitePage.prefetchHome(cached.first);
+        await Navigator.push(
+          context,
+          MaterialPageRoute(
+              builder: (_) => _SiteListPage(sub: sub, sites: cached)),
+        );
+        return;
+      }
+    }
     showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (_) => const Center(child: CircularProgressIndicator()),
     );
     try {
-      final sites = await TvBox.fetchSites(sub.url);
+      final sites =
+          await TvBox.fetchSites(sub.url, forceRefresh: forceFresh);
       await _saveCount(sub.url, sites.length);
       if (!mounted) return;
       Navigator.pop(context);
@@ -547,6 +571,7 @@ class _HomePageState extends State<HomePage> {
         );
         return;
       }
+      SitePage.prefetchHome(sites.first);
       await Navigator.push(
         context,
         MaterialPageRoute(builder: (_) => _SiteListPage(sub: sub, sites: sites)),
@@ -1085,6 +1110,7 @@ class _HomePageState extends State<HomePage> {
                           '音乐',
                           '漫画',
                           '小说',
+                          '听书',
                           '网盘',
                           '账户',
                           '管理'
@@ -1322,11 +1348,13 @@ class _HomePageState extends State<HomePage> {
                             MediaKind.music => Icons.music_note,
                             MediaKind.comic => Icons.menu_book,
                             MediaKind.novel => Icons.book,
+                            MediaKind.audiobook => Icons.headphones,
                           },
                           iconColor: switch (kind) {
                             MediaKind.music => Colors.pinkAccent,
                             MediaKind.comic => Colors.amber,
                             MediaKind.novel => Colors.greenAccent,
+                            MediaKind.audiobook => Colors.tealAccent,
                           },
                           title: e.name,
                           subtitle: withRemark(
@@ -1373,11 +1401,14 @@ class _HomePageState extends State<HomePage> {
                                   value: 'group', child: Text('移动到分组')),
                             ],
                           ),
+                          // 听书源直接进独立听书页，不落小说页。
                           onTap: () => Navigator.push(
                             context,
                             MaterialPageRoute(
-                                builder: (_) =>
-                                    MediaHomePage(kind: kind, initialEntry: e)),
+                                builder: (_) => kind == MediaKind.audiobook
+                                    ? AudiobookPage(initialEntry: e)
+                                    : MediaHomePage(
+                                        kind: kind, initialEntry: e)),
                           ).then((_) => _load()),
                         ),
                       if ((_media[kind] ?? []).isEmpty)
