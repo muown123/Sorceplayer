@@ -39,6 +39,9 @@ jobs:
           if data.get('NSAppTransportSecurity') != {'NSAllowsLocalNetworking': True}:
               data['NSAppTransportSecurity'] = {'NSAllowsLocalNetworking': True}
               changed = True
+          if 'NSLocalNetworkUsageDescription' not in data:
+            data['NSLocalNetworkUsageDescription'] = '用于投屏时搜索局域网设备'
+            changed = True
           if 'NSPhotoLibraryAddUsageDescription' not in data:
               data['NSPhotoLibraryAddUsageDescription'] = '保存漫画图片到相册'
               changed = True
