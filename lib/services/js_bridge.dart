@@ -176,6 +176,11 @@ class JsBridge {
     int maxRounds = _maxRounds,
     PluginGuardContext? guard,
   }) async {
+    // 插件代码体积上限：超大脚本 evaluate 会长时间占主线程，
+    // 直接报错提示而不是拖死进程（音乐源已有同类上限）。
+    if (pluginCode.length > 2 * 1024 * 1024) {
+      throw Exception('插件代码过大（${pluginCode.length ~/ 1024}KB），已中止执行');
+    }
     final snapshot = Map<String, dynamic>.from(_storage);
     final cache = <dynamic>[];
     var cacheBytes = 0;
@@ -430,12 +435,27 @@ try {
           if (payload.isError) {
             throw Exception('JS 结果读取失败: ${payload.stringResult}');
           }
+          // 结果体积上限：异常插件返回巨型对象时 jsonDecode 会
+          // 撑爆内存，截断为明确报错。
+          if (payload.stringResult.length > 8 * 1024 * 1024) {
+            throw Exception('插件返回数据过大，已中止');
+          }
           final data =
               jsonDecode(payload.stringResult) as Map<String, dynamic>;
 
           if (data['need'] != null) {
             final need = data['need'] as Map<String, dynamic>;
-            final value = await _fulfill(need['kind'] as String, need['args'], guard);
+            final dynamic value;
+            try {
+              value =
+                  await _fulfill(need['kind'] as String, need['args'], guard);
+            } on Exception {
+              rethrow;
+            } catch (e) {
+              // FormatException/TypeError 等裸异常统一转可读报错，
+              // 界面提示而不是无声失败。
+              throw Exception('插件宿主请求失败（${need['kind']}）：$e');
+            }
             final encoded = jsonEncode(value);
             cacheBytes += encoded.length;
             if (cacheBytes > _maxCacheBytes) {
@@ -455,6 +475,11 @@ try {
           if (data['error'] != null) throw Exception(data['error']);
           if (data['done'] != true) throw Exception('插件执行未完成');
           _storage = Map<String, dynamic>.from(data['storage'] ?? {});
+          // storage 膨胀修剪：插件把整页 HTML 缓存进 storage 后，
+          // 每轮快照 jsonEncode + payload 回传都跟着膨胀。单值
+          // >64KB 的缓存项直接丢弃（下次重新抓），保进程。
+          _storage.removeWhere(
+              (_, v) => v is String && v.length > 64 * 1024);
           _persistStorage();
           return data['out'];
         }
@@ -635,11 +660,18 @@ try {
     // 验证墙下必超时且报错是裸 TimeoutException。宿主给下限
     // 30 秒、上限 60 秒；超时覆盖响应头+正文全程（旧实现只
     // 管 send，正文流可无限挂）；GET/HEAD 超时自动重试一次。
+    // 例外：插件给 <10 秒的是「多镜像逐个试」的单次预算
+    // （如 17RIP 每镜像 1.5-6 秒、总 deadline 30 秒），抬到
+    // 30 秒会让 10 个尝试叠到 300 秒、逐个弹验证，重放轮次
+    // 叠加把进程拖死（点开闪退）。这类短预算原样尊重且不重试。
     final pluginMs =
         ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 30000;
-    final effMs = pluginMs < 30000 ? 30000 : (pluginMs > 60000 ? 60000 : pluginMs);
-    final idempotent =
-        method.toUpperCase() == 'GET' || method.toUpperCase() == 'HEAD';
+    final shortBudget = pluginMs < 10000;
+    final effMs = shortBudget
+        ? (pluginMs < 1000 ? 1000 : pluginMs)
+        : (pluginMs < 30000 ? 30000 : (pluginMs > 60000 ? 60000 : pluginMs));
+    final idempotent = !shortBudget &&
+        (method.toUpperCase() == 'GET' || method.toUpperCase() == 'HEAD');
     http.StreamedResponse resp;
     List<int> bytes;
     var attempt = 0;
@@ -682,6 +714,10 @@ try {
           headers: headers,
           body: a['body'] is String ? a['body'] as String : '');
       if (silent != null && !challenged(silent)) return silent;
+      // 批量检测探针：不弹验证窗，抛明确原因由检测标黄。
+      if (PluginGuard.probing) {
+        throw Exception('需真人验证：${uri.host}');
+      }
       final solved = await PluginGuard.solveChallenge(
         ctx: guard,
         url: uri.toString(),

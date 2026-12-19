@@ -82,6 +82,85 @@ class EmbyStreamInfo {
   });
 }
 
+
+/// Emby/Jellyfin 条目（独立 Emby 页用，字段比 Vod 全）。
+class EmbyItem {
+  final String id;
+  final String name;
+  final String type; // Movie / Series / Episode / Video
+  final String poster;
+  final String backdrop;
+  final String overview;
+  final int? year;
+  final double rating;
+  final String officialRating;
+  final int runtimeMin;
+  final int childCount; // 剧集总集数 / 库条目数
+  final List<String> genres;
+  final List<({String name, String role, String image})> people;
+  final Map<String, String> providerIds;
+  final bool isFavorite;
+  final bool played;
+  final int positionSec; // UserData 续播位置
+  final int indexNumber; // 集号
+  final int parentIndexNumber; // 季号
+  final String seriesName;
+  final String premiereDate;
+  const EmbyItem({
+    required this.id,
+    required this.name,
+    this.type = '',
+    this.poster = '',
+    this.backdrop = '',
+    this.overview = '',
+    this.year,
+    this.rating = 0,
+    this.officialRating = '',
+    this.runtimeMin = 0,
+    this.childCount = 0,
+    this.genres = const [],
+    this.people = const [],
+    this.providerIds = const {},
+    this.isFavorite = false,
+    this.played = false,
+    this.positionSec = 0,
+    this.indexNumber = 0,
+    this.parentIndexNumber = 0,
+    this.seriesName = '',
+    this.premiereDate = '',
+  });
+  bool get isSeries => type == 'Series';
+  String get metaLine => [
+        if (runtimeMin > 0) '$runtimeMin 分钟',
+        if (year != null) '$year',
+        if (rating > 0) '★${rating.toStringAsFixed(1)}',
+        if (childCount > 0 && isSeries) '共 $childCount 集',
+        if (officialRating.isNotEmpty) officialRating,
+      ].join(' · ');
+}
+
+/// 媒体库（Views 一条）。
+class EmbyLibrary {
+  final String id;
+  final String name;
+  final String collectionType;
+  final int childCount;
+  const EmbyLibrary(
+      {required this.id,
+      required this.name,
+      this.collectionType = '',
+      this.childCount = 0});
+}
+
+/// Emby 详情聚合：条目 + 季/选集 + 类似作品。
+class EmbyDetail {
+  final EmbyItem item;
+  final List<({String name, List<EmbyItem> episodes})> seasons;
+  final List<EmbyItem> similar;
+  const EmbyDetail(
+      {required this.item, this.seasons = const [], this.similar = const []});
+}
+
 class EmbySpider implements Spider {
   @override
   final String name;
@@ -98,11 +177,53 @@ class EmbySpider implements Spider {
 
   SourceConfig? _cfg;
 
+  /// 配置静态缓存：Emby 页每次访问都新建 spider 实例，
+  /// 不缓存就每请求重读本地配置。登录后失效重读。
+  static final Map<String, SourceConfig> _cfgCache = {};
+
+  /// 登录单飞：首页三路并行请求 token 为空时只登一次，
+  /// 旧版三路各登一遍、互相覆盖 token。
+  static final Map<String, Future<void>> _loginFlight = {};
+
+  /// 全局 keep-alive 客户端：复用 TCP/TLS 连接，进服不再每请求握手。
+  static final http.Client _client = http.Client();
+
   /// 当前实际连通的线路（主线路失败切备用后更新）。
   late String _base = server;
 
-  Future<SourceConfig> _config() async =>
-      _cfg ??= await SourceConfigs.load(server);
+  Future<SourceConfig> _config() async {
+    if (_cfg != null) return _cfg!;
+    final hit = _cfgCache[server];
+    if (hit != null) return _cfg = hit;
+    final cfg = await SourceConfigs.load(server);
+    _cfgCache[server] = cfg;
+    return _cfg = cfg;
+  }
+
+  /// 确保已登录（token/userId 齐全），并发调用只登一次。
+  Future<SourceConfig> _ensureAuth() async {
+    var cfg = await _config();
+    if (cfg.token.isNotEmpty && cfg.userId.isNotEmpty) return cfg;
+    if (cfg.username.isEmpty) {
+      throw Exception('Emby/Jellyfin 未登录，请重新添加服务器登录');
+    }
+    final flight = _loginFlight.putIfAbsent(server, () async {
+      try {
+        await login(
+            server: server,
+            username: cfg.username,
+            password: cfg.password,
+            backups: cfg.backupServers);
+      } finally {
+        _loginFlight.remove(server);
+      }
+    });
+    await flight;
+    _cfg = null;
+    _cfgCache.remove(server);
+    cfg = await _config();
+    return cfg;
+  }
 
   void _log(SourceConfig cfg, String line) {
     if (cfg.debug) SourceDebugLog.add(server, line);
@@ -164,7 +285,7 @@ class EmbySpider implements Spider {
 
   static Future<String> _loginOne(String line, String configKey,
       String username, String password, List<String> backups) async {
-    final resp = await http
+    final resp = await _client
         .post(
           Uri.parse('$line/Users/AuthenticateByName'),
           headers: {
@@ -199,24 +320,13 @@ class EmbySpider implements Spider {
           userId: '${user['Id'] ?? ''}',
           backupServers: backups,
         ));
+    _cfgCache.remove(configKey);
     return '${j['ServerName'] ?? user['ServerName'] ?? ''}';
   }
 
   Future<dynamic> _get(String path,
       {Map<String, String> query = const {}, bool retryLogin = true}) async {
-    final cfg = await _config();
-    if (cfg.token.isEmpty || cfg.userId.isEmpty) {
-      if (cfg.username.isNotEmpty) {
-        await login(
-            server: server,
-            username: cfg.username,
-            password: cfg.password,
-            backups: cfg.backupServers);
-        _cfg = null;
-        return _get(path, query: query, retryLogin: false);
-      }
-      throw Exception('Emby/Jellyfin 未登录：长按该源进「源配置」填账号密码');
-    }
+    final cfg = await _ensureAuth();
     final uri = Uri.parse('$_base$path').replace(queryParameters: {
       ...query,
       'api_key': cfg.token,
@@ -225,11 +335,11 @@ class EmbySpider implements Spider {
     final url = cfg.relay(uri.toString());
     http.Response resp;
     try {
-      resp = await http.get(Uri.parse(url), headers: {
+      resp = await _client.get(Uri.parse(url), headers: {
         'X-Emby-Token': cfg.token,
         'X-Emby-Authorization': _authHeader,
         if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
-      }).timeout(const Duration(seconds: 25));
+      }).timeout(const Duration(seconds: 15));
     } catch (e) {
       // 主线路连不上：切备用线路重试一次
       String? next;
@@ -247,12 +357,9 @@ class EmbySpider implements Spider {
         retryLogin &&
         cfg.username.isNotEmpty) {
       // token 过期：用保存的账号密码重登一次
-      await login(
-          server: server,
-          username: cfg.username,
-          password: cfg.password,
-          backups: cfg.backupServers);
       _cfg = null;
+      _cfgCache.remove(server);
+      await _forceRelogin(cfg);
       return _get(path, query: query, retryLogin: false);
     }
     if (resp.statusCode != 200) {
@@ -261,11 +368,69 @@ class EmbySpider implements Spider {
     return jsonDecode(utf8.decode(resp.bodyBytes));
   }
 
+
+  /// POST/DELETE（PlaybackInfo、收藏、已看）。401 时重登重试一次，
+  /// 主线路连不上切备用线路（与 _get 同策略）。
+  Future<dynamic> _send(String method, String path,
+      {Map<String, String> query = const {},
+      Object? body,
+      bool retryLogin = true}) async {
+    final cfg = await _ensureAuth();
+    final uri = Uri.parse('$_base$path')
+        .replace(queryParameters: {...query, 'api_key': cfg.token});
+    final headers = {
+      'Content-Type': 'application/json',
+      'X-Emby-Token': cfg.token,
+      'X-Emby-Authorization': _authHeader,
+      if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
+    };
+    http.Response resp;
+    try {
+      final req = http.Request(method, uri)..headers.addAll(headers);
+      if (body != null) req.body = jsonEncode(body);
+      resp = await http.Response.fromStream(
+          await _client.send(req).timeout(const Duration(seconds: 15)));
+    } catch (e) {
+      String? next;
+      for (final b in cfg.backupServers) {
+        if (b.isNotEmpty && b != _base) {
+          next = b;
+          break;
+        }
+      }
+      if (next == null) {
+        throw Exception(EmbySpider.friendlyError(e, _base));
+      }
+      _base = next;
+      return _send(method, path,
+          query: query, body: body, retryLogin: retryLogin);
+    }
+    _log(cfg, '$method $path -> HTTP ${resp.statusCode}');
+    if ((resp.statusCode == 401 || resp.statusCode == 403) &&
+        retryLogin &&
+        cfg.username.isNotEmpty) {
+      _cfg = null;
+      _cfgCache.remove(server);
+      await _forceRelogin(cfg);
+      return _send(method, path,
+          query: query, body: body, retryLogin: false);
+    }
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw Exception('服务器返回 HTTP ${resp.statusCode}（$path）');
+    }
+    if (resp.bodyBytes.isEmpty) return null;
+    try {
+      return jsonDecode(utf8.decode(resp.bodyBytes));
+    } catch (_) {
+      return null;
+    }
+  }
+
   String _image(String itemId, String type, SourceConfig cfg,
-      {int maxWidth = 400}) {
+      {int maxWidth = 400, int quality = 82}) {
     if (itemId.isEmpty) return '';
     return '$_base/Items/$itemId/Images/$type'
-        '?maxWidth=$maxWidth&quality=90&api_key=${cfg.token}';
+        '?maxWidth=$maxWidth&quality=$quality&api_key=${cfg.token}';
   }
 
   Vod _toVod(Map m, SourceConfig cfg) {
@@ -428,42 +593,504 @@ class EmbySpider implements Spider {
     );
   }
 
-  /// 播放：查 MediaSources 容器，iOS 可直放的走 static 直链，
-  /// 其余走服务器 HLS 转码。查不到容器时默认直链。
+  /// token 失效强制重登（清缓存后走单飞登录）。
+  Future<void> _forceRelogin(SourceConfig old) async {
+    // 先把旧 token 清掉，_ensureAuth 才会真登
+    final cleared = old.copyWith(token: '', userId: '');
+    await SourceConfigs.save(server, cleared);
+    _cfg = cleared;
+    _cfgCache[server] = cleared;
+    await _ensureAuth();
+  }
+
+  /// PlaybackInfo 缓存（按服务器+条目，2 分钟）：详情页媒体信息
+  /// 先拉一次，点播放直接命中，不再等一轮 POST（点播卡住主因之一）。
+  static final Map<String, ({DateTime at, Map<String, dynamic> info})>
+      _pbCache = {};
+
+  Future<Map<String, dynamic>> _playbackInfo(String id) async {
+    final key = '$server|$id';
+    final hit = _pbCache[key];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 2)) {
+      return hit.info;
+    }
+    final cfg = await _ensureAuth();
+    final info = await _send('POST', '/Items/$id/PlaybackInfo',
+        query: {'userId': cfg.userId},
+        body: {
+          'UserId': cfg.userId,
+          'MaxStreamingBitrate': 120000000,
+          'EnableDirectPlay': true,
+          'EnableDirectStream': true,
+          'EnableTranscoding': true,
+          'AllowVideoStreamCopy': true,
+          'AllowAudioStreamCopy': true,
+          'AutoOpenLiveStream': true,
+          'DeviceProfile': {
+            'Name': 'Sorce iOS',
+            'MaxStreamingBitrate': 120000000,
+            'DirectPlayProfiles': [
+              {
+                'Container': 'mp4,mov,m4v',
+                'Type': 'Video',
+                // 只声明 AVPlayer 真能播的：hevc 仅限 mp4/mov；
+                // 音频 dts/truehd/flac/opus 不声明，服务器会转码
+                'VideoCodec': 'h264,hevc',
+                'AudioCodec': 'aac,mp3,ac3,eac3,alac',
+              },
+              {'Container': 'mp3,aac,m4a', 'Type': 'Audio'},
+            ],
+            'TranscodingProfiles': [
+              {
+                'Container': 'ts',
+                'Type': 'Video',
+                'Protocol': 'hls',
+                'VideoCodec': 'h264',
+                'AudioCodec': 'aac',
+                'Context': 'Streaming',
+                'MaxAudioChannels': '2',
+                'MinSegments': 1,
+                'BreakOnNonKeyFrames': true,
+              },
+            ],
+            'SubtitleProfiles': [
+              {'Format': 'vtt', 'Method': 'External'},
+              {'Format': 'srt', 'Method': 'External'},
+            ],
+          },
+        });
+    final map = (info as Map).cast<String, dynamic>();
+    if (_pbCache.length >= 30) _pbCache.remove(_pbCache.keys.first);
+    _pbCache[key] = (at: DateTime.now(), info: map);
+    return map;
+  }
+
+  /// 播放候选链：按兼容性排序的多个地址，播放页一个失败
+  /// 自动切下一个（直放↔转码），不再一条地址判死。
+  /// .cas/.strm 占位、mkv、dts/truehd 等不兼容编码强制转码优先；
+  /// 干净的 mp4/mov 直放优先（快、无转码等待），转码兜底。
+  Future<List<({String url, Map<String, String> headers})>>
+      playCandidates(String id) async {
+    final cfg = await _ensureAuth();
+    final headers = <String, String>{
+      'X-Emby-Token': cfg.token,
+      if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
+    };
+    String abs(String u) => u.startsWith('http')
+        ? u
+        : '$_base${u.startsWith('/') ? '' : '/'}$u';
+    String withKey(String u) {
+      final uri = Uri.parse(abs(u));
+      if (uri.queryParameters.containsKey('api_key')) return uri.toString();
+      return uri.replace(queryParameters: {
+        ...uri.queryParameters,
+        'api_key': cfg.token,
+      }).toString();
+    }
+
+    String transcodeUrl(String msId, String playSessionId) =>
+        Uri.parse('$_base/Videos/$id/master.m3u8')
+            .replace(queryParameters: {
+          if (msId.isNotEmpty) 'MediaSourceId': msId,
+          'DeviceId': 'sorce-player',
+          if (playSessionId.isNotEmpty) 'PlaySessionId': playSessionId,
+          'api_key': cfg.token,
+          'VideoCodec': 'h264',
+          'AudioCodec': 'aac',
+          'TranscodingMaxAudioChannels': '2',
+          'SegmentContainer': 'ts',
+          'MinSegments': '1',
+          'BreakOnNonKeyFrames': 'true',
+        }).toString();
+
+    try {
+      final map = await _playbackInfo(id);
+      final playSessionId = '${map['PlaySessionId'] ?? ''}';
+      final sources = (map['MediaSources'] as List?) ?? const [];
+      Map<String, dynamic>? picked;
+      for (final e in sources) {
+        if (e is! Map) continue;
+        final m = e.cast<String, dynamic>();
+        picked ??= m;
+        if (m['SupportsDirectPlay'] == true ||
+            m['SupportsDirectStream'] == true ||
+            m['SupportsTranscoding'] == true) {
+          picked = m;
+          break;
+        }
+      }
+      if (picked == null) {
+        throw Exception('服务器没有返回可播放的媒体源（PlaybackInfo 为空）');
+      }
+      final msId = '${picked['Id'] ?? ''}';
+      final container = '${picked['Container'] ?? ''}'.toLowerCase();
+      final path = '${picked['Path'] ?? ''}'.toLowerCase();
+      final transcodingUrl = '${picked['TranscodingUrl'] ?? ''}';
+      final directUrl = '${picked['DirectStreamUrl'] ?? ''}';
+      // 编码兼容性：查默认视频/音频轨
+      var vCodec = '', aCodec = '';
+      for (final st in (picked['MediaStreams'] as List?) ?? const []) {
+        if (st is! Map) continue;
+        final type = '${st['Type'] ?? ''}';
+        if (type == 'Video' && vCodec.isEmpty) {
+          vCodec = '${st['Codec'] ?? ''}'.toLowerCase();
+        }
+        if (type == 'Audio' &&
+            (aCodec.isEmpty || st['IsDefault'] == true)) {
+          aCodec = '${st['Codec'] ?? ''}'.toLowerCase();
+        }
+      }
+      const directContainers = {'mp4', 'mov', 'm4v', 'mp3', 'aac', 'm4a'};
+      const okVideo = {'h264', 'hevc', 'h265', ''};
+      const okAudio = {'aac', 'mp3', 'ac3', 'eac3', 'alac', ''};
+      final placeholder = path.endsWith('.cas') ||
+          path.endsWith('.strm') ||
+          container == 'cas' ||
+          container == 'strm';
+      final cleanDirect = !placeholder &&
+          directContainers.contains(container) &&
+          okVideo.contains(vCodec) &&
+          okAudio.contains(aCodec) &&
+          (picked['SupportsDirectPlay'] == true ||
+              picked['SupportsDirectStream'] == true);
+      _log(cfg,
+          'play $id container=$container v=$vCodec a=$aCodec '
+          'cleanDirect=$cleanDirect placeholder=$placeholder');
+      final direct = directUrl.isNotEmpty
+          ? withKey(directUrl)
+          : Uri.parse('$_base/Videos/$id/stream').replace(queryParameters: {
+              'static': 'true',
+              if (msId.isNotEmpty) 'MediaSourceId': msId,
+              'api_key': cfg.token,
+            }).toString();
+      final transcode = transcodingUrl.isNotEmpty
+          ? withKey(transcodingUrl)
+          : transcodeUrl(msId, playSessionId);
+      final ordered = cleanDirect ? [direct, transcode] : [transcode, direct];
+      final seen = <String>{};
+      return [
+        for (final u in ordered)
+          if (seen.add(u)) (url: u, headers: headers),
+      ];
+    } catch (e) {
+      _log(cfg, 'PlaybackInfo 失败，兜底转码: $e');
+      return [(url: transcodeUrl('', ''), headers: headers)];
+    }
+  }
+
+  /// 播放：POST PlaybackInfo 带 DeviceProfile，让服务器按
+  /// iOS 可播能力决策——能直放给 DirectStreamUrl/static 直链，
+  /// 不能（mkv/avi/不兼容编码/.strm 等）给 TranscodingUrl 转码 HLS。
+  /// 旧版只 GET 查容器、mp4 一律 static、转码链接缺
+  /// MediaSourceId/DeviceId/PlaySessionId，是播放失败主因
+  /// （如 2160P HEVC mp4、云盘占位文件直链播不了）。
   @override
   Future<({String url, bool parse, Map<String, String> headers})> play(
       String flag, String id) async {
-    final cfg = await _config();
-    var container = '';
-    try {
-      final info = await _get('/Items/$id/PlaybackInfo',
-          query: {'userId': cfg.userId});
-      final sources = (info as Map)['MediaSources'] as List?;
-      if (sources != null && sources.isNotEmpty && sources.first is Map) {
-        container =
-            '${(sources.first as Map)['Container'] ?? ''}'.toLowerCase();
-      }
-    } catch (_) {}
-    _log(cfg, 'play $id container=$container');
-    const direct = {'mp4', 'mov', 'm4v', 'mp3', 'aac'};
-    final String url;
-    if (container.isEmpty || direct.contains(container)) {
-      url = '$_base/Videos/$id/stream?static=true&api_key=${cfg.token}';
-    } else {
-      // mkv/avi 等 iOS 播不了：服务器转码 HLS（h264+aac）
-      url = '$_base/Videos/$id/master.m3u8?api_key=${cfg.token}'
-          '&VideoCodec=h264&AudioCodec=aac'
-          '&TranscodingMaxAudioChannels=2&SegmentContainer=ts'
-          '&MinSegments=1&BreakOnNonKeyFrames=true';
+    final cands = await playCandidates(id);
+    final first = cands.first;
+    return (url: first.url, parse: false, headers: first.headers);
+  }
+
+  // ---- 独立 Emby 页数据接口 ----
+
+  EmbyItem _toItem(Map m, SourceConfig cfg) {
+    final id = '${m['Id'] ?? ''}';
+    final userData = (m['UserData'] as Map?)?.cast<String, dynamic>() ?? {};
+    final people = <({String name, String role, String image})>[];
+    for (final e in (m['People'] as List?) ?? const []) {
+      if (e is! Map) continue;
+      final pid = '${e['Id'] ?? ''}';
+      people.add((
+        name: '${e['Name'] ?? ''}',
+        role: '${e['Role'] ?? e['Type'] ?? ''}',
+        image: pid.isEmpty ? '' : _image(pid, 'Primary', cfg, maxWidth: 200),
+      ));
     }
-    return (
-      url: url,
-      parse: false,
-      headers: {
-        'X-Emby-Token': cfg.token,
-        if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
-      }
+    final ticks = (m['RunTimeTicks'] as num?)?.toInt() ?? 0;
+    return EmbyItem(
+      id: id,
+      name: '${m['Name'] ?? ''}',
+      type: '${m['Type'] ?? ''}',
+      poster: _image(id, 'Primary', cfg, maxWidth: 400),
+      backdrop: _image(id, 'Backdrop', cfg, maxWidth: 960),
+      overview: '${m['Overview'] ?? ''}',
+      year: (m['ProductionYear'] as num?)?.toInt(),
+      rating: (m['CommunityRating'] as num?)?.toDouble() ?? 0,
+      officialRating: '${m['OfficialRating'] ?? ''}',
+      runtimeMin: ticks > 0 ? (ticks / 600000000).round() : 0,
+      childCount: (m['ChildCount'] as num?)?.toInt() ??
+          (m['RecursiveItemCount'] as num?)?.toInt() ??
+          0,
+      genres: [for (final g in (m['Genres'] as List?) ?? const []) '$g'],
+      people: people.where((e) => e.name.isNotEmpty).toList(),
+      providerIds: ((m['ProviderIds'] as Map?) ?? const {})
+          .map((k, v) => MapEntry('$k', '$v')),
+      isFavorite: userData['IsFavorite'] == true,
+      played: userData['Played'] == true,
+      positionSec:
+          (((userData['PlaybackPositionTicks'] as num?)?.toInt() ?? 0) /
+                  10000000)
+              .round(),
+      indexNumber: (m['IndexNumber'] as num?)?.toInt() ?? 0,
+      parentIndexNumber: (m['ParentIndexNumber'] as num?)?.toInt() ?? 0,
+      seriesName: '${m['SeriesName'] ?? ''}',
+      premiereDate: '${m['PremiereDate'] ?? ''}',
     );
+  }
+
+  List<EmbyItem> _itemList(dynamic data, SourceConfig cfg) {
+    final list = data is Map ? data['Items'] : data;
+    if (list is! List) return [];
+    return list
+        .whereType<Map>()
+        .map((e) => _toItem(e.cast<String, dynamic>(), cfg))
+        .where((e) => e.id.isNotEmpty && e.name.isNotEmpty)
+        .toList();
+  }
+
+  static const _itemFields =
+      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,PremiereDate';
+
+  /// 列表轻字段：不带 People/ProviderIds（每条几十个演员是进服慢的主因），
+  /// 详情页再拉全量。
+  static const _listFields = 'Overview,ProductionYear,Genres,ChildCount';
+
+  // 首页缓存（按服务器）：重进秒开，后台静默刷新。
+  static final Map<String, ({DateTime at, dynamic data})> _homeCache = {};
+
+  /// 预连接：资源库列表显示时先和服务器握手，进服省一轮 TLS。
+  static void warm(String server) {
+    final base = server.trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return;
+    _client
+        .get(Uri.parse('$base/System/Info/Public'))
+        .timeout(const Duration(seconds: 4))
+        .then((_) {}, onError: (_) {});
+  }
+
+  List<EmbyLibrary> _parseLibs(dynamic views) {
+    final libs = <EmbyLibrary>[];
+    for (final v in ((views as Map)['Items'] as List?) ?? const []) {
+      if (v is! Map) continue;
+      final ct = '${v['CollectionType'] ?? ''}';
+      if (ct.isNotEmpty &&
+          !['movies', 'tvshows', 'mixed', 'homevideos'].contains(ct)) {
+        continue;
+      }
+      libs.add(EmbyLibrary(
+        id: '${v['Id'] ?? ''}',
+        name: '${v['Name'] ?? '媒体库'}',
+        collectionType: ct,
+        childCount: (v['ChildCount'] as num?)?.toInt() ?? 0,
+      ));
+    }
+    return libs;
+  }
+
+  Future<List<EmbyItem>> _safeItems(
+      Future<dynamic> f, SourceConfig cfg) async {
+    try {
+      return _itemList(await f, cfg);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 首页核心：Views/继续观看/最新 三路并行（互不等待），
+  /// 先出轮播和媒体库，不等各库分区。
+  Future<
+      ({
+        List<EmbyLibrary> libraries,
+        List<EmbyItem> resume,
+        List<EmbyItem> latest,
+      })> homeCore() async {
+    final cfg = await _config();
+    final viewsF = _get('/Users/${cfg.userId}/Views');
+    final resumeF = _safeItems(
+        _get('/Users/${cfg.userId}/Items/Resume',
+            query: {'Limit': '20', 'Fields': _listFields}),
+        cfg);
+    final latestF = _safeItems(
+        _get('/Users/${cfg.userId}/Items/Latest',
+            query: {'Limit': '20', 'Fields': _listFields}),
+        cfg);
+    final libs = _parseLibs(await viewsF);
+    final resume = await resumeF;
+    final latest = await latestF;
+    return (libraries: libs, resume: resume, latest: latest);
+  }
+
+  /// 各库分区：限并发 4 路，完成一个回调一个渐进上屏，
+  /// 不再等全部库（19 个库串行等齐是进服慢的主因）。
+  Future<Map<String, List<EmbyItem>>> homeSections(
+      List<EmbyLibrary> libs,
+      {void Function(String libId, List<EmbyItem> items)? onSection}) async {
+    final cfg = await _config();
+    final out = <String, List<EmbyItem>>{};
+    var next = 0;
+    Future<void> worker() async {
+      while (next < libs.length) {
+        final lib = libs[next++];
+        final items = await _safeItems(
+            _get('/Users/${cfg.userId}/Items', query: {
+              'ParentId': lib.id,
+              'Recursive': 'true',
+              'IncludeItemTypes': 'Movie,Series,Video',
+              'SortBy': 'DateCreated',
+              'SortOrder': 'Descending',
+              'Limit': '12',
+              'Fields': _listFields,
+            }),
+            cfg);
+        out[lib.id] = items;
+        onSection?.call(lib.id, items);
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < (libs.length < 4 ? libs.length : 4); i++) worker(),
+    ]);
+    return out;
+  }
+
+  /// Emby 首页全量（核心+分区），带 5 分钟内存缓存。
+  Future<
+      ({
+        List<EmbyLibrary> libraries,
+        List<EmbyItem> resume,
+        List<EmbyItem> latest,
+        Map<String, List<EmbyItem>> sections,
+      })> homeData({bool force = false}) async {
+    final hit = _homeCache[server];
+    if (!force &&
+        hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
+      return hit.data;
+    }
+    final core = await homeCore();
+    final sections = await homeSections(core.libraries);
+    final data = (
+      libraries: core.libraries,
+      resume: core.resume,
+      latest: core.latest,
+      sections: sections,
+    );
+    _homeCache[server] = (at: DateTime.now(), data: data);
+    return data;
+  }
+
+  /// 同步取缓存首页（有就秒开显示，后台再刷新），无缓存返回 null。
+  ({
+    List<EmbyLibrary> libraries,
+    List<EmbyItem> resume,
+    List<EmbyItem> latest,
+    Map<String, List<EmbyItem>> sections,
+  })? get cachedHome {
+    final hit = _homeCache[server];
+    if (hit == null) return null;
+    if (DateTime.now().difference(hit.at) > const Duration(minutes: 30)) {
+      return null;
+    }
+    return hit.data;
+  }
+
+  static void cacheHome(
+      String server,
+      ({
+        List<EmbyLibrary> libraries,
+        List<EmbyItem> resume,
+        List<EmbyItem> latest,
+        Map<String, List<EmbyItem>> sections,
+      }) data) {
+    _homeCache[server] = (at: DateTime.now(), data: data);
+  }
+
+  /// 媒体库全部条目（分页，带总数）。
+  Future<({List<EmbyItem> items, int total})> libraryItems(
+      String libraryId, int page,
+      {int limit = 60}) async {
+    final cfg = await _config();
+    final data = await _get('/Users/${cfg.userId}/Items', query: {
+      'ParentId': libraryId,
+      'Recursive': 'true',
+      'IncludeItemTypes': 'Movie,Series,Video',
+      'SortBy': 'DateCreated',
+      'SortOrder': 'Descending',
+      'StartIndex': '${(page - 1) * limit}',
+      'Limit': '$limit',
+      'Fields': _listFields,
+    });
+    final total =
+        data is Map ? ((data['TotalRecordCount'] as num?)?.toInt() ?? 0) : 0;
+    return (items: _itemList(data, cfg), total: total);
+  }
+
+  Future<List<EmbyItem>> searchItems(String keyword) async {
+    final cfg = await _config();
+    final data = await _get('/Users/${cfg.userId}/Items', query: {
+      'SearchTerm': keyword,
+      'Recursive': 'true',
+      'IncludeItemTypes': 'Movie,Series,Video',
+      'Limit': '60',
+      'Fields': _listFields,
+    });
+    return _itemList(data, cfg);
+  }
+
+  /// 详情聚合：条目 + 季/选集（剧集）+ 类似作品（失败静默为空）。
+  Future<EmbyDetail> itemDetail(String id) async {
+    final cfg = await _config();
+    final m = (await _get('/Users/${cfg.userId}/Items/$id',
+            query: {'Fields': _itemFields}) as Map)
+        .cast<String, dynamic>();
+    final item = _toItem(m, cfg);
+    // 季/集与类似作品并行拉；选集用轻字段（不带 People，
+    // 多季剧旧版逐季串行+重字段是详情慢的主因）
+    final similarF = _safeItems(
+        _get('/Items/$id/Similar',
+            query: {'userId': cfg.userId, 'Limit': '15', 'Fields': _listFields}),
+        cfg);
+    final seasons = <({String name, List<EmbyItem> episodes})>[];
+    if (item.isSeries) {
+      final seasonsData =
+          await _get('/Shows/$id/Seasons', query: {'userId': cfg.userId});
+      final seasonMaps = [
+        for (final sn in ((seasonsData as Map)['Items'] as List?) ?? const [])
+          if (sn is Map) sn.cast<String, dynamic>(),
+      ];
+      final epLists = await Future.wait([
+        for (final sn in seasonMaps)
+          _safeItems(
+              _get('/Shows/$id/Episodes', query: {
+                'userId': cfg.userId,
+                'seasonId': '${sn['Id'] ?? ''}',
+                'Fields': _listFields,
+              }),
+              cfg),
+      ]);
+      for (var i = 0; i < seasonMaps.length; i++) {
+        if (epLists[i].isNotEmpty) {
+          seasons.add(
+              (name: '${seasonMaps[i]['Name'] ?? '季'}', episodes: epLists[i]));
+        }
+      }
+    }
+    final similar = await similarF;
+    return EmbyDetail(item: item, seasons: seasons, similar: similar);
+  }
+
+  Future<void> setFavorite(String id, bool fav) async {
+    final cfg = await _config();
+    await _send(fav ? 'POST' : 'DELETE',
+        '/Users/${cfg.userId}/FavoriteItems/$id');
+  }
+
+  Future<void> setPlayed(String id, bool played) async {
+    final cfg = await _config();
+    await _send(
+        played ? 'POST' : 'DELETE', '/Users/${cfg.userId}/PlayedItems/$id');
   }
 
   /// 媒体信息：PlaybackInfo 的 MediaSources 全量解析
@@ -471,10 +1098,9 @@ class EmbySpider implements Spider {
   /// 失败返回空列表，界面显示未知，不抛错挡详情页。
   Future<List<EmbyMediaInfo>> mediaInfo(String id) async {
     try {
-      final cfg = await _config();
-      final info = await _get('/Items/$id/PlaybackInfo',
-          query: {'userId': cfg.userId});
-      final sources = (info as Map)['MediaSources'] as List?;
+      // 与播放共用 PlaybackInfo 缓存：详情先拉，点播秒开
+      final info = await _playbackInfo(id);
+      final sources = info['MediaSources'] as List?;
       if (sources == null) return const [];
       int asInt(Object? v) => (v as num?)?.toInt() ?? 0;
       double asDouble(Object? v) => (v as num?)?.toDouble() ?? 0;

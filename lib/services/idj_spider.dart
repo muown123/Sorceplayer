@@ -221,8 +221,16 @@ function __call(method, args) { return __idjPlugin[method](args); }
             : (j['episodeCount'] != null ? '全${j['episodeCount']}集' : ''),
       );
 
+  // 结果校验：插件返回形状异常/巨量条目时报错或截断，
+  // 不让异常数据进 UI 把进程拖死（闪退变可读提示）。
+  Map _resultMap(dynamic r, String method) {
+    if (r is Map) return r;
+    throw Exception('插件 $method 返回格式不正确');
+  }
+
   List<Vod> _items(dynamic r) => (((r as Map?)?['items'] as List?) ?? [])
       .whereType<Map>()
+      .take(200)
       .map((e) => _vod(Map<String, dynamic>.from(e)))
       .where((v) => v.id.isNotEmpty && v.name.isNotEmpty)
       .toList();
@@ -232,9 +240,10 @@ function __call(method, args) { return __idjPlugin[method](args); }
 
   @override
   Future<(List<Category>, List<Vod>)> home() async {
-    final r = await _invoke('home', {});
+    final r = _resultMap(await _invoke('home', {}), 'home');
     final cats = (((r as Map?)?['categories'] as List?) ?? [])
         .whereType<Map>()
+        .take(100)
         .map((c) => Category(id: '${c['id']}', name: '${c['name']}'))
         .toList();
     return (cats, _items(r));
@@ -242,14 +251,16 @@ function __call(method, args) { return __idjPlugin[method](args); }
 
   @override
   Future<List<Vod>> category(String typeId, int page) async {
-    final r = await _invoke(
-        'category', {'id': typeId, 'page': page, 'filters': {}});
+    final r = _resultMap(
+        await _invoke('category', {'id': typeId, 'page': page, 'filters': {}}),
+        'category');
     return _items(r);
   }
 
   @override
   Future<List<Vod>> search(String keyword) async {
-    final r = await _invoke('search', {'keyword': keyword, 'page': 1});
+    final r = _resultMap(
+        await _invoke('search', {'keyword': keyword, 'page': 1}), 'search');
     return _items(r);
   }
 
@@ -259,9 +270,11 @@ function __call(method, args) { return __idjPlugin[method](args); }
     if (r is! Map) return null;
     final froms = <String>[];
     final groups = <String>[];
-    for (final line in ((r['lines'] as List?) ?? []).whereType<Map>()) {
+    for (final line
+        in ((r['lines'] as List?) ?? []).whereType<Map>().take(20)) {
       final eps = ((line['episodes'] as List?) ?? [])
           .whereType<Map>()
+          .take(2000)
           .map((e) =>
               '${e['name'] ?? '播放'}\$idjplay://${Uri.encodeComponent(id)}/${Uri.encodeComponent('${e['id']}')}')
           .join('#');
@@ -298,6 +311,7 @@ function __call(method, args) { return __idjPlugin[method](args); }
     });
     final streams = (((r as Map?)?['streams'] as List?) ?? [])
         .whereType<Map>()
+        .take(20)
         .toList();
     if (streams.isEmpty) throw Exception('未获取到播放地址');
     final s = streams.first;

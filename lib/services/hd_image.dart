@@ -15,8 +15,11 @@ class HdImage {
 
   static final _client = http.Client();
 
-  /// 推导原图候选（不含原 URL 本身），按可信度排序，最多 4 个。
-  static List<String> originalCandidates(String url) {
+  /// 推导原图候选（不含原 URL 本身），按可信度排序，最多 6 个。
+  static List<String> originalCandidates(String url) =>
+      _candidates(url, 0);
+
+  static List<String> _candidates(String url, int depth) {
     if (!url.startsWith('http') ||
         url.contains('127.0.0.1') ||
         url.contains('localhost')) {
@@ -44,6 +47,22 @@ class HdImage {
       final inner = q['url'];
       if (inner != null && inner.isNotEmpty) {
         add(inner.startsWith('http') ? inner : 'https://$inner');
+      }
+    }
+    // 通用图片代理 ?url=<内层图>（如 FoamGirl 自有 Worker
+    // /proxy?url=...webp!320x440）：外层路径看不到内层缩略标记，
+    // 必须解包内层推导原图，再包回同一代理（绕 WAF）+ 内层直连兜底。
+    // 内层本身已是原图时不加候选，避免与原 URL 重复下载同一张。
+    if (depth < 2 &&
+        (uri.path.contains('proxy') || uri.host.endsWith('workers.dev'))) {
+      final inner = q['url'];
+      if (inner != null && inner.startsWith('http')) {
+        for (final c in _candidates(inner, depth + 1)) {
+          add(uri
+              .replace(queryParameters: {...q, 'url': c})
+              .toString());
+          add(c);
+        }
       }
     }
     // Twitter/X：?name=small/medium/large -> name=orig
@@ -94,6 +113,13 @@ class HdImage {
     // B站 @672w_378h_1c、!800x600 / _800x600 尺寸后缀、/w800/ 尺寸段。
     var path = uri.path;
     final origPath = path;
+    // 扩展名后的尺寸变体：.webp!320x440（FoamGirl）、.jpg!800x600、
+    // .jpg@672w_378h、.jpg_800x600 —— 去掉后缀才是原图。
+    // 旧正则只认扩展名前的 !800x600.jpg，FoamGirl 这种漏掉，
+    // 下载下来就是 320x440 小图。
+    path = path.replaceAllMapped(
+        RegExp(r'(\.[A-Za-z0-9]{2,5})(?:![^/]*|@\d+w(?:_\d+h)?(?:_\d+[a-z])?|_\d{2,4}x\d{2,4})$'),
+        (m) => m.group(1)!);
     path = path.replaceAll(
         RegExp(r'([._-])(thumb|thumbnail|small|mini|preview)(?=\.[A-Za-z0-9]+$)'),
         '');
@@ -110,7 +136,7 @@ class HdImage {
         add(uri.replace(path: path, query: '').toString());
       }
     }
-    return out.take(4).toList();
+    return out.take(6).toList();
   }
 
   /// 解析图片真实尺寸（只读文件头，不解码整图）。解析不出返回 (0,0)。
@@ -257,50 +283,54 @@ class HdImage {
     return null;
   }
 
-  /// 下载高清原图。
-  /// [compareOriginal] true（单张/存相册）：原图与推导图都下，比面积取大；
-  /// false（章节批量）：推导图合格（宽>=500 或体积够大）直接用，省流量，
-  /// 不合格再下原图比大小。返回字节+真实尺寸+是否升级到更大图。
+  /// 是否疑似小图（源只给缩略图且没推导出更大原图时提示用户）。
+  static bool isSmall(int width, int height) =>
+      width > 0 && height > 0 && width < 500 && height < 800;
+
+  /// 下载高清原图：所有推导候选都试，比像素面积取最大，
+  /// 不再第一个成功就用（第一个候选可能仍是小变体）。
+  /// [compareOriginal] true（单张/存相册）：原 URL 也下并参与比大小；
+  /// false（章节批量）：最佳推导图宽>=500 直接用省流量，
+  /// 推导图太小或无候选时下原 URL 比大小。返回字节+真实尺寸。
   static Future<({Uint8List bytes, int width, int height, bool upgraded})>
       fetchOriginal(String url, Map<String, String> headers,
           {bool compareOriginal = true}) async {
     final candidates = originalCandidates(url);
-    Uint8List? derived;
-    for (final c in candidates) {
-      derived = await _get(c, headers);
-      if (derived != null) break;
-    }
-    if (derived != null && !compareOriginal) {
-      final d = dimensions(derived);
-      if (d.width >= 500 || derived.length >= 60 * 1024) {
-        return (bytes: derived, width: d.width, height: d.height,
-            upgraded: true);
+    Uint8List? best;
+    var bestW = 0;
+    var bestH = 0;
+    var bestFromCandidate = false;
+    void consider(Uint8List b, {bool candidate = false}) {
+      final d = dimensions(b);
+      final area = d.width * d.height;
+      final bestArea = bestW * bestH;
+      final better = best == null ||
+          (area > 0 || bestArea > 0
+              ? area > bestArea
+              : b.length > best!.length);
+      if (better) {
+        best = b;
+        bestW = d.width;
+        bestH = d.height;
+        bestFromCandidate = candidate;
       }
     }
-    final original = await _get(url, headers);
-    if (original == null && derived == null) {
-      throw Exception('图片下载失败');
+
+    for (final c in candidates) {
+      final b = await _get(c, headers);
+      if (b != null) consider(b, candidate: true);
+      // 已拿到大图（宽>=1200）不必再试其余候选，省流量。
+      if (bestW >= 1200) break;
     }
-    if (derived == null) {
-      final d = dimensions(original!);
-      return (bytes: original, width: d.width, height: d.height,
-          upgraded: false);
+    final needOriginal = compareOriginal ||
+        best == null ||
+        (bestW < 500 && best!.length < 60 * 1024);
+    if (needOriginal) {
+      final original = await _get(url, headers);
+      if (original != null) consider(original);
     }
-    if (original == null) {
-      final d = dimensions(derived);
-      return (bytes: derived, width: d.width, height: d.height,
-          upgraded: true);
-    }
-    final dd = dimensions(derived);
-    final od = dimensions(original);
-    final dArea = dd.width * dd.height;
-    final oArea = od.width * od.height;
-    // 尺寸都解析不出时比体积（同图体积大者通常更清晰）。
-    final useDerived =
-        (dArea > 0 || oArea > 0) ? dArea > oArea : derived.length > original.length;
-    return useDerived
-        ? (bytes: derived, width: dd.width, height: dd.height, upgraded: true)
-        : (bytes: original, width: od.width, height: od.height,
-            upgraded: false);
+    if (best == null) throw Exception('图片下载失败');
+    return (bytes: best!, width: bestW, height: bestH,
+        upgraded: bestFromCandidate);
   }
 }

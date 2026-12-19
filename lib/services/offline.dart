@@ -23,6 +23,9 @@ class OfflineEntry {
   final String localPath; // 文件或目录（漫画/小说为目录）
   final int createdAtMs;
   final int sizeBytes;
+  // 漫画图片像素尺寸（单图=该图，章节=最小一张；0=未知，旧数据）。
+  final int imageWidth;
+  final int imageHeight;
 
   const OfflineEntry({
     required this.id,
@@ -34,6 +37,8 @@ class OfflineEntry {
     required this.localPath,
     required this.createdAtMs,
     required this.sizeBytes,
+    this.imageWidth = 0,
+    this.imageHeight = 0,
   });
 
   String get kindLabel => switch (kind) {
@@ -54,6 +59,8 @@ class OfflineEntry {
         'localPath': localPath,
         'createdAtMs': createdAtMs,
         'sizeBytes': sizeBytes,
+        'imageWidth': imageWidth,
+        'imageHeight': imageHeight,
       };
 
   factory OfflineEntry.fromJson(Map<String, dynamic> j) => OfflineEntry(
@@ -66,6 +73,8 @@ class OfflineEntry {
         localPath: '${j['localPath'] ?? ''}',
         createdAtMs: (j['createdAtMs'] as num?)?.toInt() ?? 0,
         sizeBytes: (j['sizeBytes'] as num?)?.toInt() ?? 0,
+        imageWidth: (j['imageWidth'] as num?)?.toInt() ?? 0,
+        imageHeight: (j['imageHeight'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -391,6 +400,16 @@ class Offline {
     var done = 0;
     var next = 0;
     Object? firstError;
+    // 校验像素：记录最小一张尺寸，完成后提示/存条目。
+    var minW = 0;
+    var minH = 0;
+    void noteDims(int w, int h) {
+      if (w <= 0 || h <= 0) return;
+      if (minW == 0 || w * h < minW * minH) {
+        minW = w;
+        minH = h;
+      }
+    }
     Future<void> worker() async {
       while (true) {
         await control?.checkpoint();
@@ -404,6 +423,14 @@ class Offline {
               f.uri.pathSegments.last.startsWith('$stem.') &&
               await f.length() > 0) {
             have = true;
+            // 续下跳过的图也校验尺寸（只读文件头）。
+            try {
+              final raf = await f.open();
+              final head = await raf.read(65536);
+              await raf.close();
+              final d = HdImage.dimensions(head);
+              noteDims(d.width, d.height);
+            } catch (_) {}
             break;
           }
         }
@@ -415,7 +442,9 @@ class Offline {
               // 高清原图：推导去缩略图参数，校验尺寸，不压缩。
               final hd = await HdImage.fetchOriginal(
                   images[i].url, images[i].headers,
-                  compareOriginal: false);
+                  // 单图下载与原 URL 比大小取最大；章节批量推导合格省流量。
+                  compareOriginal: images.length == 1);
+              noteDims(hd.width, hd.height);
               final ext =
                   HdImage.extOfBytes(hd.bytes, _extOf(images[i].url, 'jpg'));
               await File('${dir.path}/$stem.$ext')
@@ -436,8 +465,9 @@ class Offline {
           }
         }
         done++;
-        onProgress?.call(
-            done / images.length, '下载图片 $done/${images.length}');
+        onProgress?.call(done / images.length,
+            '下载图片 $done/${images.length}'
+            '${minW > 0 ? ' · ${minW}×$minH' : ''}');
       }
     }
 
@@ -456,6 +486,8 @@ class Offline {
       localPath: dir.path,
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
       sizeBytes: await _dirSize(dir),
+      imageWidth: minW,
+      imageHeight: minH,
     );
     await _add(entry);
     return entry;
@@ -488,6 +520,12 @@ class Offline {
     final dir = await _entryDir(id, reuse: true);
     final ext = _extOf(src.path, 'jpg');
     await src.copy('${dir.path}/img0000.$ext');
+    var dims = (width: 0, height: 0);
+    try {
+      final raf = await src.open();
+      dims = HdImage.dimensions(await raf.read(65536));
+      await raf.close();
+    } catch (_) {}
     final entry = OfflineEntry(
       id: id,
       title: title,
@@ -498,6 +536,8 @@ class Offline {
       localPath: dir.path,
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
       sizeBytes: await _dirSize(dir),
+      imageWidth: dims.width,
+      imageHeight: dims.height,
     );
     await _add(entry);
     return entry;

@@ -51,12 +51,17 @@ class GuardSolveResult {
   final String cookie;
   final GuardFetched? fetched;
 
+  /// 验证页实际用的 UA（平台原生形态，可能与插件请求 UA 不同）。
+  /// cf_clearance 与它绑定，保存 cookie 时必须存这个，
+  /// 后续 Dart 请求换成它才不会继续被拦。
+  final String ua;
+
   /// 排队等弹窗期间同根域名已被前一个验证解决：不弹窗，
   /// 调用方静默重试原请求即可（旧实现排队几个弹几个，
   /// 是「重复人机验证」的来源之一）。
   final bool retrySilently;
   const GuardSolveResult(
-      {this.cookie = '', this.fetched, this.retrySilently = false});
+      {this.cookie = '', this.fetched, this.ua = '', this.retrySilently = false});
 }
 
 /// 已保存的验证 cookie + 验证时用的 UA。cf_clearance 与 UA
@@ -80,6 +85,19 @@ class PluginGuard {
   static int _interacting = 0;
   static bool get isInteracting => _interacting > 0;
 
+  /// 探针模式（源批量检测）：不弹新域名/真人验证窗，
+  /// 命中由调用方标「需授权/需验证」。计数式，支持并发检测。
+  static int _probeDepth = 0;
+  static bool get probing => _probeDepth > 0;
+  static Future<T> probe<T>(Future<T> Function() fn) async {
+    _probeDepth++;
+    try {
+      return await fn();
+    } finally {
+      _probeDepth--;
+    }
+  }
+
   /// 本次运行内拒绝过的域名（插件键|域名），不再重复弹。
   static final _deniedThisRun = <String>{};
 
@@ -93,6 +111,12 @@ class PluginGuard {
 
   /// 各根域名最近一次验证成功时间：排队弹窗复检用。
   static final _lastSolvedAt = <String, DateTime>{};
+
+  /// 每插件最近一次验证弹窗时间：多镜像插件（如 17RIP 逐个
+  /// 试 17rip.com/.net/17rib.com…）每个根域名都弹验证页会
+  /// 连环弹窗拖死进程。60 秒内同一插件只弹一次，其余尝试
+  /// 直接按被拦返回，插件自己试下一个镜像或报错。
+  static final _lastPromptAt = <String, DateTime>{};
 
   static Future<T> _prompt<T>(Future<T> Function() fn) {
     final run = _promptQueue.then((_) async {
@@ -223,6 +247,7 @@ class PluginGuard {
     final allowed = (await _loadAllowed())[ctx.key] ?? const [];
     if (domainMatches(host, allowed)) return true;
     if (_deniedThisRun.contains('${ctx.key}|$host')) return false;
+    if (probing) return false; // 检测不弹窗，标需授权
     return _prompt(() async {
       // 排队期间可能已被前一个弹窗授权（同根域名一次放行多个子域）。
       final again = (await _loadAllowed())[ctx.key] ?? const [];
@@ -575,6 +600,14 @@ fetch(${jsonEncode(url)}, ${jsonEncode(init)})
     if (failedUntil != null && DateTime.now().isBefore(failedUntil)) {
       return null;
     }
+    final budgetKey = ctx?.key ?? root;
+    final lastPrompt = _lastPromptAt[budgetKey];
+    if (lastPrompt != null &&
+        DateTime.now().difference(lastPrompt) <
+            const Duration(seconds: 60)) {
+      return null;
+    }
+    _lastPromptAt[budgetKey] = DateTime.now();
     final queuedAt = DateTime.now();
     final result = await _prompt<GuardSolveResult?>(() async {
       // 排队期间同根域名刚验证成功：不重复弹窗，静默重试。
@@ -620,12 +653,13 @@ fetch(${jsonEncode(url)}, ${jsonEncode(init)})
     } else if (!result.retrySilently) {
       _verifySkippedThisRun.remove(root);
       _lastSolvedAt[root] = DateTime.now();
-      final ua = headers.entries
+      final headerUa = headers.entries
           .where((e) => e.key.toLowerCase() == 'user-agent')
           .map((e) => e.value)
           .firstOrNull;
       if (result.cookie.isNotEmpty) {
-        await _saveCookie(host, result.cookie, ua: ua ?? '');
+        await _saveCookie(host, result.cookie,
+            ua: result.ua.isNotEmpty ? result.ua : (headerUa ?? ''));
       }
     }
     return result;
@@ -670,31 +704,104 @@ class _VerifyPageState extends State<_VerifyPage> {
   late final WebViewController _controller;
   bool _busy = false;
   bool _passed = false;
+  bool _seenChallenge = false;
   Timer? _poll;
+  DateTime? _challengeSince;
+  DateTime? _lastAutoTry;
+  DateTime? _stableSince;
+  int _autoReloads = 0;
+  bool _stuck = false;
   String _status = '完成页面上的验证，通过后会自动返回';
 
-  String get _ua =>
+  String get _headerUa =>
       widget.headers.entries
           .where((e) => e.key.toLowerCase() == 'user-agent')
           .map((e) => e.value)
           .firstOrNull ??
       '';
 
+  /// 验证页 UA 必须与 WebView 内核一致：iOS 是 WKWebView，
+  /// 却套安卓 Chrome UA（js_bridge 默认头/插件自带）时，
+  /// CF 挑战脚本查 navigator.platform/WebKit 特征与 UA
+  /// 对不上，判定异常环境，页面无限转圈（7MMTV 实测）。
+  /// iOS 一律用 Safari 形态，安卓保留安卓 Chrome 形态的
+  /// 插件 UA、否则用 Chrome Mobile 形态。实际 UA 随结果
+  /// 返回并与 cookie 一起存，后续请求换成它。
+  String get _ua {
+    if (Platform.isIOS) {
+      return 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+          'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+          'Version/17.0 Mobile/15E148 Safari/604.1';
+    }
+    final h = _headerUa;
+    if (h.contains('Android') && h.contains('Chrome')) return h;
+    return 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36';
+  }
+
   @override
   void initState() {
     super.initState();
-    _controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setNavigationDelegate(NavigationDelegate(
-        onPageFinished: (_) => _checkPassed(),
-      ));
-    if (_ua.isNotEmpty) _controller.setUserAgent(_ua);
-    _controller.loadRequest(Uri.parse(widget.url));
+    _controller = WebViewController();
+    _setup();
     // 自动检测验证通过：旧实现靠用户点「完成验证」，点早了
     // cookie 还没种下就返回，后续请求继续被拦、反复弹窗。
     _poll = Timer.periodic(const Duration(seconds: 2), (_) {
       if (!_busy && !_passed) _checkPassed();
     });
+  }
+
+  Future<void> _setup() async {
+    // 配置必须全部 await 完再 loadRequest：旧实现 setUserAgent
+    // 没等完成就加载，首个请求可能带着默认 UA 出去、挑战
+    // 中途 UA 又变，CF 直接卡住转圈。
+    await _controller.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await _controller.setUserAgent(_ua);
+    await _controller.setBackgroundColor(Colors.white);
+    await _controller.enableZoom(false);
+    await _controller.setNavigationDelegate(NavigationDelegate(
+      // 挑战脚本/iframe 在 challenges.cloudflare.com 与
+      // 本站 /cdn-cgi/challenge-platform/ 下，一律放行；
+      // 只拦非 http(s) 的外部 scheme 跳转。
+      onNavigationRequest: (req) {
+        final scheme = Uri.tryParse(req.url)?.scheme ?? '';
+        return const {'http', 'https', 'about', 'data', 'blob'}
+                .contains(scheme)
+            ? NavigationDecision.navigate
+            : NavigationDecision.prevent;
+      },
+      onPageFinished: (_) => _checkPassed(),
+      onWebResourceError: (e) {
+        // 主框架加载失败（断网/节点不通）明确提示，不干转圈。
+        if (e.isForMainFrame == true && mounted && !_passed) {
+          setState(() => _status =
+              '验证页加载失败：${e.description}。检查网络/代理节点后点右上刷新重试');
+        }
+      },
+    ));
+    if (!mounted) return;
+    await _controller.loadRequest(Uri.parse(widget.url),
+        headers: const {'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'});
+  }
+
+  /// 手动/自动刷新：改加载站点根路径（CF 挑战在根路径
+  /// 最规范，API 路径的挑战页偶发转圈），通过后仍 fetch
+  /// 原请求。cookie 不清——清了已种下的 clearance 也没了。
+  Future<void> _reload({bool auto = false}) async {
+    final uri = Uri.tryParse(widget.url);
+    if (uri == null) return;
+    _challengeSince = null;
+    _stableSince = null;
+    _seenChallenge = false;
+    if (mounted) {
+      setState(() {
+        _stuck = false;
+        _status = auto ? '验证卡住，已自动刷新重试…' : '正在刷新验证页…';
+      });
+    }
+    await _controller.loadRequest(
+        Uri.parse('${uri.scheme}://${uri.host}/'),
+        headers: const {'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'});
   }
 
   @override
@@ -713,7 +820,7 @@ class _VerifyPageState extends State<_VerifyPage> {
   var b = (document.body ? document.body.innerText.slice(0, 2000) : '')
       .toLowerCase();
   var c = document.cookie || '';
-  var challenge = /just a moment|attention required|verify you are human|checking your browser|真人验证|安全验证|人机验证/.test(t + ' ' + b)
+  var challenge = /just a moment|attention required|verify you are human|checking your browser|真人验证|安全验证|人机验证|正在验证您是否是真人|验证您是否是真人|为什么验证时间较长|请稍候/.test(t + ' ' + b)
       || !!document.querySelector('script[src*="challenge-platform"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [name="cf-turnstile-response"]');
   return JSON.stringify({challenge: challenge,
       clearance: c.indexOf('cf_clearance=') >= 0,
@@ -722,26 +829,53 @@ class _VerifyPageState extends State<_VerifyPage> {
     if (!mounted || probe.isEmpty) return;
     try {
       final j = jsonDecode(probe) as Map<String, dynamic>;
+      if (j['challenge'] == true && j['clearance'] != true) {
+        _seenChallenge = true;
+        _stableSince = null;
+        _challengeSince ??= DateTime.now();
+        final stuckFor = DateTime.now().difference(_challengeSince!);
+        if (stuckFor > const Duration(seconds: 30) && _autoReloads < 1) {
+          // 转圈 30 秒没过：自动刷新一次（根路径重走挑战），
+          // 只刷一次防死循环，之后交给用户手动刷新/换节点。
+          _autoReloads++;
+          await _reload(auto: true);
+        } else if (stuckFor > const Duration(seconds: 20) &&
+            !_stuck &&
+            mounted) {
+          setState(() {
+            _stuck = true;
+            _status = '验证卡住超过 20 秒：多半是当前节点 IP 被 '
+                'Cloudflare 标记。换个代理节点（或关代理）后点右上'
+                '刷新；也可以稍等，挑战有时需要一分钟';
+          });
+        }
+        return;
+      }
       if (j['clearance'] == true ||
           (j['challenge'] == false && j['ready'] == 'complete')) {
-        // 首次加载完成也可能误判（挑战页还没渲染）：要求页面
-        // 至少停留过一轮轮询再自动返回。
-        if (_seenChallenge || j['clearance'] == true) {
+        // 首次加载完成也可能误判（挑战页还没渲染）：要求先
+        // 真见过挑战页再自动返回。旧实现没见过也在一轮后
+        // 自动 _done，中文挑战页识别不到时每 2 秒 fetch 一次
+        // 原请求，反过来干扰挑战完成。
+        _stableSince ??= DateTime.now();
+        final stable = DateTime.now().difference(_stableSince!) >=
+            const Duration(seconds: 4);
+        if (_seenChallenge || j['clearance'] == true || stable) {
+          final last = _lastAutoTry;
+          if (last != null &&
+              DateTime.now().difference(last) <
+                  const Duration(seconds: 15)) {
+            return; // 刚试过仍被拦，等挑战状态变化再试
+          }
+          _lastAutoTry = DateTime.now();
           _passed = true;
           await _done(auto: true);
-        } else {
-          _seenChallenge = true;
-          if (mounted) {
-            setState(() => _status = '页面已加载，完成验证后会自动返回');
-          }
+        } else if (mounted) {
+          setState(() => _status = '页面已加载，完成验证后会自动返回');
         }
-      } else {
-        _seenChallenge = true;
       }
     } catch (_) {}
   }
-
-  bool _seenChallenge = false;
 
   Future<void> _done({bool auto = false, bool force = false}) async {
     if (_busy) return;
@@ -769,6 +903,7 @@ class _VerifyPageState extends State<_VerifyPage> {
         );
     if (stillChallenge && !force) {
       // 还没真通过：留在验证页继续，别返回去让插件再弹一次。
+      _challengeSince ??= DateTime.now();
       setState(() {
         _busy = false;
         _passed = false;
@@ -781,8 +916,8 @@ class _VerifyPageState extends State<_VerifyPage> {
     if (host.isNotEmpty) {
       PluginGuard._registerSession(host, _controller, _ua);
     }
-    Navigator.pop(
-        context, GuardSolveResult(cookie: cookie, fetched: fetched));
+    Navigator.pop(context,
+        GuardSolveResult(cookie: cookie, fetched: fetched, ua: _ua));
   }
 
   @override
@@ -795,6 +930,11 @@ class _VerifyPageState extends State<_VerifyPage> {
           onPressed: _busy ? null : () => Navigator.pop(context),
         ),
         actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: '刷新验证页',
+            onPressed: _busy ? null : () => _reload(),
+          ),
           TextButton(
             onPressed: _busy ? null : () => _done(force: true),
             child: const Text('完成验证'),

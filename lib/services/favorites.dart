@@ -13,7 +13,13 @@ class FavEntry {
   final String title;
   final String cover;
   final String subtitle;
+
+  /// 来源源/站点名：影片取站点名，媒体取 pluginName/sourceName。
+  final String sourceName;
   final int addedAtMs;
+
+  /// 同名观看历史的最近观看时间（0=没看过，列表显示收藏时间）。
+  final int watchedAtMs;
 
   /// kind=video 时的影片收藏；其余为 media_favorites 原始条目。
   final Favorite? video;
@@ -25,7 +31,9 @@ class FavEntry {
     required this.title,
     this.cover = '',
     this.subtitle = '',
+    this.sourceName = '',
     this.addedAtMs = 0,
+    this.watchedAtMs = 0,
     this.video,
     this.media,
   });
@@ -52,14 +60,24 @@ class Favorites {
   /// 全部收藏（最新在前），影片与媒体合并。
   static Future<List<FavEntry>> loadAll() async {
     final out = <FavEntry>[];
+    // 收藏条目显示曾观看时间：按标题匹配最近一条观看历史。
+    final watchedByTitle = <String, int>{};
+    for (final h in await Store.loadHistory()) {
+      final key = h.title.trim();
+      if (key.isNotEmpty && h.updatedAtMs > (watchedByTitle[key] ?? 0)) {
+        watchedByTitle[key] = h.updatedAtMs;
+      }
+    }
     for (final f in await Store.loadFavorites()) {
       out.add(FavEntry(
         kind: 'video',
         key: f.key,
         title: f.name,
         cover: f.pic,
-        subtitle: f.remarks.isNotEmpty ? f.remarks : f.site.name,
+        subtitle: f.remarks,
+        sourceName: f.site.name,
         addedAtMs: f.addedAtMs,
+        watchedAtMs: watchedByTitle[f.name.trim()] ?? 0,
         video: f,
       ));
     }
@@ -70,13 +88,20 @@ class Favorites {
         final type = e['plugin'] is Map ? '${(e['plugin'] as Map)['type'] ?? ''}' : '';
         kind = FavEntry.kinds.contains(type) ? type : 'novel';
       }
+      final title = '${e['title'] ?? ''}';
+      final pluginName = e['plugin'] is Map
+          ? '${(e['plugin'] as Map)['name'] ?? ''}'
+          : '';
       out.add(FavEntry(
         kind: kind,
         key: '${e['key'] ?? ''}',
-        title: '${e['title'] ?? ''}',
+        title: title,
         cover: '${e['cover'] ?? ''}',
-        subtitle: '${e['subtitle'] ?? e['artist'] ?? e['pluginName'] ?? e['group'] ?? ''}',
+        subtitle: '${e['subtitle'] ?? e['artist'] ?? e['group'] ?? ''}',
+        sourceName:
+            '${e['sourceName'] ?? e['pluginName'] ?? pluginName}'.trim(),
         addedAtMs: (e['addedAtMs'] as num?)?.toInt() ?? 0,
+        watchedAtMs: watchedByTitle[title.trim()] ?? 0,
         media: e,
       ));
     }

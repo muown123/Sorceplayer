@@ -35,8 +35,31 @@ class PlayerControls {
   String skipMode;
   int skipCountdownSec; // 自动跳倒计时秒数，0=立即跳
 
+  // ---- 界面偏好 ----
+  bool autoLandscape; // 观看视频时自动横屏（总开关）
+  String enterOrientation; // forceLandscape/videoAspect/followDevice/portrait
+  String switchOrientation; // unchanged/forceLandscape/videoAspect/followDevice/portrait
+  String landscapeSide; // cameraLeft/cameraRight/both
+  String progressTimeMode; // total/remaining/currentTotal
+  int autoHideSec; // 控制栏自动隐藏秒数，0=不隐藏
+  bool promptTitle; // 开始播放提示标题
+  bool promptSkip; // 即将跳过片头/片尾提示
+  bool promptSeek; // 快进快退提示
+  bool promptNetLimit; // 网盘/网络限速提示（缓冲过久）
+
+  // ---- OSD 信息显示（控制栏隐藏时常驻小字）----
+  bool osdTime;
+  bool osdFps; // 源帧率（内核不提供渲染帧率）
+  bool osdNetSpeed;
+  bool osdPlaySpeed;
+  bool osdPlayTime;
+  bool osdBattery;
+  bool osdTextBackground;
+  String osdTextSize; // small/standard/large
+  bool osdOnlyLandscape;
+
   /// 自定义播放器按钮：顺序即显示顺序，hidden 里的不显示。
-  /// 可选键：next/seekBack/seekForward/screenshot/pip/fullscreen/episodes/skipMark
+  /// 可选键：next/seekBack/seekForward/screenshot/cast/pip/fullscreen/episodes/skipMark
   List<String> buttonOrder;
   List<String> hiddenButtons;
 
@@ -63,6 +86,25 @@ class PlayerControls {
     this.playbackVolume = 1.0,
     this.skipMode = 'auto',
     this.skipCountdownSec = 3,
+    this.autoLandscape = true,
+    this.enterOrientation = 'forceLandscape',
+    this.switchOrientation = 'unchanged',
+    this.landscapeSide = 'both',
+    this.progressTimeMode = 'total',
+    this.autoHideSec = 8,
+    this.promptTitle = true,
+    this.promptSkip = true,
+    this.promptSeek = true,
+    this.promptNetLimit = true,
+    this.osdTime = true,
+    this.osdFps = false,
+    this.osdNetSpeed = true,
+    this.osdPlaySpeed = false,
+    this.osdPlayTime = false,
+    this.osdBattery = true,
+    this.osdTextBackground = true,
+    this.osdTextSize = 'standard',
+    this.osdOnlyLandscape = false,
     List<String>? buttonOrder,
     List<String>? hiddenButtons,
   })  : buttonOrder = buttonOrder ?? List.of(defaultButtonOrder),
@@ -75,6 +117,7 @@ class PlayerControls {
     'screenshot',
     'episodes',
     'skipMark',
+    'cast',
     'pip',
     'fullscreen',
   ];
@@ -86,6 +129,7 @@ class PlayerControls {
     'screenshot': '截图',
     'episodes': '选集',
     'skipMark': '跳过标记',
+    'cast': '投屏',
     'pip': '画中画',
     'fullscreen': '转屏/全屏',
   };
@@ -132,6 +176,25 @@ class PlayerControls {
         'playbackVolume': playbackVolume,
         'skipMode': skipMode,
         'skipCountdownSec': skipCountdownSec,
+        'autoLandscape': autoLandscape,
+        'enterOrientation': enterOrientation,
+        'switchOrientation': switchOrientation,
+        'landscapeSide': landscapeSide,
+        'progressTimeMode': progressTimeMode,
+        'autoHideSec': autoHideSec,
+        'promptTitle': promptTitle,
+        'promptSkip': promptSkip,
+        'promptSeek': promptSeek,
+        'promptNetLimit': promptNetLimit,
+        'osdTime': osdTime,
+        'osdFps': osdFps,
+        'osdNetSpeed': osdNetSpeed,
+        'osdPlaySpeed': osdPlaySpeed,
+        'osdPlayTime': osdPlayTime,
+        'osdBattery': osdBattery,
+        'osdTextBackground': osdTextBackground,
+        'osdTextSize': osdTextSize,
+        'osdOnlyLandscape': osdOnlyLandscape,
         'buttonOrder': buttonOrder,
         'hiddenButtons': hiddenButtons,
       };
@@ -173,6 +236,35 @@ class PlayerControls {
         : 'auto';
     c.skipCountdownSec =
         ((j['skipCountdownSec'] as num?)?.toInt() ?? 3).clamp(0, 10);
+    c.autoLandscape = b('autoLandscape', c.autoLandscape);
+    String pick(String k, String d, List<String> allowed) {
+      final v = '${j[k] ?? d}';
+      return allowed.contains(v) ? v : d;
+    }
+
+    c.enterOrientation = pick('enterOrientation', c.enterOrientation,
+        const ['forceLandscape', 'videoAspect', 'followDevice', 'portrait']);
+    c.switchOrientation = pick('switchOrientation', c.switchOrientation,
+        const ['unchanged', 'forceLandscape', 'videoAspect', 'followDevice', 'portrait']);
+    c.landscapeSide = pick('landscapeSide', c.landscapeSide,
+        const ['cameraLeft', 'cameraRight', 'both']);
+    c.progressTimeMode = pick('progressTimeMode', c.progressTimeMode,
+        const ['total', 'remaining', 'currentTotal']);
+    c.autoHideSec = ((j['autoHideSec'] as num?)?.toInt() ?? 8).clamp(0, 60);
+    c.promptTitle = b('promptTitle', c.promptTitle);
+    c.promptSkip = b('promptSkip', c.promptSkip);
+    c.promptSeek = b('promptSeek', c.promptSeek);
+    c.promptNetLimit = b('promptNetLimit', c.promptNetLimit);
+    c.osdTime = b('osdTime', c.osdTime);
+    c.osdFps = b('osdFps', c.osdFps);
+    c.osdNetSpeed = b('osdNetSpeed', c.osdNetSpeed);
+    c.osdPlaySpeed = b('osdPlaySpeed', c.osdPlaySpeed);
+    c.osdPlayTime = b('osdPlayTime', c.osdPlayTime);
+    c.osdBattery = b('osdBattery', c.osdBattery);
+    c.osdTextBackground = b('osdTextBackground', c.osdTextBackground);
+    c.osdTextSize = pick('osdTextSize', c.osdTextSize,
+        const ['small', 'standard', 'large']);
+    c.osdOnlyLandscape = b('osdOnlyLandscape', c.osdOnlyLandscape);
     final order = (j['buttonOrder'] as List?)?.map((e) => '$e').toList();
     if (order != null && order.isNotEmpty) {
       // 新版本新增的按钮补到末尾，老顺序保留

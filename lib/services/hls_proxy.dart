@@ -230,6 +230,80 @@ class HlsProxy {
   /// 每份清单的分片顺序，用于预取下一分片。
   static final _playlistSegs = <String, List<String>>{};
 
+  // 网速实测：经本地代理下载的真实字节（清单/分片/直链转发），
+  // 播放页左上角显示。直连源站时代理无字节，播放页改用缓冲估算。
+  static int _netBytesTotal = 0;
+  static final _netSamples = <(int, int)>[]; // (毫秒, 累计字节)
+  static void _recordBytes(int n) {
+    if (n <= 0) return;
+    _netBytesTotal += n;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _netSamples.add((now, _netBytesTotal));
+    while (_netSamples.length > 2 && now - _netSamples.first.$1 > 4000) {
+      _netSamples.removeAt(0);
+    }
+  }
+
+  /// 近 3 秒代理下载速率（字节/秒），无数据返回 0。
+  static double bytesPerSecond() {
+    if (_netSamples.length < 2) return 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    while (_netSamples.length > 2 && now - _netSamples.first.$1 > 4000) {
+      _netSamples.removeAt(0);
+    }
+    final first = _netSamples.first;
+    final last = _netSamples.last;
+    // 最后一笔已是 3 秒前：视为已停下，不拿旧速率冒充
+    if (now - last.$1 > 3000) return 0;
+    final dt = (last.$1 - first.$1) / 1000.0;
+    if (dt < 0.3) return 0;
+    return (last.$2 - first.$2) / dt;
+  }
+
+  /// master 清单解析出的流信息（编码/分辨率/帧率/码率），按原地址存。
+  static final _streamInfo = <String, String>{};
+  static String? streamInfoFor(String url) => _streamInfo[url];
+
+  static void _parseStreamInfo(String masterText, String url) {
+    var bestBw = -1;
+    String? best;
+    for (final raw in masterText.split('\n')) {
+      final line = raw.trim();
+      if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+      final bw = int.tryParse(
+              RegExp(r'BANDWIDTH=(\d+)').firstMatch(line)?.group(1) ?? '') ??
+          0;
+      if (bw < bestBw) continue;
+      final codecs =
+          RegExp(r'CODECS="([^"]+)"').firstMatch(line)?.group(1) ?? '';
+      final codec = codecs.contains('hvc1') || codecs.contains('hev1')
+          ? 'HEVC'
+          : codecs.contains('av01')
+              ? 'AV1'
+              : codecs.contains('avc1')
+                  ? 'H264'
+                  : '';
+      final res = RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
+      final fps =
+          RegExp(r'FRAME-RATE=([\d.]+)').firstMatch(line)?.group(1);
+      final parts = <String>[
+        'HW',
+        if (codec.isNotEmpty) codec,
+        if (res != null) '${res.group(2)}P',
+        if (fps != null) '${double.tryParse(fps)?.round() ?? fps}FPS',
+        if (bw > 0) '${(bw / 1000).round()}kbps',
+      ];
+      if (parts.length > 1) {
+        bestBw = bw;
+        best = parts.join('  ');
+      }
+    }
+    if (best != null) {
+      if (_streamInfo.length >= 20) _streamInfo.remove(_streamInfo.keys.first);
+      _streamInfo[url] = best;
+    }
+  }
+
   static bool isHls(String url) =>
       url.toLowerCase().split('?').first.endsWith('.m3u8') ||
       url.toLowerCase().contains('.m3u8');
@@ -387,6 +461,10 @@ class HlsProxy {
         .get(Uri.parse(url), headers: headers)
         .timeout(const Duration(seconds: 7));
     if (resp.statusCode != 200) throw Exception('playlist ${resp.statusCode}');
+    _recordBytes(resp.bodyBytes.length);
+    if (resp.body.contains('#EXT-X-STREAM-INF')) {
+      _parseStreamInfo(resp.body, url);
+    }
     final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
     if (!body.contains('#EXTM3U')) throw Exception('不是 m3u8');
     var result = stripPreRollAds(body, url,
@@ -452,6 +530,7 @@ class HlsProxy {
         .timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) throw Exception('seg ${resp.statusCode}');
     final bytes = resp.bodyBytes;
+    _recordBytes(bytes.length);
     if (bytes.length <= _segCacheCap) {
       while (_segCacheBytes + bytes.length > _segCacheCap &&
           _segCache.isNotEmpty) {
@@ -504,7 +583,10 @@ class HlsProxy {
         final value = resp.headers[name];
         if (value != null) req.response.headers.set(name, value);
       }
-      await req.response.addStream(resp.stream);
+      await req.response.addStream(resp.stream.map((chunk) {
+        _recordBytes(chunk.length);
+        return chunk;
+      }));
     } catch (_) {
       try {
         req.response.statusCode = 502;
