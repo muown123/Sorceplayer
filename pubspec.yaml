@@ -1,5 +1,5 @@
-name: sorce_player
-description: Muown Player - 支持 JSON 订阅 / M3U / TXT / JS 源的跨平台播放器（空壳，不内置任何源）
+name: sorce
+description: Sorce - 支持 JSON 订阅 / M3U / TXT / JS 源的跨平台播放器（空壳，不内置任何源）
 publish_to: 'none'
 # workflow 用 run_number 自动迭代版本号（1.0.<run>+<run>），这里保持占位即可
 version: 1.0.11+11
@@ -30,6 +30,8 @@ dependencies:
   path_provider: ^2.1.5
   # 漫画图片保存到系统相册（2026-12-18 查 pub.dev 最新稳定版 3.0.2）
   gal: ^3.0.2
+  # 从照片播放：相册选视频/图片（权限注入见 本地文件区注入说明.md）
+  image_picker: ^1.1.2
   # Legado 书源 GBK/GB2312 编解码（2026-12-18 查 pub.dev 最新稳定版 2.0.1）
   charset: ^2.0.1
   # 小说听书 TTS 朗读（2026-12-18 查 pub.dev 最新稳定版 4.2.5）
@@ -51,6 +53,14 @@ dependencies:
   # sqflite，走 ffi 实现（sqlite_spider 里按平台初始化）。
   sqflite: ^2.4.1
   sqflite_common_ffi: ^2.3.4
+  # sorce:// 专用链接（深链唤起添加/打开/播放）；scheme 注册
+  # 由 workflow 注入，见 专用链接注入说明.md
+  app_links: ^6.3.3
+  # 专用链接生成工具的二维码
+  qr_flutter: ^4.1.0
+  # 扫码添加：扫 sorce:// 专用链接/订阅链接二维码（相机权限
+  # 注入见 扫码注入说明.md；iOS/Android 实现，Windows 无）
+  mobile_scanner: ^6.0.2
 
 dev_dependencies:
   flutter_test:
