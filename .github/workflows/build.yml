@@ -2,9 +2,9 @@ name: Build
 
 # 手动触发：仓库页面 Actions 标签 -> Build -> Run workflow
 # 一次出三份产物（在运行记录底部 Artifacts 下载）：
-#   Sorce-ipa（iOS 16+，未签名，自行用证书签名）
-#   Sorce-apk
-#   Sorce-windows（实验性，失败不影响上面两份）
+#   Sorce-v<版本>.ipa（iOS 16+，未签名，自行用证书签名）
+#   Sorce-v<版本>.apk
+#   Sorce-v<版本>-windows.zip（实验性，失败不影响上面两份）
 on:
   workflow_dispatch:
 
@@ -195,11 +195,11 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/ios/iphoneos/Runner.app Payload/
-          zip -r Sorce.ipa Payload
+          zip -r "Sorce-v${APP_VERSION}.ipa" Payload
       - uses: actions/upload-artifact@v7
         with:
-          name: Sorce-ipa
-          path: Sorce.ipa
+          name: Sorce-v${{ env.APP_VERSION }}.ipa
+          path: Sorce-v${{ env.APP_VERSION }}.ipa
           archive: false
 
   android:
@@ -280,6 +280,44 @@ jobs:
                   s = s.replace('minSdkVersion flutter.minSdkVersion', 'minSdkVersion 26')
                   gradle.write_text(s)
           EOF
+      - name: Jar 注入（TVBox csp_ jar 插件）
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          root = pathlib.Path('.')
+          kt = next((root/'android/app/src/main/kotlin').rglob('MainActivity.kt'))
+          pkg = re.search(r'package\s+([\w.]+)', kt.read_text()).group(1)
+          print('package:', pkg)
+          plugin = (root/'android-jar/JarSpiderPlugin.kt').read_text()
+          plugin = re.sub(r'^package\s+[\w.]+', f'package {pkg}', plugin, count=1, flags=re.M)
+          (kt.parent/'JarSpiderPlugin.kt').write_text(plugin)
+          s = kt.read_text()
+          if 'JarSpiderPlugin' not in s:
+              s = s.replace('super.configureFlutterEngine(flutterEngine)',
+                            'super.configureFlutterEngine(flutterEngine)\n        JarSpiderPlugin.registerWith(flutterEngine)')
+              kt.write_text(s)
+          print(kt.read_text())
+          for gradle in [root/'android/app/build.gradle.kts', root/'android/app/build.gradle']:
+              if not gradle.exists(): continue
+              s = gradle.read_text()
+              if 'okhttp' not in s:
+                  deps = '''
+          dependencies {
+              implementation("com.squareup.okhttp3:okhttp:4.12.0")
+              implementation("com.google.code.gson:gson:2.11.0")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          '''
+                  s = s.rstrip() + '\n' + deps
+                  gradle.write_text(s)
+              print(gradle.read_text())
+          mf = root/'android/app/src/main/AndroidManifest.xml'
+          s = mf.read_text()
+          if 'com.github.catvod.spider.Proxy' not in s:
+              s = s.replace('</application>', '<service android:name="com.github.catvod.spider.Proxy" android:exported="false" />\n    </application>')
+              mf.write_text(s)
+          print('jar plugin injected')
+          PY
       - name: 安卓注入（TTS 查询/sorce intent/CAMERA）
         run: |
           python3 - <<'PY'
@@ -405,11 +443,11 @@ jobs:
       - name: 编译 APK
         run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
       - name: 改名 APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk Sorce.apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk "Sorce-v${APP_VERSION}.apk"
       - uses: actions/upload-artifact@v7
         with:
-          name: Sorce-apk
-          path: Sorce.apk
+          name: Sorce-v${{ env.APP_VERSION }}.apk
+          path: Sorce-v${{ env.APP_VERSION }}.apk
           archive: false
 
   windows:
@@ -446,10 +484,10 @@ jobs:
         shell: pwsh
         run: |
           Rename-Item build/windows/x64/runner/Release/sorce_player.exe Sorce.exe
-          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath Sorce-windows.zip
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "Sorce-v${env:APP_VERSION}-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: Sorce-windows
-          path: Sorce-windows.zip
+          name: Sorce-v${{ env.APP_VERSION }}-windows.zip
+          path: Sorce-v${{ env.APP_VERSION }}-windows.zip
 
       
