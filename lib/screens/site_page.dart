@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import '../widgets/confirm_delete.dart';
 
 import '../models/models.dart';
 import '../services/cover_image.dart';
+import '../services/poster_badge.dart';
 import '../services/source_router.dart';
 import '../services/spider.dart';
 import '../services/store.dart';
@@ -47,12 +49,11 @@ class _SitePageState extends State<SitePage> {
   /// iDuanju 插件站（type 5/7，插件自带首页缓存+在途去重，
   /// 预取与点进共用同一请求）都预取；其余 spider 不预取。
   static void prefetchHome(Site site) {
-    if (site.type == 5 || site.type == 7) {
-      final spider = spiderFor(site);
-      // ignore: unawaited_futures
-      spider?.home().catchError((_) => (<Category>[], <Vod>[]));
-      return;
-    }
+    // JS 插件站（HG/iDuanju）不预取：进订阅只是看站点列表，
+    // 后台执行第一个插件（如 hope160 的 17RIP）会建 JSCore
+    // runtime 跑插件代码，原生层崩溃/看门狗杀进程表现为
+    // 「点订阅闪退」，且用户还没点那个站。点站时再正常加载。
+    if (site.type == 5 || site.type == 7) return;
     if (site.type != 0 && site.type != 1 && site.type != 4) return;
     final key = _siteKey(site);
     final hit = _homeCache[key];
@@ -71,7 +72,7 @@ class _SitePageState extends State<SitePage> {
   }
 
   Future<void> _loadHome({bool force = false}) async {
-    _spider ??= spiderFor(widget.site);
+    _spider ??= await spiderForAsync(widget.site);
     if (!force && _spider == null) {
       final hit = _homeCache[_siteKey(widget.site)];
       if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
@@ -215,6 +216,11 @@ class _SitePageState extends State<SitePage> {
                     const Spacer(),
                     TextButton(
                       onPressed: () async {
+                        final ok = await confirmDelete(ctx,
+                            title: '清空搜索历史',
+                            content: '清空全部 ${history.length} 条搜索历史？',
+                            confirmLabel: '清空');
+                        if (!ok) return;
                         await Store.clearSearchHistory();
                         setDlg(() => history.clear());
                       },
@@ -231,6 +237,10 @@ class _SitePageState extends State<SitePage> {
                         label: Text(k),
                         onPressed: () => Navigator.pop(ctx, k),
                         onDeleted: () async {
+                          final ok = await confirmDelete(ctx,
+                              title: '删除搜索记录',
+                              content: '删除搜索记录「$k」？');
+                          if (!ok) return;
                           await Store.removeSearchHistory(k);
                           setDlg(() => history.remove(k));
                         },
@@ -426,10 +436,13 @@ class _SitePageState extends State<SitePage> {
                                         CrossAxisAlignment.start,
                                     children: [
                                       Expanded(
-                                        child: ClipRRect(
-                                          borderRadius:
-                                              BorderRadius.circular(8),
-                                          child: vod.pic.isEmpty
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: [
+                                            ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(8),
+                                              child: vod.pic.isEmpty
                                               ? Container(
                                                   color: Colors.white10,
                                                   width: double.infinity,
@@ -448,6 +461,15 @@ class _SitePageState extends State<SitePage> {
                                                         Icons.movie),
                                                   ),
                                                 ),
+                                            ),
+                                            Positioned(
+                                              left: 4,
+                                              top: 4,
+                                              child: PosterBadges(
+                                                  title: vod.name,
+                                                  remarks: vod.remarks),
+                                            ),
+                                          ],
                                         ),
                                       ),
                                       const SizedBox(height: 4),

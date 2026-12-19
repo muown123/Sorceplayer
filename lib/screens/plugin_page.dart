@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../widgets/responsive.dart';
 
 import '../services/plugin_registry.dart';
+import '../services/source_config.dart';
 
 /// i短剧式插件页：已启用/可更新/订阅源统计、频道工作台/订阅双页签、
 /// 搜索、全部/已启用/已停用/可更新筛选、按类型分组、版本→新版本、
@@ -21,6 +23,7 @@ class _PluginPageState extends State<PluginPage> {
   int _tab = 0; // 0 工作台 1 订阅
   String _filter = '全部';
   String _query = '';
+  bool _batching = false;
 
   @override
   void initState() {
@@ -85,6 +88,209 @@ class _PluginPageState extends State<PluginPage> {
           .toList();
     }
     return list;
+  }
+
+  /// 重复插件分组：同名+同类型+同格式视为同一插件的多个来源副本。
+  /// 每组按版本新到旧排（最新版优先，其次已装版本，再次已启用），
+  /// 第一名是保留对象，其余是清理对象。
+  Map<String, List<PluginRecord>> get _duplicateGroups {
+    final groups = <String, List<PluginRecord>>{};
+    for (final p in _plugins) {
+      final key = '${p.name.trim().toLowerCase()}|${p.group}|${p.format}';
+      groups.putIfAbsent(key, () => []).add(p);
+    }
+    groups.removeWhere((_, v) => v.length < 2);
+    for (final v in groups.values) {
+      v.sort((a, b) {
+        var c = compareVersion(
+            b.latestVersion.isNotEmpty ? b.latestVersion : b.version,
+            a.latestVersion.isNotEmpty ? a.latestVersion : a.version);
+        if (c != 0) return c;
+        c = compareVersion(b.version, a.version);
+        if (c != 0) return c;
+        return (b.enabled ? 1 : 0).compareTo(a.enabled ? 1 : 0);
+      });
+    }
+    return groups;
+  }
+
+  /// 清理重复：保留每组最新版并确保启用，旧副本停用。
+  /// 不删注册表行——订阅里还在，下次检查会重新登记，
+  /// 停用状态能跨检查保留，删行反而会复活成启用。
+  Future<void> _cleanDuplicates() async {
+    final groups = _duplicateGroups;
+    if (groups.isEmpty) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('没有重复插件')));
+      return;
+    }
+    final losers = [for (final v in groups.values) ...v.skip(1)];
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清理重复插件'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('发现 ${groups.length} 组重复，共 ${losers.length} 个旧副本。'
+                  '保留每组最新版并启用，其余停用（订阅里仍在，'
+                  '想恢复随时手动打开开关）：'),
+              const SizedBox(height: 8),
+              for (final v in groups.values)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text('· ${v.first.name} ×${v.length}，'
+                      '保留 v${v.first.latestVersion.isNotEmpty ? v.first.latestVersion : v.first.version}'
+                      '（${v.first.sourceName}）'),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('清理')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() => _batching = true);
+    var changed = 0;
+    for (final v in groups.values) {
+      if (!v.first.enabled) {
+        await PluginRegistry.setEnabled(v.first.id, true);
+        changed++;
+      }
+      for (final p in v.skip(1)) {
+        if (p.enabled) {
+          await PluginRegistry.setEnabled(p.id, false);
+          changed++;
+        }
+      }
+    }
+    if (!mounted) return;
+    final keepIds = {for (final v in groups.values) v.first.id};
+    final loserIds = {for (final p in losers) p.id};
+    setState(() {
+      _batching = false;
+      _plugins = [
+        for (final p in _plugins)
+          keepIds.contains(p.id)
+              ? p.copyWith(enabled: true)
+              : loserIds.contains(p.id)
+                  ? p.copyWith(enabled: false)
+                  : p
+      ];
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(changed == 0
+            ? '重复插件已是最新版启用、旧版停用状态'
+            : '已清理 ${groups.length} 组重复，调整 $changed 个开关')));
+  }
+
+  /// 批量启停当前筛选/搜索结果（全部/已启用/已停用/可更新 + 搜索词）。
+  Future<void> _batchSetEnabled(bool enabled) async {
+    final targets =
+        _filtered.where((p) => p.enabled != enabled).toList();
+    if (targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(enabled ? '当前列表已全部启用' : '当前列表已全部停用')));
+      return;
+    }
+    setState(() => _batching = true);
+    for (final p in targets) {
+      await PluginRegistry.setEnabled(p.id, enabled);
+    }
+    if (!mounted) return;
+    final ids = {for (final p in targets) p.id};
+    setState(() {
+      _batching = false;
+      _plugins = [
+        for (final p in _plugins)
+          ids.contains(p.id) ? p.copyWith(enabled: enabled) : p
+      ];
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content:
+            Text('已${enabled ? '启用' : '停用'} ${targets.length} 个插件')));
+  }
+
+  /// JS/调试日志：复用源配置的 SourceDebugLog（按源 URL 分桶），
+  /// 插件的 manifest 地址与来源订阅两个桶合并展示。
+  void _showLog(PluginRecord p) {
+    final seen = <String>{};
+    final logs = <String>[
+      for (final key in [p.manifestUrl, p.sourceOrigin])
+        for (final line in SourceDebugLog.of(key))
+          if (seen.add(line)) line,
+    ];
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                Expanded(
+                  child: Text('${p.name} · 日志',
+                      style: const TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.bold),
+                      overflow: TextOverflow.ellipsis),
+                ),
+                if (logs.isNotEmpty) ...[
+                  IconButton(
+                    icon: const Icon(Icons.copy_outlined),
+                    tooltip: '复制日志',
+                    onPressed: () async {
+                      await Clipboard.setData(
+                          ClipboardData(text: logs.join('\n')));
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                            const SnackBar(content: Text('日志已复制')));
+                      }
+                    },
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.delete_outline),
+                    tooltip: '清空日志',
+                    onPressed: () {
+                      SourceDebugLog.clear(p.manifestUrl);
+                      SourceDebugLog.clear(p.sourceOrigin);
+                      Navigator.pop(ctx);
+                    },
+                  ),
+                ],
+                IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(ctx)),
+              ]),
+              const SizedBox(height: 8),
+              if (logs.isEmpty)
+                const Text('暂无日志。日志只在该源开启「调试」时记录：'
+                    '到点播源/媒体源长按该源进「源配置」打开调试开关，'
+                    '再打开插件触发请求后回来查看。')
+              else
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: SelectableText(logs.join('\n'),
+                        style: const TextStyle(
+                            fontSize: 12, fontFamily: 'monospace')),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _showUpdate(PluginRecord p) async {
@@ -226,74 +432,111 @@ class _PluginPageState extends State<PluginPage> {
     for (final p in _filtered) {
       groups.putIfAbsent(p.group, () => []).add(p);
     }
-    return ListView(
-      padding: centeredPadding(context, top: 12),
-      children: [
-        Row(children: [
-          _stat('已启用', '$enabled / ${_plugins.length}'),
-          const SizedBox(width: 10),
-          _stat('可更新', '$updates 个', highlight: updates > 0),
-          const SizedBox(width: 10),
-          _stat('订阅源', '$okSubs 正常'),
-        ]),
-        const SizedBox(height: 14),
-        TextField(
-          decoration: const InputDecoration(
-            hintText: '搜索插件名 / 来源订阅…',
-            prefixIcon: Icon(Icons.search),
-            border: OutlineInputBorder(
-                borderRadius: BorderRadius.all(Radius.circular(999))),
-          ),
-          onChanged: (v) => setState(() => _query = v.trim()),
-        ),
-        const SizedBox(height: 12),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(children: [
-            for (final f in ['全部', '已启用', '已停用', '可更新'])
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: ChoiceChip(
-                  label: Text(switch (f) {
-                    '全部' => '全部 ${_plugins.length}',
-                    '已启用' => '已启用 $enabled',
-                    '已停用' => '已停用 ${_plugins.length - enabled}',
-                    _ => '可更新 $updates',
-                  }),
-                  selected: _filter == f,
-                  onSelected: (_) => setState(() => _filter = f),
-                ),
-              ),
-            if (updates > 0)
-              TextButton(
-                onPressed: () async {
-                  final n = await PluginRegistry.applyAllUpdates();
-                  if (!mounted) return;
-                  setState(() {
-                    _plugins = [
-                      for (final p in _plugins)
-                        p.hasUpdate
-                            ? p.copyWith(
-                                version: p.latestVersion,
-                                domains: p.latestDomains)
-                            : p
-                    ];
-                  });
-                  ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('已更新 $n 个插件')));
-                },
-                child: const Text('全部更新'),
-              ),
+    // 懒加载：160 插件订阅时 ListView(children:) 会一次建全部
+    // ListTile+Switch，进页卡顿/内存峰值。拍平成行描述后
+    // ListView.builder 只建可见行。null=分组头行（值在 headers）。
+    final rows = <PluginRecord?>[];
+    final headers = <int, MapEntry<String, List<PluginRecord>>>{};
+    for (final entry in groups.entries) {
+      headers[rows.length] = entry;
+      rows.add(null);
+      rows.addAll(entry.value);
+    }
+    Widget header() => Column(children: [
+          Row(children: [
+            _stat('已启用', '$enabled / ${_plugins.length}'),
+            const SizedBox(width: 10),
+            _stat('可更新', '$updates 个', highlight: updates > 0),
+            const SizedBox(width: 10),
+            _stat('订阅源', '$okSubs 正常'),
           ]),
-        ),
-        const SizedBox(height: 8),
-        if (_plugins.isEmpty && !_checking)
-          const Padding(
-            padding: EdgeInsets.only(top: 60),
-            child: Center(child: Text('暂无插件，导入订阅后点右上刷新检查')),
+          const SizedBox(height: 14),
+          TextField(
+            decoration: const InputDecoration(
+              hintText: '搜索插件名 / 来源订阅…',
+              prefixIcon: Icon(Icons.search),
+              border: OutlineInputBorder(
+                  borderRadius: BorderRadius.all(Radius.circular(999))),
+            ),
+            onChanged: (v) => setState(() => _query = v.trim()),
           ),
-        for (final entry in groups.entries) ...[
-          Padding(
+          const SizedBox(height: 12),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: [
+              for (final f in ['全部', '已启用', '已停用', '可更新'])
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ChoiceChip(
+                    label: Text(switch (f) {
+                      '全部' => '全部 ${_plugins.length}',
+                      '已启用' => '已启用 $enabled',
+                      '已停用' => '已停用 ${_plugins.length - enabled}',
+                      _ => '可更新 $updates',
+                    }),
+                    selected: _filter == f,
+                    onSelected: (_) => setState(() => _filter = f),
+                  ),
+                ),
+              TextButton(
+                onPressed: _batching ? null : () => _batchSetEnabled(true),
+                child: const Text('筛选内启用'),
+              ),
+              TextButton(
+                onPressed: _batching ? null : () => _batchSetEnabled(false),
+                child: const Text('筛选内停用'),
+              ),
+              if (_duplicateGroups.isNotEmpty)
+                TextButton(
+                  onPressed: _batching ? null : _cleanDuplicates,
+                  child: Text('清理重复 ${_duplicateGroups.length} 组'),
+                ),
+              if (updates > 0)
+                TextButton(
+                  onPressed: () async {
+                    final n = await PluginRegistry.applyAllUpdates();
+                    if (!mounted) return;
+                    setState(() {
+                      _plugins = [
+                        for (final p in _plugins)
+                          p.hasUpdate
+                              ? p.copyWith(
+                                  version: p.latestVersion,
+                                  domains: p.latestDomains)
+                              : p
+                      ];
+                    });
+                    ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text('已更新 $n 个插件')));
+                  },
+                  child: const Text('全部更新'),
+                ),
+            ]),
+          ),
+          const SizedBox(height: 8),
+          if (_plugins.isEmpty && !_checking)
+            const Padding(
+              padding: EdgeInsets.only(top: 60),
+              child: Center(child: Text('暂无插件，导入订阅后点右上刷新检查')),
+            ),
+        ]);
+    return ListView.builder(
+      padding: centeredPadding(context, top: 12),
+      itemCount: rows.length + 2,
+      itemBuilder: (ctx, i) {
+        if (i == 0) return header();
+        if (i == rows.length + 1) {
+          return Padding(
+            padding: const EdgeInsets.only(top: 20, bottom: 20),
+            child: Text('插件在独立沙箱里运行；更新后清代码缓存，下次打开即用新版。',
+                style: TextStyle(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          );
+        }
+        final r = i - 1;
+        final entry = headers[r];
+        if (entry != null) {
+          return Padding(
             padding: const EdgeInsets.fromLTRB(4, 16, 4, 8),
             child: Row(children: [
               Text(entry.key,
@@ -312,63 +555,61 @@ class _PluginPageState extends State<PluginPage> {
                     visualDensity: VisualDensity.compact),
               ],
             ]),
-          ),
-          for (final p in entry.value)
-            ListTile(
-              leading: Icon(Icons.circle,
-                  size: 10,
-                  color: p.enabled ? Colors.green : Colors.grey),
-              title: Row(children: [
-                Flexible(child: Text(p.name, overflow: TextOverflow.ellipsis)),
-                if (p.version.isNotEmpty) ...[
-                  const SizedBox(width: 6),
-                  Text('v${p.version}',
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurfaceVariant)),
-                ],
-                if (p.hasUpdate) ...[
-                  const SizedBox(width: 6),
-                  Chip(
-                      label: Text('→ ${p.latestVersion}'),
-                      visualDensity: VisualDensity.compact),
-                ],
-                if (p.adult) ...[
-                  const SizedBox(width: 6),
-                  const Chip(
-                      label: Text('18+'),
-                      visualDensity: VisualDensity.compact),
-                ],
-              ]),
-              subtitle: Text(p.sourceName),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                if (p.hasUpdate)
-                  FilledButton.tonal(
-                      onPressed: () => _showUpdate(p),
-                      child: const Text('更新')),
-                Switch(
-                  value: p.enabled,
-                  onChanged: (v) async {
-                    await PluginRegistry.setEnabled(p.id, v);
-                    if (!mounted) return;
-                    setState(() {
-                      _plugins = [
-                        for (final x in _plugins)
-                          x.id == p.id ? x.copyWith(enabled: v) : x
-                      ];
-                    });
-                  },
-                ),
-              ]),
+          );
+        }
+        final p = rows[r]!;
+        return ListTile(
+          leading: Icon(Icons.circle,
+              size: 10, color: p.enabled ? Colors.green : Colors.grey),
+          title: Row(children: [
+            Flexible(child: Text(p.name, overflow: TextOverflow.ellipsis)),
+            if (p.version.isNotEmpty) ...[
+              const SizedBox(width: 6),
+              Text('v${p.version}',
+                  style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(context).colorScheme.onSurfaceVariant)),
+            ],
+            if (p.hasUpdate) ...[
+              const SizedBox(width: 6),
+              Chip(
+                  label: Text('→ ${p.latestVersion}'),
+                  visualDensity: VisualDensity.compact),
+            ],
+            if (p.adult) ...[
+              const SizedBox(width: 6),
+              const Chip(
+                  label: Text('18+'), visualDensity: VisualDensity.compact),
+            ],
+          ]),
+          subtitle: Text(p.sourceName),
+          onTap: () => _showLog(p),
+          trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+            IconButton(
+              icon: const Icon(Icons.article_outlined, size: 20),
+              tooltip: 'JS 日志',
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _showLog(p),
             ),
-        ],
-        const SizedBox(height: 20),
-        Text('插件在独立沙箱里运行；更新后清代码缓存，下次打开即用新版。',
-            style: TextStyle(
-                color: Theme.of(context).colorScheme.onSurfaceVariant)),
-      ],
+            if (p.hasUpdate)
+              FilledButton.tonal(
+                  onPressed: () => _showUpdate(p), child: const Text('更新')),
+            Switch(
+              value: p.enabled,
+              onChanged: (v) async {
+                await PluginRegistry.setEnabled(p.id, v);
+                if (!mounted) return;
+                setState(() {
+                  _plugins = [
+                    for (final x in _plugins)
+                      x.id == p.id ? x.copyWith(enabled: v) : x
+                  ];
+                });
+              },
+            ),
+          ]),
+        );
+      },
     );
   }
 

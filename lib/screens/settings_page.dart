@@ -1,15 +1,17 @@
 import 'dart:convert';
-import 'dart:io';
 
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
-import 'package:path_provider/path_provider.dart';
 
 import '../services/app_settings.dart';
 import '../services/store.dart';
+import 'backup_page.dart';
+import 'data_resources_page.dart';
+import 'deep_link_page.dart';
+import 'player_controls_page.dart';
 
 /// 设置页：主题、默认倍速、缓存清理、检测版本。
 class SettingsPage extends StatefulWidget {
@@ -24,7 +26,6 @@ class _SettingsPageState extends State<SettingsPage> {
   double _speed = 1.0;
   int _skipIntro = 0;
   int _skipOutro = 0;
-  bool _clearing = false;
   bool _pipEnabled = true;
   bool _checking = false;
 
@@ -56,8 +57,28 @@ class _SettingsPageState extends State<SettingsPage> {
 
   static const _appVersion =
       String.fromEnvironment('APP_VERSION', defaultValue: '1.0.0');
+  static const _appBuildEnv =
+      String.fromEnvironment('APP_BUILD', defaultValue: '');
+
+  /// build 次数：优先 APP_BUILD 注入；旧包无注入时从 1.0.<build> 末段推。
+  static int get _appBuild {
+    final n = int.tryParse(_appBuildEnv);
+    if (n != null) return n;
+    final parts = _appVersion.split('.');
+    if (parts.length == 3 && parts[0] == '1' && parts[1] == '0') {
+      return int.tryParse(parts[2]) ?? 0;
+    }
+    return 0;
+  }
+
+  /// 版本显示：点后数字每满 30 进 1。
+  /// build N → v1.<N~/30>.<N%30> (build N)，如 33 → v1.1.3 (build 33)。
+  static String versionLabel(int build) =>
+      'v1.${build ~/ 30}.${build % 30} (build $build)';
+
+  static String get _versionLabel => versionLabel(_appBuild);
   static const _actionsUrl =
-      'https://github.com/muown123/muown-player/actions';
+      'https://github.com/muown123/Sorceplayer/actions';
   static const _versionJsonUrl =
       'https://tanghulu-sources.pages.dev/sorce-version.json';
 
@@ -132,25 +153,24 @@ class _SettingsPageState extends State<SettingsPage> {
       final latest = '${data['version'] ?? ''}'.trim();
       final url = '${data['url'] ?? ''}'.trim();
       if (latest.isEmpty) throw Exception('版本信息缺少版本号');
-      // build 字段优先（与 1.0.<run> 的末段同口径），没有再比版本号。
+      // build 字段优先（run_number 口径），没有再比版本号。
       final latestBuild = data['build'] is num
           ? (data['build'] as num).toInt()
           : int.tryParse('${data['build'] ?? ''}');
-      final currentBuild =
-          int.tryParse(_appVersion.split('.').last) ?? 0;
+      final currentBuild = _appBuild;
       final hasNew = latestBuild != null
           ? latestBuild > currentBuild
           : _compareVersion(latest, _appVersion) > 0;
       if (!mounted) return;
       if (!hasNew) {
-        _toast('已是最新版 v$_appVersion');
+        _toast('已是最新版 $_versionLabel');
         return;
       }
       final go = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('发现新版'),
-          content: Text('发现新版 v$latest，当前 v$_appVersion。'
+          content: Text('发现新版 ${latestBuild != null ? versionLabel(latestBuild) : 'v$latest'}，当前 $_versionLabel。'
               '去 GitHub 最新构建页下载对应平台产物？'),
           actions: [
             TextButton(
@@ -186,32 +206,6 @@ class _SettingsPageState extends State<SettingsPage> {
       if (go == true) await _openUrl(_actionsUrl);
     } finally {
       if (mounted) setState(() => _checking = false);
-    }
-  }
-
-  /// 清理缓存：图片内存缓存 + 临时目录文件；不动订阅/收藏/历史。
-  Future<void> _clearCache() async {
-    setState(() => _clearing = true);
-    var freed = 0;
-    try {
-      PaintingBinding.instance.imageCache.clear();
-      PaintingBinding.instance.imageCache.clearLiveImages();
-      final tmp = await getTemporaryDirectory();
-      if (await tmp.exists()) {
-        await for (final e in tmp.list(recursive: true)) {
-          if (e is File) {
-            try {
-              freed += await e.length();
-              await e.delete();
-            } catch (_) {}
-          }
-        }
-      }
-      _toast('缓存已清理（约 ${(freed / 1024 / 1024).toStringAsFixed(1)} MB）');
-    } catch (e) {
-      _toast('清理缓存失败：$e');
-    } finally {
-      if (mounted) setState(() => _clearing = false);
     }
   }
 
@@ -325,22 +319,65 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           const SizedBox(height: 24),
+          Text('播放器', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.touch_app_outlined),
+              title: const Text('操控'),
+              subtitle: const Text('手势、倍速快进、旋转、播放器按钮'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const PlayerControlsPage()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+          Text('数据与资源', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.movie_outlined),
+              title: const Text('数据与资源'),
+              subtitle: const Text('自定义 TMDB API、图片加载修复、弹幕 API'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const DataResourcesPage()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.link),
+              title: const Text('专用链接'),
+              subtitle: const Text('生成 sorce:// 链接，点一下唤起 Sorce 添加源/打开订阅/播放'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const DeepLinkPage()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
           Text('缓存与数据', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
             child: Column(
               children: [
                 ListTile(
-                  leading: const Icon(Icons.cleaning_services_outlined),
-                  title: const Text('清理缓存'),
-                  subtitle: const Text('图片与临时文件，不影响订阅/收藏/历史'),
-                  trailing: _clearing
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.chevron_right),
-                  onTap: _clearing ? null : _clearCache,
+                  leading: const Icon(Icons.backup_outlined),
+                  title: const Text('备份与缓存'),
+                  subtitle: const Text('备份导出/导入（订阅/收藏/历史/设置）、缓存分项清理'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const BackupPage()),
+                  ),
                 ),
                 const Divider(height: 1),
                 ListTile(
@@ -374,8 +411,8 @@ class _SettingsPageState extends State<SettingsPage> {
               leading: const Icon(Icons.system_update_outlined),
               title: const Text('检测版本'),
               subtitle: Text(_checking
-                  ? '当前版本 v$_appVersion · 正在检测…'
-                  : '当前版本 v$_appVersion · 点击检测是否有新版'),
+                  ? '当前版本 $_versionLabel · 正在检测…'
+                  : '当前版本 $_versionLabel · 点击检测是否有新版'),
               trailing: _checking
                   ? const SizedBox(
                       width: 20,

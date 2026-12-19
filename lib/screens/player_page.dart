@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:native_picture_in_picture/native_picture_in_picture.dart';
 import 'package:native_picture_in_picture/pip_event.dart';
@@ -11,7 +14,11 @@ import 'package:video_player/video_player.dart';
 import '../models/models.dart';
 import '../services/hls_proxy.dart';
 import '../services/offline.dart';
+import '../services/player_controls.dart';
+import '../services/danmaku.dart';
+import '../services/emby_spider.dart';
 import '../services/store.dart';
+import '../widgets/danmaku_overlay.dart';
 import '../widgets/glass.dart';
 
 /// 一集地址解析器：详情页注入，爬虫源经 spider.play，直链原样返回。
@@ -20,9 +27,12 @@ typedef EpisodeResolver = Future<({String url, Map<String, String> headers})?>
 
 /// 播放页：m3u8 / mp4 直链播放（AVPlayer / ExoPlayer / Windows 插件）。
 ///
-/// 手势：横滑调进度（松手跳转）、左半屏竖滑调亮度（遮罩模拟，
-/// 不改系统亮度）、右半屏竖滑调音量、双击左右快退/快进 10 秒、
-/// 双击中间暂停/播放、单击显隐控制栏、长按 2 倍速（松手恢复）。
+/// 手势：横滑调进度（松手跳转，预览气泡显时间+章节名）、全屏左半屏
+/// 竖滑调亮度（遮罩模拟，不改系统亮度，独立记忆沿用上次）、右半屏
+/// 竖滑调音量（同样记忆）、双击两侧/中间、单击显隐控制栏、长按倍速。
+/// 片段跳过：Emby/Jellyfin 章节与 MediaSegments、手动标记（按剧记忆）、
+/// 每剧片头/片尾秒数；自动模式出倒计时胶囊（可取消，取消后保留手动
+/// 按钮），胶囊模式只出手动按钮。底部按钮按操控页排序/显隐渲染。
 /// 选集抽屉 / 下一集 / 切线路靠 [lines]+[resolver] 播放上下文，
 /// 直播与历史直达不传上下文时自动隐藏相关按钮。
 /// 清晰度：m3u8 主清单解析多码率档位切换（保进度/倍速）。
@@ -86,11 +96,34 @@ class _PlayerPageState extends State<PlayerPage>
   Duration _dragStartPos = Duration.zero;
   bool _draggingSeek = false;
   bool _longPressSpeed = false;
+  PlayerControls _controls = PlayerControls();
+  bool _locked = false; // 锁定：隐藏控制栏，只留解锁按钮
+  double _zoomScale = 1.0; // 双指缩放画面
+  final Map<int, Offset> _pointers = {};
+  double _pinchStartDist = 0;
+  double _pinchStartScale = 1.0;
+  double _speedBeforeLongPress = 1.0;
+  double _longPressCurrentSpeed = 3.0;
+  bool _longPressLocked = false; // 上滑锁定倍速，松手保持
+  Offset _longPressStart = Offset.zero;
+  DateTime? _lastDirectSeek;
+  final GlobalKey _shotKey = GlobalKey();
 
-  // 跳片头/片尾（设置页可改，秒）
+  // 跳片头/片尾（设置页可改，秒）+ 每剧记忆 + 章节片段
   int _skipIntro = 0;
   int _skipOutro = 0;
   bool _autoNextFired = false;
+  SkipProfile _skipProfile = SkipProfile();
+  List<EmbyChapter> _chapters = const [];
+  List<EmbySkipSegment> _embySegments = const [];
+  String? _activeSkipKey; // 当前所在可跳片段 key
+  final Set<String> _dismissedSkipKeys = {}; // 本集点了×的片段
+  final Set<String> _cancelledSkipKeys = {}; // 本集取消了自动跳的片段
+  final Set<String> _doneSkipKeys = {}; // 本集已自动/手动跳过的片段
+  Timer? _skipCountdownTimer;
+  int? _skipCountdownLeft; // 自动跳倒计时剩余秒，null=不在倒计时
+  String? _verticalHintKind; // brightness / volume，侧边指示条
+  Timer? _verticalHintTimer;
 
   /// 倍速档位（含 Fujii 要的 3/6/8 倍；iOS AVPlayer 高倍速可能被系统限速）。
   static const List<double> _speeds = [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 6.0, 8.0];
@@ -121,6 +154,16 @@ class _PlayerPageState extends State<PlayerPage>
   bool _pipEnabled = true; // 设置开关，默认开
   bool _pipStarting = false; // 已请求 startPiP、willStart 未到，防重复触发
   bool _allowPop = false; // 返回拦截放行标记（见 PopScope）
+
+  // 弹幕：设置 + 当前集条目；序号防切集后旧请求回填串集
+  DanmakuSettings? _danmakuSettings;
+  List<DanmakuItem> _danmakuItems = const [];
+  int _danmakuSeq = 0;
+  String? _danmakuHintText;
+  List<DanmakuCandidate> _danmakuCandidates = const [];
+  String _danmakuMatched = '';
+  String _danmakuReason = '';
+  bool _danmakuOn = true; // 本次播放弹幕显隐（设置里关=连按钮都不显示）
   bool? _lastMainPlaying; // 主播放器播放态变化时同步原生播放器
   String? _pipSourceUrl; // 已喂给原生播放器的原始地址，去重防重复 init
 
@@ -151,11 +194,27 @@ class _PlayerPageState extends State<PlayerPage>
       Store.loadSkipOutro(),
       Store.loadDefaultSpeed(),
       Store.loadPipEnabled(),
+      DanmakuSettings.load(),
+      PlayerControls.load(),
+      Store.loadSkipProfile(widget.title),
     ]);
     _skipIntro = vals[0] as int;
     _skipOutro = vals[1] as int;
     _speed = vals[2] as double;
     _pipEnabled = vals[3] as bool;
+    _danmakuSettings = vals[4] as DanmakuSettings;
+    _controls = vals[5] as PlayerControls;
+    _skipProfile = vals[6] as SkipProfile;
+    // 独立播放亮度/音量：沿用上次（遮罩模拟，不改系统亮度）
+    _brightness = _controls.playbackBrightness;
+    _volume = _controls.playbackVolume;
+    if (!_controls.followRotation) {
+      // 不跟随旋转：锁竖屏，转屏按钮手动切横屏
+      unawaited(SystemChrome.setPreferredOrientations(
+          [DeviceOrientation.portraitUp]));
+    }
+    // 弹幕后台拉，与起播并行，不挡首帧；直播跳过
+    unawaited(_loadDanmaku());
     await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
     if (widget.record) {
       _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -182,6 +241,11 @@ class _PlayerPageState extends State<PlayerPage>
     final old = _video;
     var playUrl = url;
     VideoPlayerController? controller;
+    // Emby/Jellyfin 章节/跳过片段与起播并行拉（非该类链接立即返回空）；
+    // 切清晰度（seekTo）是同一内容，不重拉。
+    final skipInfoFuture = seekTo == null
+        ? EmbySkipInfo.fetchSkipInfo(url, headers)
+        : null;
     try {
       var stripped = 0.0;
       List<(String, String)> preparedQualities = const [];
@@ -248,9 +312,23 @@ class _PlayerPageState extends State<PlayerPage>
           }
         }
       }
-      if (seekTo == null && applySkipIntro) {
-        final startSec = _skipIntro + (adOffsetSec > 0 ? adOffsetSec : 0);
-        if (startSec > 0) await c.seekTo(Duration(seconds: startSec));
+      if (skipInfoFuture != null) {
+        final info = await skipInfoFuture;
+        _chapters = info.chapters;
+        _embySegments = info.segments;
+        _resetSkipState();
+      }
+      if (seekTo == null && applySkipIntro && _skipMode == 'auto') {
+        // 自动模式起播直接跳过片头：手动标记 > 章节片头/秒数取大者；
+        // 胶囊模式不预跳，进片头区间由胶囊手动跳。
+        var startSec = _effectiveIntroEndSec();
+        if (startSec > 0) {
+          startSec += adOffsetSec > 0 ? adOffsetSec : 0;
+          if (duration == 0 || startSec < duration - 5) {
+            await c.seekTo(Duration(seconds: startSec));
+            _doneSkipKeys.add('intro');
+          }
+        }
       }
       if (_speed != 1.0) await c.setPlaybackSpeed(_speed);
       await c.setVolume(_volume);
@@ -276,6 +354,24 @@ class _PlayerPageState extends State<PlayerPage>
         });
       }
       _save();
+      // 时长复校：起播前拉的弹幕没时长校验，现在时长已知，
+      // 大量弹幕落在片尾之后说明匹配错，撤下并提示手动选；
+      // 还没拉到则带时长重拉（有缓存，不重复打接口）。
+      if (widget.record && duration > 60) {
+        if (_danmakuItems.length >= 20) {
+          final beyond =
+              _danmakuItems.where((i) => i.time > duration + 60).length;
+          if (beyond / _danmakuItems.length > 0.25) {
+            setState(() => _danmakuItems = const []);
+            _danmakuMatched = '';
+            _danmakuReason = '弹幕时长与视频不符，已撤下';
+            _hint('弹幕与视频不符，长按「弹幕」手动选择');
+            Future.delayed(const Duration(seconds: 3), _clearHint);
+          }
+        } else if (_danmakuItems.isEmpty && _danmakuCandidates.isEmpty) {
+          unawaited(_loadDanmaku());
+        }
+      }
       // PiP 原生播放器提前备好（切后台自动 PiP 要求进后台前已 init）；
       // 异步不挡播放，失败只隐藏按钮不打扰。
       unawaited(_setupPip(playUrl, url, headers));
@@ -320,6 +416,342 @@ class _PlayerPageState extends State<PlayerPage>
     _armHideTimer();
   }
 
+  // ---- 片段跳过（章节/手动标记/每剧秒数 + 胶囊）----
+
+  /// 生效模式：本剧自动跳开关优先于全局模式（关=只出胶囊）。
+  String get _skipMode {
+    final auto = _skipProfile.autoSkip;
+    if (auto != null) return auto ? 'auto' : 'capsule';
+    return _controls.skipMode;
+  }
+
+  int get _effectiveIntroSec => _skipProfile.introSec ?? _skipIntro;
+  int get _effectiveOutroSec => _skipProfile.outroSec ?? _skipOutro;
+
+  EmbySkipSegment? _embySegment(String type) {
+    for (final seg in _embySegments) {
+      if (seg.type == type) return seg;
+    }
+    return null;
+  }
+
+  /// 片头终点（秒）：手动标记优先；否则章节片头终点与片头秒数取大者。
+  int _effectiveIntroEndSec() {
+    final mark = _skipProfile.introEndSec;
+    if (mark != null && mark > 0) return mark;
+    final chapterEnd = _embySegment('intro')?.endSec?.round() ?? 0;
+    return chapterEnd > _effectiveIntroSec
+        ? chapterEnd
+        : _effectiveIntroSec;
+  }
+
+  /// 当前时长下的可跳片段：[(key, 标签, 开始秒, 结束秒)]。
+  /// 片尾终点可小于总时长（片尾后有彩蛋时跳到彩蛋，不切下一集）。
+  List<(String, String, double, double)> _skipSegments(double durSec) {
+    if (durSec <= 0 || _skipMode == 'off' || !widget.record) return const [];
+    final out = <(String, String, double, double)>[];
+    final introEnd = _effectiveIntroEndSec().toDouble();
+    final introStart = _skipProfile.introEndSec != null
+        ? 0.0
+        : (_embySegment('intro')?.startSec ?? 0.0);
+    if (introEnd > introStart + 2 && introEnd < durSec - 5) {
+      out.add(('intro', '跳过片头', introStart, introEnd));
+    }
+    double? creditsStart = _skipProfile.outroStartSec?.toDouble() ??
+        _embySegment('credits')?.startSec;
+    var creditsEnd = _embySegment('credits')?.endSec ?? durSec;
+    if (creditsStart == null && _effectiveOutroSec > 0) {
+      creditsStart = durSec - _effectiveOutroSec;
+      creditsEnd = durSec;
+    }
+    if (creditsStart != null &&
+        creditsStart > 10 &&
+        creditsEnd > creditsStart + 2 &&
+        creditsEnd <= durSec + 1) {
+      out.add(('credits', '跳过片尾', creditsStart, creditsEnd));
+    }
+    return out;
+  }
+
+  (String, String, double, double)? _activeSkipSegment() {
+    final v = _video;
+    if (v == null) return null;
+    final pos = v.value.position.inMilliseconds / 1000.0;
+    final dur = v.value.duration.inSeconds.toDouble();
+    for (final seg in _skipSegments(dur)) {
+      if (_dismissedSkipKeys.contains(seg.$1)) continue;
+      if (pos >= seg.$3 && pos < seg.$4 - 0.5) return seg;
+    }
+    return null;
+  }
+
+  void _resetSkipState() {
+    _skipCountdownTimer?.cancel();
+    _skipCountdownTimer = null;
+    _skipCountdownLeft = null;
+    _activeSkipKey = null;
+    _dismissedSkipKeys.clear();
+    _cancelledSkipKeys.clear();
+    _doneSkipKeys.clear();
+  }
+
+  /// 每帧检查是否进入可跳片段：自动模式起倒计时胶囊（可取消），
+  /// 胶囊模式只显示手动按钮。已跳过/已取消的片段本集不再自动跳，
+  /// 但手动按钮仍在（拖回去还能再跳）。
+  void _checkSkipSegment() {
+    final seg = _activeSkipSegment();
+    if (seg == null) {
+      if (_activeSkipKey != null) {
+        _activeSkipKey = null;
+        _skipCountdownTimer?.cancel();
+        _skipCountdownLeft = null;
+      }
+      return;
+    }
+    // 同片段已在倒计时不重起；暂停时进入、之后播放也要能起倒计时
+    if (_activeSkipKey == seg.$1 && _skipCountdownTimer != null) return;
+    _activeSkipKey = seg.$1;
+    _skipCountdownTimer?.cancel();
+    _skipCountdownTimer = null;
+    _skipCountdownLeft = null;
+    final v = _video;
+    if (_skipMode != 'auto' ||
+        _doneSkipKeys.contains(seg.$1) ||
+        _cancelledSkipKeys.contains(seg.$1) ||
+        v == null ||
+        !v.value.isPlaying ||
+        _seekPreview != null) {
+      return;
+    }
+    final remainInSeg =
+        seg.$4 - v.value.position.inMilliseconds / 1000.0;
+    var countdown = _controls.skipCountdownSec;
+    if (countdown > remainInSeg - 1) {
+      countdown = (remainInSeg - 1).floor();
+    }
+    if (countdown <= 0) {
+      _doSkip(seg);
+      return;
+    }
+    _skipCountdownLeft = countdown;
+    _skipCountdownTimer =
+        Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted || _activeSkipKey != seg.$1) {
+        t.cancel();
+        return;
+      }
+      // 暂停/拖进度时冻结倒计时，不在用户眼皮下跳走
+      if (!(_video?.value.isPlaying ?? false) || _seekPreview != null) {
+        return;
+      }
+      final left = (_skipCountdownLeft ?? 1) - 1;
+      if (left <= 0) {
+        t.cancel();
+        _skipCountdownTimer = null;
+        _skipCountdownLeft = null;
+        final current = _activeSkipSegment();
+        if (current != null && current.$1 == seg.$1) _doSkip(current);
+      } else {
+        setState(() => _skipCountdownLeft = left);
+      }
+    });
+  }
+
+  void _doSkip((String, String, double, double) seg) {
+    _skipCountdownTimer?.cancel();
+    _skipCountdownTimer = null;
+    _skipCountdownLeft = null;
+    _activeSkipKey = null;
+    _doneSkipKeys.add(seg.$1);
+    final dur = _video?.value.duration.inSeconds.toDouble() ?? 0;
+    // 片尾跳到片尾（或彩蛋前）：有下一集且终点在片尾才切集
+    if (seg.$1 == 'credits' && seg.$4 >= dur - 5 && _hasNext) {
+      _activeSkipKey = null;
+      _playEpisode(_lineIdx, _epIdx + 1);
+      return;
+    }
+    _seekTo(Duration(milliseconds: (seg.$4 * 1000).round()));
+    _hint('${seg.$2} · ${_fmt(seg.$4.round())}');
+    Future.delayed(const Duration(milliseconds: 900), _clearHint);
+  }
+
+  void _cancelAutoSkip(String key) {
+    _cancelledSkipKeys.add(key);
+    _skipCountdownTimer?.cancel();
+    setState(() => _skipCountdownLeft = null);
+  }
+
+  void _dismissSkip(String key) {
+    _dismissedSkipKeys.add(key);
+    _skipCountdownTimer?.cancel();
+    setState(() {
+      _skipCountdownLeft = null;
+      if (_activeSkipKey == key) _activeSkipKey = null;
+    });
+  }
+
+  /// 当前位置所在章节名（拖动预览气泡用），无章节返回空。
+  String _chapterNameAt(double sec) {
+    var name = '';
+    for (final c in _chapters) {
+      if (c.startSec <= sec) {
+        if (c.name.isNotEmpty) name = c.name;
+      } else {
+        break;
+      }
+    }
+    return name;
+  }
+
+  Future<void> _saveSkipProfile() async {
+    await Store.saveSkipProfile(widget.title, _skipProfile);
+    if (mounted) setState(() {});
+  }
+
+  /// 跳过标记面板：手动标记片头结束/片尾开始（按剧记忆）、
+  /// 本剧自动跳开关、本剧片头/片尾秒数、章节列表点跳。
+  void _showSkipMarkSheet() {
+    final v = _video;
+    if (v == null) return;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          final posSec = _video?.value.position.inSeconds ?? 0;
+          final p = _skipProfile;
+          void apply(void Function() change) {
+            change();
+            setSheet(() {});
+            unawaited(_saveSkipProfile());
+          }
+
+          Widget stepper(String label, int? value, int globalValue,
+              ValueChanged<int?> onChanged) {
+            return Row(
+              children: [
+                Expanded(child: Text(label)),
+                Text(value == null ? '跟随全局 $globalValue 秒' : '$value 秒',
+                    style: const TextStyle(fontSize: 12)),
+                IconButton(
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: () =>
+                      onChanged(((value ?? globalValue) - 5).clamp(0, 600)),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add_circle_outline),
+                  onPressed: () =>
+                      onChanged(((value ?? globalValue) + 5).clamp(0, 600)),
+                ),
+                if (value != null)
+                  TextButton(
+                      onPressed: () => onChanged(null),
+                      child: const Text('跟随全局')),
+              ],
+            );
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('跳过标记 · ${widget.title}',
+                      style: Theme.of(ctx).textTheme.titleMedium),
+                  const SizedBox(height: 4),
+                  Text(
+                    '标记与秒数按剧记忆，本剧各集共用。'
+                        '打开面板时进度 ${_fmt(posSec)}，标记取点击瞬间进度。',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonal(
+                        onPressed: () => apply(() => p.introEndSec =
+                            _video?.value.position.inSeconds ?? posSec),
+                        child: Text(p.introEndSec == null
+                            ? '标记片头结束（当前）'
+                            : '片头结束 ${_fmt(p.introEndSec!)} · 改到当前'),
+                      ),
+                      FilledButton.tonal(
+                        onPressed: () => apply(() => p.outroStartSec =
+                            _video?.value.position.inSeconds ?? posSec),
+                        child: Text(p.outroStartSec == null
+                            ? '标记片尾开始（当前）'
+                            : '片尾开始 ${_fmt(p.outroStartSec!)} · 改到当前'),
+                      ),
+                      if (p.introEndSec != null || p.outroStartSec != null)
+                        TextButton(
+                          onPressed: () => apply(() {
+                            p.introEndSec = null;
+                            p.outroStartSec = null;
+                          }),
+                          child: const Text('清除标记'),
+                        ),
+                    ],
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('本剧自动跳过'),
+                    subtitle: Text(p.autoSkip == null
+                        ? '跟随全局模式（${_controls.skipMode == 'auto' ? '自动' : _controls.skipMode == 'capsule' ? '胶囊提示' : '关闭'}）'
+                        : p.autoSkip!
+                            ? '倒计时胶囊后自动跳，可取消'
+                            : '只出胶囊，手动点跳'),
+                    value: _skipMode == 'auto',
+                    onChanged: (on) => apply(() => p.autoSkip = on),
+                  ),
+                  stepper('本剧片头秒数', p.introSec, _skipIntro,
+                      (val) => apply(() => p.introSec = val)),
+                  stepper('本剧片尾秒数', p.outroSec, _skipOutro,
+                      (val) => apply(() => p.outroSec = val)),
+                  if (_chapters.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text('章节', style: TextStyle(fontSize: 12)),
+                    const SizedBox(height: 4),
+                    Flexible(
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final c in _chapters)
+                            ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: Text(_fmt(c.startSec.round())),
+                              title: Text(
+                                  c.name.isEmpty ? '章节' : c.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis),
+                              trailing: c.markerType.isEmpty ||
+                                      c.markerType == 'Chapter'
+                                  ? null
+                                  : Text(c.markerType,
+                                      style: const TextStyle(fontSize: 11)),
+                              onTap: () {
+                                Navigator.pop(ctx);
+                                _seekTo(Duration(
+                                    milliseconds:
+                                        (c.startSec * 1000).round()));
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   /// 每帧回调：刷新进度条、片尾自动下一集、播完自动下一集。
   void _onTick() {
     final v = _video;
@@ -327,10 +759,13 @@ class _PlayerPageState extends State<PlayerPage>
     _syncPipPlayState(v);
     final pos = v.value.position;
     final dur = v.value.duration;
+    // 片段跳过：进片头/片尾区间出胶囊（自动模式倒计时可取消）。
+    // 旧版「片尾秒数到点直接下一集」并入此逻辑（合成片尾片段），
+    // 胶囊/关闭模式下不自动切集，只在真正播完时切。
+    _checkSkipSegment();
     if (_hasNext && !_autoNextFired && dur > Duration.zero) {
       final remain = dur - pos;
-      if ((_skipOutro > 0 && remain.inSeconds <= _skipOutro) ||
-          remain <= const Duration(milliseconds: 500)) {
+      if (remain <= const Duration(milliseconds: 500)) {
         _autoNextFired = true;
         _playEpisode(_lineIdx, _epIdx + 1);
         return;
@@ -338,7 +773,12 @@ class _PlayerPageState extends State<PlayerPage>
     }
     if (_seeking && !v.value.isBuffering) _seeking = false;
     // 进度条刷新：控制栏可见或拖动中才重绘，省电
-    if (_showControls || _seekPreview != null || _seeking) setState(() {});
+    if (_showControls ||
+        _seekPreview != null ||
+        _seeking ||
+        _activeSkipKey != null) {
+      setState(() {});
+    }
   }
 
   /// 备好 PiP 原生播放器：地址经本地代理带 headers（原生播放器
@@ -531,7 +971,16 @@ class _PlayerPageState extends State<PlayerPage>
       _episode = epName;
       _qualities = [];
       _qualityLabel = null;
+      _danmakuItems = const [];
+      _danmakuCandidates = const [];
+      _danmakuMatched = '';
+      _danmakuReason = '';
+      // 上一集章节/跳过状态先清，免得切换间隙胶囊串集
+      _chapters = const [];
+      _embySegments = const [];
+      _resetSkipState();
     });
+    unawaited(_loadDanmaku());
     await _open(r.url, r.headers, applySkipIntro: true);
   }
 
@@ -675,6 +1124,12 @@ class _PlayerPageState extends State<PlayerPage>
     WidgetsBinding.instance.removeObserver(this);
     _saveTimer?.cancel();
     _hideTimer?.cancel();
+    _skipCountdownTimer?.cancel();
+    _verticalHintTimer?.cancel();
+    // 独立播放亮度/音量记忆（下次打开沿用）
+    _controls.playbackBrightness = _brightness;
+    _controls.playbackVolume = _volume;
+    unawaited(_controls.save());
     _tapSeekTimer?.cancel();
     _resumeHintTimer?.cancel();
     _save();
@@ -701,10 +1156,404 @@ class _PlayerPageState extends State<PlayerPage>
           [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     } else {
-      await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+      await SystemChrome.setPreferredOrientations(_controls.followRotation
+          ? DeviceOrientation.values
+          : [DeviceOrientation.portraitUp]);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
     if (mounted) setState(() {});
+  }
+
+  /// 后台拉当前集弹幕（影视/短剧都走标题+集数匹配）；
+  /// 拉到提示条数与匹配名，没拉到不打扰。直播/关闭时跳过。
+  Future<void> _loadDanmaku({bool manual = false}) async {
+    if (!widget.record) return;
+    final settings = _danmakuSettings ??= await DanmakuSettings.load();
+    if (!settings.enabled) return;
+    final seq = ++_danmakuSeq;
+    final episode = _episode;
+    // 时长已知时带上校验；未知先拉，起播后 _open 完成会再校一遍
+    final dur = _video?.value.duration.inSeconds.toDouble() ?? 0;
+    // 短视频不自动加载：时长已知且 <10 分钟跳过；时长未知先等
+    // 起播后带时长再拉（_open 完成处会补调），手动开不受限。
+    if (!manual && settings.skipShortVideo && dur < 600) return;
+    bool stale() => !mounted || seq != _danmakuSeq || episode != _episode;
+    void show(List<DanmakuItem> items, String matched) {
+      if (stale()) return;
+      _danmakuCandidates = const [];
+      _danmakuMatched = matched;
+      _danmakuReason = '';
+      setState(() =>
+          _danmakuItems = DanmakuService.transform(items, settings));
+      final hint = '弹幕 ${items.length} 条 · $matched';
+      _danmakuHintText = hint;
+      _hint(hint);
+      Future.delayed(const Duration(seconds: 3), () {
+        if (mounted && _gestureHint == _danmakuHintText) _clearHint();
+      });
+    }
+
+    // 1) 本地导入（按标题绑定）优先
+    final local = await DanmakuLocal.forTitle(widget.title);
+    if (stale()) return;
+    if (local.isNotEmpty) {
+      show(local, '本地弹幕');
+      return;
+    }
+    // 2) 同目录同名弹幕文件（本地视频）
+    if (_url.startsWith('file://')) {
+      final beside =
+          await DanmakuLocal.besideVideo(Uri.parse(_url).toFilePath());
+      if (stale()) return;
+      if (beside.isNotEmpty) {
+        show(beside, '同目录弹幕文件');
+        return;
+      }
+    }
+    // 3) Emby/Jellyfin 弹幕插件（播放直链带条目 id 时）
+    final emby = await DanmakuService.fromEmbyPlugin(_url);
+    if (stale()) return;
+    if (emby.isNotEmpty) {
+      show(emby, 'Emby/Jellyfin 弹幕插件');
+      return;
+    }
+    // 4) 在线 API 按标题+集数匹配
+    final result = await DanmakuService.fetch(
+        title: widget.title, episode: episode, durationSec: dur);
+    if (stale()) return;
+    _danmakuCandidates = result.candidates;
+    _danmakuMatched = result.matchedTitle;
+    _danmakuReason = result.reason;
+    if (result.items.isEmpty) {
+      // 低置信不自动套：提示可长按弹幕手动选，不串台
+      if (result.needsManual && result.candidates.isNotEmpty) {
+        _hint('弹幕匹配不确定，长按「弹幕」手动选择');
+        Future.delayed(const Duration(seconds: 3), _clearHint);
+      }
+      return;
+    }
+    setState(() =>
+        _danmakuItems = DanmakuService.transform(result.items, settings));
+    final hint = '弹幕 ${result.items.length} 条'
+        '${result.matchedTitle.isEmpty ? '' : ' · ${result.matchedTitle}'}';
+    _danmakuHintText = hint;
+    _hint(hint);
+    Future.delayed(const Duration(seconds: 3), () {
+      if (mounted && _gestureHint == _danmakuHintText) _clearHint();
+    });
+  }
+
+  /// 手动选候选拉弹幕（记住选择，下次自动用）。
+  Future<void> _pickDanmaku(DanmakuCandidate c) async {
+    final seq = ++_danmakuSeq;
+    final episode = _episode;
+    final dur = _video?.value.duration.inSeconds.toDouble() ?? 0;
+    final result = await DanmakuService.fetchCandidate(
+        title: widget.title, episode: episode,
+        candidate: c, durationSec: dur);
+    if (!mounted || seq != _danmakuSeq || episode != _episode) return;
+    _danmakuMatched = result.matchedTitle;
+    _danmakuReason = result.reason;
+    if (result.items.isEmpty) {
+      _hint(result.reason.isEmpty ? '该候选暂无弹幕' : result.reason);
+      Future.delayed(const Duration(seconds: 3), _clearHint);
+      return;
+    }
+    final settings = _danmakuSettings ??= await DanmakuSettings.load();
+    if (!mounted || seq != _danmakuSeq || episode != _episode) return;
+    setState(() =>
+        _danmakuItems = DanmakuService.transform(result.items, settings));
+    _hint('弹幕 ${result.items.length} 条 · ${c.title}');
+    Future.delayed(const Duration(seconds: 3), _clearHint);
+  }
+
+  void _toggleDanmaku() {
+    final settings = _danmakuSettings;
+    if (settings == null || !settings.enabled) return;
+    setState(() => _danmakuOn = !_danmakuOn);
+    _hint(_danmakuOn ? '弹幕开' : '弹幕关');
+    Future.delayed(const Duration(milliseconds: 800), _clearHint);
+    if (_danmakuOn && _danmakuItems.isEmpty) {
+      unawaited(_loadDanmaku(manual: true));
+    }
+    _armHideTimer();
+  }
+
+  /// 弹幕设置底部面板：改完即时生效并保存。
+  void _showDanmakuSettings() {
+    final settings = _danmakuSettings;
+    if (settings == null) return;
+    final blockCtl = TextEditingController(text: settings.blockKeywords);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          void apply(void Function() change) {
+            change();
+            setSheet(() {});
+            if (mounted) setState(() {});
+            unawaited(settings.save());
+          }
+
+          Widget slider(String label, double value, double min, double max,
+              String valueText, ValueChanged<double> onChanged) {
+            return Row(
+              children: [
+                SizedBox(width: 72, child: Text(label)),
+                Expanded(
+                  child: Slider(
+                    value: value.clamp(min, max),
+                    min: min,
+                    max: max,
+                    onChanged: (v) => apply(() => onChanged(v)),
+                  ),
+                ),
+                SizedBox(
+                    width: 48,
+                    child: Text(valueText, textAlign: TextAlign.right)),
+              ],
+            );
+          }
+
+          return SafeArea(
+            child: Padding(
+              padding: EdgeInsets.only(
+                left: 16,
+                right: 16,
+                top: 16,
+                bottom: 16 + MediaQuery.of(ctx).viewInsets.bottom,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('弹幕设置',
+                      style: Theme.of(ctx).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  slider('透明度', settings.opacity, 0.1, 1.0,
+                      '${(settings.opacity * 100).round()}%',
+                      (v) => settings.opacity = v),
+                  slider('字号', settings.fontSize, 12, 28,
+                      settings.fontSize.round().toString(),
+                      (v) => settings.fontSize = v),
+                  slider('速度', settings.speed, 0.5, 2.0,
+                      '${settings.speed.toStringAsFixed(1)}x',
+                      (v) => settings.speed = v),
+                  slider('显示区域', settings.area, 0.25, 1.0,
+                      '${(settings.area * 100).round()}%',
+                      (v) => settings.area = v),
+                  Row(
+                    children: [
+                      const Text('滚动'),
+                      Switch(
+                        value: settings.showScroll,
+                        onChanged: (v) =>
+                            apply(() => settings.showScroll = v),
+                      ),
+                      const Text('顶部'),
+                      Switch(
+                        value: settings.showTop,
+                        onChanged: (v) => apply(() => settings.showTop = v),
+                      ),
+                      const Text('底部'),
+                      Switch(
+                        value: settings.showBottom,
+                        onChanged: (v) =>
+                            apply(() => settings.showBottom = v),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      const Text('防挡人'),
+                      Switch(
+                        value: settings.antiBlock,
+                        onChanged: (v) =>
+                            apply(() => settings.antiBlock = v),
+                      ),
+                      const Expanded(
+                        child: Text('中间区域降透明、优先顶部显示',
+                            style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
+                  ),
+                  if (_danmakuMatched.isNotEmpty)
+                    Text('当前匹配：$_danmakuMatched',
+                        style: const TextStyle(fontSize: 12)),
+                  if (_danmakuReason.isNotEmpty &&
+                      _danmakuMatched.isEmpty)
+                    Text(_danmakuReason,
+                        style: const TextStyle(fontSize: 12)),
+                  if (_danmakuCandidates.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    const Text('手动选择匹配（选后记住）',
+                        style: TextStyle(fontSize: 12)),
+                    for (final c in _danmakuCandidates)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(c.title, maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                            '相似度 ${(c.score * 100).round()}%'
+                            '${c.year != null ? ' · ${c.year}' : ''}'
+                            '${c.episodeCount != null ? ' · ${c.episodeCount}集' : ''}'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          unawaited(_pickDanmaku(c));
+                        },
+                      ),
+                  ],
+                  TextField(
+                    controller: blockCtl,
+                    decoration: const InputDecoration(
+                      labelText: '屏蔽词（逗号分隔）',
+                      hintText: '如：广告,剧透',
+                    ),
+                    onChanged: (v) => apply(() => settings.blockKeywords = v),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    ).whenComplete(blockCtl.dispose);
+  }
+
+  /// 截图当前画面保存到相册（RepaintBoundary 抓视频纹理）。
+  Future<void> _screenshot() async {
+    try {
+      final boundary = _shotKey.currentContext?.findRenderObject()
+          as RenderRepaintBoundary?;
+      if (boundary == null) throw Exception('画面未就绪');
+      final image = await boundary.toImage(pixelRatio: 2.0);
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null || data.lengthInBytes < 1024) {
+        throw Exception('截到的画面为空（该播放内核不支持截图）');
+      }
+      await Gal.putImageBytes(data.buffer.asUint8List(),
+          album: 'Sorce');
+      _hint('截图已保存到相册');
+    } catch (e) {
+      _hint('截图失败：$e');
+    }
+    Future.delayed(const Duration(seconds: 2), _clearHint);
+    _armHideTimer();
+  }
+
+  double _restoreSpeed() {
+    switch (_controls.longPressRestore) {
+      case 'one':
+        return 1.0;
+      case 'default':
+        return _speed;
+      default:
+        return _speedBeforeLongPress;
+    }
+  }
+
+  void _seekBy(int sec) {
+    final v = _video;
+    if (v == null) return;
+    var t = v.value.position + Duration(seconds: sec);
+    if (t < Duration.zero) t = Duration.zero;
+    final dur = v.value.duration;
+    if (dur > Duration.zero && t > dur) t = dur;
+    _seekTo(t);
+    _hint('${sec >= 0 ? '+' : ''}$sec 秒 · ${_fmt(t.inSeconds)}');
+    Future.delayed(const Duration(milliseconds: 800), _clearHint);
+    _armHideTimer();
+  }
+
+  /// 按钮在当前上下文是否可用（不可用的不渲染，不留灰按钮占位）：
+  /// 下一集/选集要有播放上下文，画中画要开关开且平台支持，
+  /// 跳过标记只对点播（直播无片头片尾概念）。
+  bool _buttonAvailable(String key) {
+    switch (key) {
+      case 'next':
+        return _hasNext;
+      case 'episodes':
+        return _hasContext;
+      case 'pip':
+        return _pipEnabled && (Platform.isIOS || Platform.isAndroid);
+      case 'skipMark':
+        return widget.record;
+      default:
+        return true;
+    }
+  }
+
+  Widget _customButton(String key, VideoPlayerController v) {
+    switch (key) {
+      case 'next':
+        return GlassCircleButton(
+          icon: Icons.skip_next,
+          size: 38,
+          iconSize: 20,
+          overlay: true,
+          tooltip: '下一集',
+          onPressed: _hasNext ? () => _playEpisode(_lineIdx, _epIdx + 1) : null,
+        );
+      case 'seekBack':
+        return GlassCircleButton(
+          icon: Icons.replay_10,
+          size: 38,
+          iconSize: 20,
+          overlay: true,
+          tooltip: '快退 ${_controls.backSec} 秒',
+          onPressed: () => _seekBy(-_controls.backSec),
+        );
+      case 'seekForward':
+        return GlassCircleButton(
+          icon: Icons.forward_10,
+          size: 38,
+          iconSize: 20,
+          overlay: true,
+          tooltip: '快进 ${_controls.forwardSec} 秒',
+          onPressed: () => _seekBy(_controls.forwardSec),
+        );
+      case 'screenshot':
+        return GlassCircleButton(
+          icon: Icons.photo_camera_outlined,
+          size: 38,
+          iconSize: 20,
+          overlay: true,
+          tooltip: '截图',
+          onPressed: _screenshot,
+        );
+      case 'episodes':
+        return TextButton(
+          onPressed: _hasContext ? _showEpisodes : null,
+          child: const Text('选集', style: TextStyle(color: Colors.white)),
+        );
+      case 'skipMark':
+        return TextButton(
+          onPressed: _showSkipMarkSheet,
+          child: const Text('跳过标记',
+              style: TextStyle(color: Colors.white)),
+        );
+      case 'pip':
+        return IconButton(
+          tooltip: '画中画',
+          icon: const Icon(Icons.picture_in_picture_alt, color: Colors.white),
+          onPressed: (_pipEnabled && _pipSupported && _pipReady)
+              ? _startPip
+              : null,
+        );
+      case 'fullscreen':
+        return IconButton(
+          tooltip: _landscape ? '退出全屏' : '转屏/全屏',
+          icon: Icon(
+              _landscape ? Icons.fullscreen_exit : Icons.fullscreen,
+              color: Colors.white),
+          onPressed: _toggleFullscreen,
+        );
+      default:
+        return const SizedBox.shrink();
+    }
   }
 
   void _showEpisodes() {
@@ -817,14 +1666,41 @@ class _PlayerPageState extends State<PlayerPage>
       BuildContext context, VideoPlayerController v, double width) {
     final pos = _seekPreview ?? v.value.position;
     final dur = v.value.duration;
+    // 跳过胶囊/预览气泡的预计算（Positioned 必须直属 Stack，不能包 Builder）
+    final skipSeg =
+        (!_locked && _seekPreview == null) ? _activeSkipSegment() : null;
+    final seekTarget = _seekPreview;
+    var seekSub = '';
+    if (seekTarget != null && dur.inSeconds > 0) {
+      final delta = seekTarget.inSeconds - v.value.position.inSeconds;
+      final chapter = _chapterNameAt(seekTarget.inSeconds.toDouble());
+      var segLabel = '';
+      for (final seg in _skipSegments(dur.inSeconds.toDouble())) {
+        if (seekTarget.inSeconds >= seg.$3 &&
+            seekTarget.inSeconds < seg.$4) {
+          segLabel = seg.$1 == 'intro' ? '片头' : '片尾';
+        }
+      }
+      seekSub = [
+        if (delta != 0) '${delta > 0 ? '+' : ''}$delta 秒',
+        if (segLabel.isNotEmpty) segLabel,
+        if (chapter.isNotEmpty) chapter,
+      ].join(' · ');
+    }
     return Stack(
       fit: StackFit.expand,
       children: [
         Center(
-          child: AspectRatio(
-            aspectRatio:
-                v.value.aspectRatio == 0 ? 16 / 9 : v.value.aspectRatio,
-            child: VideoPlayer(v),
+          child: Transform.scale(
+            scale: _zoomScale,
+            child: RepaintBoundary(
+              key: _shotKey,
+              child: AspectRatio(
+                aspectRatio:
+                    v.value.aspectRatio == 0 ? 16 / 9 : v.value.aspectRatio,
+                child: VideoPlayer(v),
+              ),
+            ),
           ),
         ),
         // 亮度遮罩（手势模拟，不改系统亮度）
@@ -833,79 +1709,190 @@ class _PlayerPageState extends State<PlayerPage>
             child: Container(
                 color: Colors.black.withValues(alpha: 1 - _brightness)),
           ),
-        // 手势层
-        GestureDetector(
+        // 弹幕层（IgnorePointer，不挡手势；在控制栏之下）
+        if (_danmakuSettings != null &&
+            _danmakuSettings!.enabled &&
+            _danmakuOn &&
+            _danmakuItems.isNotEmpty)
+          Positioned.fill(
+            child: DanmakuOverlay(
+              controller: v,
+              items: _danmakuItems,
+              settings: _danmakuSettings!,
+            ),
+          ),
+        // 手势层（Listener 跟踪双指缩放，GestureDetector 处理其余）
+        Listener(
+          onPointerDown: (e) {
+            _pointers[e.pointer] = e.localPosition;
+            if (_pointers.length == 2) {
+              final pts = _pointers.values.toList();
+              _pinchStartDist = (pts[0] - pts[1]).distance;
+              _pinchStartScale = _zoomScale;
+            }
+          },
+          onPointerMove: (e) {
+            if (!_pointers.containsKey(e.pointer)) return;
+            _pointers[e.pointer] = e.localPosition;
+            if (_controls.pinchZoom && _pointers.length == 2 &&
+                _pinchStartDist > 0) {
+              final pts = _pointers.values.toList();
+              final dist = (pts[0] - pts[1]).distance;
+              setState(() => _zoomScale =
+                  (_pinchStartScale * dist / _pinchStartDist)
+                      .clamp(0.5, 4.0));
+              _hint('画面 ${_zoomScale.toStringAsFixed(1)}x');
+            }
+          },
+          onPointerUp: (e) {
+            _pointers.remove(e.pointer);
+            if (_pointers.isEmpty) _clearHint();
+          },
+          onPointerCancel: (e) => _pointers.remove(e.pointer),
+          child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onTap: _toggleControls,
+          onTap: () {
+            if (_longPressLocked) {
+              // 上滑锁定的倍速：点一下恢复
+              _longPressLocked = false;
+              v.setPlaybackSpeed(_restoreSpeed());
+              _hint('倍速已恢复 ${_speedLabel(_restoreSpeed())}');
+              Future.delayed(
+                  const Duration(milliseconds: 800), _clearHint);
+              return;
+            }
+            if (_locked) return;
+            _toggleControls();
+          },
           onDoubleTapDown: (d) {
+            if (_locked && !_controls.lockedAllowGestures) return;
             final x = d.localPosition.dx;
-            if (x < width / 3 || x > width * 2 / 3) {
-              // 连点累积、停手 300ms 后只 seek 一次，避免连续 seek 堆积卡顿
-              final base = _tapSeekTarget ?? v.value.position;
-              var t = base +
-                  Duration(seconds: x < width / 3 ? -10 : 10);
-              if (t < Duration.zero) t = Duration.zero;
-              if (dur > Duration.zero && t > dur) t = dur;
-              _tapSeekTarget = t;
-              _hint('${_fmt(t.inSeconds)} / ${_fmt(dur.inSeconds)}');
-              _tapSeekTimer?.cancel();
-              _tapSeekTimer = Timer(const Duration(milliseconds: 300), () {
-                final target = _tapSeekTarget;
-                _tapSeekTarget = null;
-                if (target != null) _seekTo(target);
-                _clearHint();
-              });
-            } else {
+            final side = x < width / 3 || x > width * 2 / 3;
+            final action =
+                side ? _controls.doubleTapSides : _controls.doubleTapCenter;
+            if (action == 'none') return;
+            if (action == 'playPause' || !side) {
               v.value.isPlaying ? v.pause() : v.play();
               _hint(v.value.isPlaying ? '播放' : '暂停');
+              Future.delayed(
+                  const Duration(milliseconds: 600), _clearHint);
+              return;
             }
-            Future.delayed(const Duration(milliseconds: 600), _clearHint);
+            // 双击两侧快进/快退（时长按操控设置），连点累积松手 seek 一次
+            final step = x < width / 3
+                ? -_controls.backSec
+                : _controls.forwardSec;
+            final base = _tapSeekTarget ?? v.value.position;
+            var t = base + Duration(seconds: step);
+            if (t < Duration.zero) t = Duration.zero;
+            if (dur > Duration.zero && t > dur) t = dur;
+            _tapSeekTarget = t;
+            _hint('${step >= 0 ? '+' : ''}$step 秒 · '
+                '${_fmt(t.inSeconds)} / ${_fmt(dur.inSeconds)}');
+            _tapSeekTimer?.cancel();
+            _tapSeekTimer = Timer(const Duration(milliseconds: 300), () {
+              final target = _tapSeekTarget;
+              _tapSeekTarget = null;
+              if (target != null) _seekTo(target);
+              _clearHint();
+            });
           },
           onHorizontalDragStart: (d) {
+            if (_locked || _pointers.length > 1) return;
+            if (_longPressSpeed) return; // 长按中左右滑调速走 longPressMove
             _draggingSeek = true;
             _dragStartX = d.localPosition.dx;
             _dragStartPos = v.value.position;
           },
           onHorizontalDragUpdate: (d) {
             if (!_draggingSeek || dur == Duration.zero) return;
-            // 全屏宽滑动 = 总时长 1/3，最少 60 秒
             final span = (dur.inSeconds / 3).clamp(60, 600).toDouble();
             final delta = (d.localPosition.dx - _dragStartX) / width * span;
             var target = _dragStartPos + Duration(seconds: delta.round());
             if (target < Duration.zero) target = Duration.zero;
             if (target > dur) target = dur;
             setState(() => _seekPreview = target);
-            _hint('${_fmt(target.inSeconds)} / ${_fmt(dur.inSeconds)}');
           },
           onHorizontalDragEnd: (_) {
             if (_seekPreview != null) _seekTo(_seekPreview!);
             setState(() => _seekPreview = null);
             _draggingSeek = false;
-            _clearHint();
           },
           onVerticalDragUpdate: (d) {
-            final dy = -d.delta.dy / 200; // 上滑增大
+            if (_locked || _pointers.length > 1) return;
+            // 全屏（横屏）上下滑动才调音量亮度
+            if (!_controls.verticalVolumeBrightness) return;
+            final size = MediaQuery.of(context).size;
+            if (size.width <= size.height) return;
+            final dy = -d.delta.dy / 200;
+            _verticalHintTimer?.cancel();
             if (d.localPosition.dx < width / 2) {
-              setState(() =>
-                  _brightness = (_brightness + dy).clamp(0.2, 1.0));
-              _hint('亮度 ${(_brightness * 100).round()}%');
+              // 亮度为画面遮罩模拟（零新依赖，不改系统亮度），
+              // 松手存入操控设置，下次播放沿用。
+              setState(() {
+                _brightness = (_brightness + dy).clamp(0.2, 1.0);
+                _verticalHintKind = 'brightness';
+              });
             } else {
-              setState(() => _volume = (_volume + dy).clamp(0.0, 1.0));
+              setState(() {
+                _volume = (_volume + dy).clamp(0.0, 1.0);
+                _verticalHintKind = 'volume';
+              });
               v.setVolume(_volume);
-              _hint('音量 ${(_volume * 100).round()}%');
             }
           },
-          onVerticalDragEnd: (_) => _clearHint(),
-          onLongPressStart: (_) {
+          onVerticalDragEnd: (_) {
+            _controls.playbackBrightness = _brightness;
+            _controls.playbackVolume = _volume;
+            unawaited(_controls.save());
+            _verticalHintTimer =
+                Timer(const Duration(milliseconds: 700), () {
+              if (mounted) setState(() => _verticalHintKind = null);
+            });
+          },
+          onLongPressStart: (d) {
+            if (!_controls.longPressFast) return;
+            if (_locked && !_controls.lockedAllowGestures) return;
             _longPressSpeed = true;
-            v.setPlaybackSpeed(2.0);
-            _hint('2 倍速');
+            _longPressLocked = false;
+            _speedBeforeLongPress = _speed;
+            _longPressCurrentSpeed = _controls.longPressSpeed;
+            _longPressStart = d.localPosition;
+            v.setPlaybackSpeed(_longPressCurrentSpeed);
+            _hint('${_speedLabel(_longPressCurrentSpeed)} 快进中'
+                '${_controls.longPressSwipeUpLock ? ' · 上滑锁定' : ''}');
+          },
+          onLongPressMoveUpdate: (d) {
+            if (!_longPressSpeed) return;
+            final dx = d.localPosition.dx - _longPressStart.dx;
+            final dy = d.localPosition.dy - _longPressStart.dy;
+            if (_controls.longPressSwipeUpLock && dy < -60 &&
+                !_longPressLocked) {
+              _longPressLocked = true;
+              _hint('倍速已锁定 ${_speedLabel(_longPressCurrentSpeed)}'
+                  ' · 点一下恢复');
+              return;
+            }
+            if (_controls.longPressSlideAdjust) {
+              // 左右滑动调速：每 40px 一档
+              final steps = (dx / 40).round();
+              final s = (_controls.longPressSpeed + steps * 0.5)
+                  .clamp(0.5, 8.0);
+              if (s != _longPressCurrentSpeed) {
+                _longPressCurrentSpeed = s;
+                v.setPlaybackSpeed(s);
+                _hint('${_speedLabel(s)} 快进中');
+              }
+            }
           },
           onLongPressEnd: (_) {
-            if (_longPressSpeed) v.setPlaybackSpeed(_speed);
+            if (_longPressSpeed && !_longPressLocked) {
+              v.setPlaybackSpeed(_restoreSpeed());
+              _clearHint();
+            }
             _longPressSpeed = false;
-            _clearHint();
           },
+          ),
         ),
         // 手势提示
         if (_gestureHint != null)
@@ -1042,6 +2029,33 @@ class _PlayerPageState extends State<PlayerPage>
                           : const Icon(Icons.download, color: Colors.white),
                       onPressed: _downloading ? null : _downloadCurrent,
                     ),
+                  if (widget.record &&
+                      _danmakuSettings != null &&
+                      _danmakuSettings!.enabled)
+                    Tooltip(
+                      message: '弹幕开关（长按设置）',
+                      child: InkWell(
+                        onTap: _toggleDanmaku,
+                        onLongPress: _showDanmakuSettings,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 8),
+                          child: Text(
+                            '弹幕',
+                            style: TextStyle(
+                              color: _danmakuOn
+                                  ? Colors.white
+                                  : Colors.white38,
+                              fontSize: 13,
+                              decoration: _danmakuOn
+                                  ? null
+                                  : TextDecoration.lineThrough,
+                              decorationColor: Colors.white38,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   PopupMenuButton<double>(
                     tooltip: '倍速',
                     initialValue: _speed,
@@ -1088,28 +2102,71 @@ class _PlayerPageState extends State<PlayerPage>
                       thumbShape:
                           const RoundSliderThumbShape(enabledThumbRadius: 6),
                     ),
-                    child: Slider(
-                      value: dur.inMilliseconds == 0
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        Slider(
+                          value: dur.inMilliseconds == 0
                           ? 0
                           : (pos.inMilliseconds / dur.inMilliseconds)
                               .clamp(0.0, 1.0),
                       onChanged: (value) {
-                        // 拖动中只更新预览+时间气泡，松手才真正 seek
                         final target = Duration(
                             milliseconds:
                                 (value * dur.inMilliseconds).round());
                         setState(() => _seekPreview = target);
-                        _hint(
-                            '${_fmt(target.inSeconds)} / ${_fmt(dur.inSeconds)}');
+                        if (_controls.seekBarDirect) {
+                          // 直接定位：拖动中节流 seek，进度随手指移动
+                          final now = DateTime.now();
+                          if (_lastDirectSeek == null ||
+                              now.difference(_lastDirectSeek!) >
+                                  const Duration(milliseconds: 250)) {
+                            _lastDirectSeek = now;
+                            v.seekTo(target);
+                          }
+                        }
                       },
                       onChangeEnd: (value) {
                         _seekTo(Duration(
                             milliseconds:
                                 (value * dur.inMilliseconds).round()));
                         setState(() => _seekPreview = null);
-                        _clearHint();
                         _armHideTimer();
                       },
+                        ),
+                        // 章节刻度点（Emby/Jellyfin 章节起点）
+                        if (_chapters.length > 1 &&
+                            dur.inSeconds > 0)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: LayoutBuilder(
+                                builder: (ctx, c) => Stack(
+                                  children: [
+                                    for (final ch in _chapters)
+                                      if (ch.startSec > 0 &&
+                                          ch.startSec < dur.inSeconds)
+                                        Positioned(
+                                          left: 24 +
+                                              (c.maxWidth - 48) *
+                                                  ch.startSec /
+                                                  dur.inSeconds -
+                                              1.5,
+                                          top: c.maxHeight / 2 - 1.5,
+                                          child: Container(
+                                            width: 3,
+                                            height: 3,
+                                            decoration: const BoxDecoration(
+                                              color: Colors.white70,
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                        ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
                   ),
                   Row(
@@ -1128,45 +2185,35 @@ class _PlayerPageState extends State<PlayerPage>
                           _armHideTimer();
                         },
                       ),
-                      if (_hasNext) ...[
-                        const SizedBox(width: 8),
-                        GlassCircleButton(
-                          icon: Icons.skip_next,
-                          size: 38,
-                          iconSize: 20,
-                          overlay: true,
-                          tooltip: '下一集',
-                          onPressed: () =>
-                              _playEpisode(_lineIdx, _epIdx + 1),
+                      // 自定义按钮（操控页排序/显隐，顺序即渲染顺序）；
+                      // 竖屏按钮多时横滑，不挤爆时间与锁定按钮
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              for (final key in _controls.buttonOrder)
+                                if (_controls.buttonVisible(key) &&
+                                    _buttonAvailable(key)) ...[
+                                  const SizedBox(width: 8),
+                                  _customButton(key, v),
+                                ],
+                            ],
+                          ),
                         ),
-                      ],
+                      ),
                       const SizedBox(width: 10),
                       Text(
                         '${_fmt(pos.inSeconds)} / ${_fmt(dur.inSeconds)}',
                         style: const TextStyle(color: Colors.white),
                       ),
-                      const Spacer(),
-                      if (_hasContext)
-                        TextButton(
-                          onPressed: _showEpisodes,
-                          child: const Text('选集',
-                              style: TextStyle(color: Colors.white)),
-                        ),
-                      if (_pipEnabled && _pipSupported && _pipReady)
-                        IconButton(
-                          tooltip: '画中画',
-                          icon: const Icon(Icons.picture_in_picture_alt,
-                              color: Colors.white),
-                          onPressed: _startPip,
-                        ),
                       IconButton(
-                        tooltip: _landscape ? '退出全屏' : '全屏',
-                        icon: Icon(
-                            _landscape
-                                ? Icons.fullscreen_exit
-                                : Icons.fullscreen,
-                            color: Colors.white),
-                        onPressed: _toggleFullscreen,
+                        tooltip: '锁定',
+                        icon: const Icon(Icons.lock_open, color: Colors.white),
+                        onPressed: () => setState(() {
+                          _locked = true;
+                          _showControls = false;
+                        }),
                       ),
                     ],
                   ),
@@ -1175,6 +2222,26 @@ class _PlayerPageState extends State<PlayerPage>
             ),
           ),
         ],
+        // 锁定后只留解锁按钮
+        if (_locked)
+          Positioned(
+            left: 16,
+            top: 0,
+            bottom: 0,
+            child: Center(
+              child: GlassCircleButton(
+                icon: Icons.lock,
+                size: 44,
+                iconSize: 22,
+                overlay: true,
+                tooltip: '解锁',
+                onPressed: () => setState(() {
+                  _locked = false;
+                  _showControls = true;
+                }),
+              ),
+            ),
+          ),
         // 续播小胶囊：进度条上方左侧，不随控制栏显隐，4 秒自动消失
         if (_resumeHintSec != null)
           Positioned(
@@ -1193,6 +2260,166 @@ class _PlayerPageState extends State<PlayerPage>
                         const TextStyle(color: Colors.white, fontSize: 12.5),
                   ),
                 ],
+              ),
+            ),
+          ),
+        // 跳过胶囊：进片头/片尾区间出现（右侧，避开左侧续播胶囊）；
+        // 自动模式带倒计时，可取消自动（保留手动按钮）或点×本集不再提示
+        if (skipSeg != null)
+          Positioned(
+              right: 16,
+              bottom: 92,
+              child: GlassCapsule(
+                onTap: () => _doSkip(skipSeg),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.fast_forward,
+                        size: 15, color: Colors.white),
+                    const SizedBox(width: 5),
+                    Text(
+                      _skipCountdownLeft != null
+                          ? '${skipSeg.$2} · $_skipCountdownLeft 秒后自动'
+                          : skipSeg.$2,
+                      style: const TextStyle(
+                          color: Colors.white, fontSize: 12.5),
+                    ),
+                    if (_skipCountdownLeft != null) ...[
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _cancelAutoSkip(skipSeg.$1),
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 2),
+                          child: Text('取消自动',
+                              style: TextStyle(
+                                  color: Colors.white70, fontSize: 12)),
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 4),
+                    GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () => _dismissSkip(skipSeg.$1),
+                      child: const Padding(
+                        padding: EdgeInsets.all(2),
+                        child: Icon(Icons.close,
+                            size: 15, color: Colors.white70),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ),
+        // 拖动进度预览气泡：时间 + 与当前位置差 + 章节名/片段名。
+        // HLS 无关键帧缩略图（video_player 不提供抽帧），不拿封面冒充画面。
+        if (seekTarget != null && dur.inSeconds > 0)
+          Positioned(
+            left: ((seekTarget.inMilliseconds / dur.inMilliseconds)
+                        .clamp(0.0, 1.0) *
+                    width -
+                70)
+                .clamp(8.0, width > 156 ? width - 148.0 : 8.0),
+            bottom: 96,
+            width: 140,
+            child: IgnorePointer(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.72),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                      color: Colors.white.withValues(alpha: 0.25)),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '${_fmt(seekTarget.inSeconds)} / ${_fmt(dur.inSeconds)}',
+                      style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600),
+                    ),
+                    if (seekSub.isNotEmpty)
+                      Text(seekSub,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: Colors.white70, fontSize: 11.5)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        // 亮度/音量侧边指示条（左亮度右音量，与手势半屏一致）
+        if (_verticalHintKind != null)
+          Positioned(
+            left: _verticalHintKind == 'brightness' ? 28 : null,
+            right: _verticalHintKind == 'volume' ? 28 : null,
+            top: 0,
+            bottom: 0,
+            child: Center(
+              child: IgnorePointer(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 8, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _verticalHintKind == 'brightness'
+                            ? Icons.brightness_6
+                            : (_volume == 0
+                                ? Icons.volume_off
+                                : Icons.volume_up),
+                        size: 18,
+                        color: Colors.white,
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: 4,
+                        height: 110,
+                        child: Stack(
+                          alignment: Alignment.bottomCenter,
+                          children: [
+                            Container(
+                              decoration: BoxDecoration(
+                                color: Colors.white24,
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                            FractionallySizedBox(
+                              heightFactor: (_verticalHintKind ==
+                                          'brightness'
+                                      ? (_brightness - 0.2) / 0.8
+                                      : _volume)
+                                  .clamp(0.0, 1.0),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(2),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '${((_verticalHintKind == 'brightness' ? _brightness : _volume) * 100).round()}%',
+                        style: const TextStyle(
+                            color: Colors.white, fontSize: 11),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),

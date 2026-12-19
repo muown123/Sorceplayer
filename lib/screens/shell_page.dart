@@ -2,14 +2,21 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
+import '../widgets/confirm_delete.dart';
 
 import '../models/models.dart';
+import '../services/cover_image.dart';
+import '../services/discover_layout.dart';
 import '../services/favorites.dart';
 import '../services/media_sources.dart';
 import '../services/plugin_registry.dart';
+import '../services/source_router.dart';
 import '../services/store.dart';
+import '../services/tvbox.dart';
 import 'audiobook_page.dart';
+import 'deep_link_page.dart';
 import 'detail_page.dart';
+import 'discover_edit_page.dart';
 import 'home_page.dart';
 import 'library_pages.dart';
 import 'live_page.dart';
@@ -91,7 +98,15 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
           }
           return false;
         },
-        child: IndexedStack(
+        child: Column(
+          children: [
+            // 追剧到期提醒：无到期时高度为 0，不占位。
+            const SafeArea(
+              bottom: false,
+              child: TrackReminderBanner(),
+            ),
+            Expanded(
+              child: IndexedStack(
         index: _index,
         children: [
           const _NowWatchingPage(),
@@ -106,6 +121,9 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
             }),
           ),
         ],
+              ),
+            ),
+          ],
         ),
       ),
       bottomNavigationBar: SafeArea(
@@ -212,38 +230,54 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
 }
 
 Widget _poster(BuildContext context, String pic,
-    {double progress = -1, bool fav = false, IconData icon = Icons.movie_outlined}) {
+    {double progress = -1,
+    bool fav = false,
+    bool badge = true,
+    IconData icon = Icons.movie_outlined,
+    Map<String, String> headers = const {}}) {
+  final placeholder = Container(
+    color: const Color(0xFF2A2A2E),
+    child: Center(child: Icon(icon, color: Colors.white38, size: 36)),
+  );
   return Stack(
     children: [
       ClipRRect(
         borderRadius: BorderRadius.circular(14),
         child: pic.isEmpty
-            ? Container(
-                color: const Color(0xFF2A2A2E),
-                child: Center(
-                    child: Icon(icon, color: Colors.white38, size: 36)),
-              )
-            : Image.network(pic,
-                width: double.infinity,
-                height: double.infinity,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => Container(
-                      color: const Color(0xFF2A2A2E),
-                      child: const Center(
-                          child: Icon(Icons.broken_image_outlined,
-                              color: Colors.white38)),
-                    )),
+            ? placeholder
+            : headers.isNotEmpty
+                // 部分源封面要 Referer/UA（发现页站点分区），
+                // 走带头磁盘缓存；无头封面保持原 Image.network 路径。
+                ? CoverImage(
+                    url: pic,
+                    headers: headers,
+                    width: double.infinity,
+                    height: double.infinity,
+                    placeholder: placeholder,
+                  )
+                : Image.network(pic,
+                    width: double.infinity,
+                    height: double.infinity,
+                    fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(
+                          color: const Color(0xFF2A2A2E),
+                          child: const Center(
+                              child: Icon(Icons.broken_image_outlined,
+                                  color: Colors.white38)),
+                        )),
       ),
-      Positioned(
-        left: 8,
-        top: 8,
-        child: CircleAvatar(
-          radius: 15,
-          backgroundColor: Colors.black45,
-          child: Icon(fav ? Icons.favorite : Icons.favorite_border,
-              size: 16, color: fav ? Colors.pinkAccent : Colors.white),
+      // 小缩略图（宽幅/排行榜行）关掉爱心角标，免得占满封面。
+      if (badge)
+        Positioned(
+          left: 8,
+          top: 8,
+          child: CircleAvatar(
+            radius: 15,
+            backgroundColor: Colors.black45,
+            child: Icon(fav ? Icons.favorite : Icons.favorite_border,
+                size: 16, color: fav ? Colors.pinkAccent : Colors.white),
+          ),
         ),
-      ),
       if (progress >= 0)
         Positioned(
           right: 8,
@@ -433,7 +467,34 @@ class _NowWatchingPageState extends State<_NowWatchingPage> {
   }
 }
 
-/// 发现：继续观看横滑 + 收藏 + 媒体入口。
+/// 发现页条目：各数据源统一成一种卡片数据，四种样式共用渲染。
+class _DiscoverItem {
+  final String title;
+  final String subtitle;
+  final String pic;
+  final Map<String, String> picHeaders;
+
+  /// 观看进度 0~1，-1 不显示。
+  final double progress;
+  final bool fav;
+  final IconData icon;
+  final VoidCallback onTap;
+
+  const _DiscoverItem({
+    required this.title,
+    this.subtitle = '',
+    this.pic = '',
+    this.picHeaders = const {},
+    this.progress = -1,
+    this.fav = false,
+    this.icon = Icons.movie_outlined,
+    required this.onTap,
+  });
+}
+
+/// 发现：按分区编排渲染（services/discover_layout.dart），
+/// 右上角进编辑页拖动排序/增删/改标题/换样式/显隐。
+/// 空分区、隐藏分区、站点分区拉取失败都不占位、不白屏。
 class _DiscoverPage extends StatefulWidget {
   const _DiscoverPage();
 
@@ -442,8 +503,22 @@ class _DiscoverPage extends StatefulWidget {
 }
 
 class _DiscoverPageState extends State<_DiscoverPage> {
+  List<DiscoverSection> _sections = [];
   List<WatchHistory> _history = [];
   List<FavEntry> _favs = [];
+  List<Favorite> _watchlist = [];
+
+  /// 站点分区数据：sectionId -> (站点, 影片列表)。
+  /// 拉取失败/为空的分区不入表，渲染时整栏隐藏。
+  Map<String, (Site, List<Vod>)> _siteData = {};
+  bool _loaded = false;
+  bool _siteLoading = false;
+
+  // 站点分区结果内存缓存 5 分钟：从详情/收藏返回、切 tab 回来
+  // 不重复拉站；下拉刷新强制重拉。
+  static final _siteCache =
+      <String, ({Site site, List<Vod> vods, DateTime at})>{};
+  static const _siteCacheTtl = Duration(minutes: 5);
 
   @override
   void initState() {
@@ -451,14 +526,190 @@ class _DiscoverPageState extends State<_DiscoverPage> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool forceSite = false}) async {
+    final sections = await DiscoverLayout.load();
     final h = await Store.loadHistory();
     final f = await Favorites.loadAll();
-    if (mounted) {
-      setState(() {
-        _history = h;
-        _favs = f;
-      });
+    final w = await Store.loadWatchlist();
+    if (!mounted) return;
+    setState(() {
+      _sections = sections;
+      _history = h;
+      _favs = f;
+      _watchlist = w;
+      _loaded = true;
+      _siteLoading = sections.any((s) =>
+          s.visible && s.source == DiscoverSource.siteCategory);
+    });
+    await _loadSiteSections(sections, force: forceSite);
+  }
+
+  Future<void> _loadSiteSections(List<DiscoverSection> sections,
+      {bool force = false}) async {
+    final targets = sections
+        .where((s) => s.visible && s.source == DiscoverSource.siteCategory)
+        .toList();
+    if (targets.isEmpty) {
+      if (mounted) setState(() => _siteLoading = false);
+      return;
+    }
+    final results = <String, (Site, List<Vod>)>{};
+    // 各站点分区并发拉，互不拖累；单站失败只隐藏自己那栏。
+    await Future.wait(targets.map((sec) async {
+      try {
+        final cacheKey = '${sec.id}|${sec.categoryId}';
+        final hit = _siteCache[cacheKey];
+        if (!force &&
+            hit != null &&
+            DateTime.now().difference(hit.at) < _siteCacheTtl) {
+          if (hit.vods.isNotEmpty) results[sec.id] = (hit.site, hit.vods);
+          return;
+        }
+        final site = await _resolveSectionSite(sec);
+        if (site == null) return;
+        final spider = await spiderForAsync(site);
+        final List<Vod> vods;
+        if (sec.categoryId.isEmpty) {
+          final (_, list) = spider != null
+              ? await spider.home().timeout(const Duration(seconds: 25))
+              : await TvBox.home(site).timeout(const Duration(seconds: 25));
+          vods = list;
+        } else {
+          vods = spider != null
+              ? await spider
+                  .category(sec.categoryId, 1)
+                  .timeout(const Duration(seconds: 25))
+              : await TvBox.category(site, sec.categoryId, 1)
+                  .timeout(const Duration(seconds: 25));
+        }
+        _siteCache[cacheKey] = (site: site, vods: vods, at: DateTime.now());
+        if (vods.isNotEmpty) results[sec.id] = (site, vods);
+      } catch (_) {
+        // 站点挂了/超时/类型不支持：该分区隐藏，发现页其余照常。
+      }
+    }));
+    if (!mounted) return;
+    setState(() {
+      _siteData = results;
+      _siteLoading = false;
+    });
+  }
+
+  /// 分区里存的是站点快照（大 ext 被剥掉，见 discover_layout）：
+  /// 先凭订阅链接在缓存里找回完整站点（也顺带吃订阅更新），
+  /// 找不回且快照缺 ext 的爬虫/插件站再拉一次订阅展开，
+  /// 还找不回就用快照硬上，拉不到数据分区自动隐藏。
+  Future<Site?> _resolveSectionSite(DiscoverSection sec) async {
+    final snap = sec.site;
+    if (snap == null) return null;
+    if (sec.subUrl.isEmpty) return snap;
+    try {
+      final hit = _matchSite(await TvBox.cachedSites(sec.subUrl), snap);
+      if (hit != null) return hit;
+    } catch (_) {}
+    final extMissing = (snap.ext == null || snap.ext!.isEmpty) &&
+        const [3, 5, 6, 8, 10, 11].contains(snap.type);
+    if (!extMissing) return snap;
+    try {
+      final sites = await TvBox.fetchSites(sec.subUrl)
+          .timeout(const Duration(seconds: 30));
+      return _matchSite(sites, snap) ?? snap;
+    } catch (_) {
+      return snap;
+    }
+  }
+
+  Site? _matchSite(List<Site>? sites, Site snap) {
+    if (sites == null) return null;
+    for (final s in sites) {
+      if (s.key == snap.key && s.api == snap.api) return s;
+    }
+    for (final s in sites) {
+      if (s.key == snap.key) return s;
+    }
+    return null;
+  }
+
+  _DiscoverItem _historyItem(WatchHistory h, {bool recent = false}) =>
+      _DiscoverItem(
+        title: h.title,
+        subtitle: h.episode.isEmpty
+            ? (recent ? '播放历史' : '继续观看')
+            : '${h.episode} · 继续观看',
+        pic: h.pic,
+        progress: h.progress,
+        onTap: () => _resume(context, h),
+      );
+
+  List<_DiscoverItem> _itemsFor(DiscoverSection sec) {
+    switch (sec.source) {
+      case DiscoverSource.continueWatching:
+        // 没看完的：有进度且未到结尾（时长未知按未看完算）。
+        return _history
+            .where((h) =>
+                h.positionSec > 0 &&
+                (h.durationSec <= 0 || h.progress < 0.98))
+            .map((h) => _historyItem(h))
+            .toList();
+      case DiscoverSource.recentHistory:
+        return _history.map((h) => _historyItem(h, recent: true)).toList();
+      case DiscoverSource.favorites:
+        return _favs
+            .map((f) => _DiscoverItem(
+                  title: f.title,
+                  subtitle: f.subtitle.isEmpty
+                      ? FavEntry.labelOf(f.kind)
+                      : '${FavEntry.labelOf(f.kind)} · ${f.subtitle}',
+                  pic: f.cover,
+                  fav: true,
+                  icon: _favIcon(f.kind),
+                  onTap: () => _openFav(context, f).then((_) => _load()),
+                ))
+            .toList();
+      case DiscoverSource.watchlist:
+        return _watchlist
+            .map((f) => _DiscoverItem(
+                  title: f.name,
+                  subtitle: f.remarks.isNotEmpty ? f.remarks : f.site.name,
+                  pic: f.pic,
+                  picHeaders: f.picHeaders,
+                  icon: Icons.bookmark_border,
+                  onTap: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) =>
+                              DetailPage(site: f.site, vod: f.toVod())),
+                    );
+                    _load();
+                  },
+                ))
+            .toList();
+      case DiscoverSource.siteCategory:
+        final data = _siteData[sec.id];
+        if (data == null) return const [];
+        final (site, vods) = data;
+        return vods
+            .take(30)
+            .map((v) => _DiscoverItem(
+                  title: v.name,
+                  subtitle: [v.remarks, v.year ?? '']
+                      .where((e) => e.isNotEmpty)
+                      .join(' · '),
+                  pic: v.pic,
+                  picHeaders: v.picHeaders,
+                  onTap: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) => DetailPage(site: site, vod: v)),
+                    );
+                    _load();
+                  },
+                ))
+            .toList();
+      case DiscoverSource.mediaEntries:
+        return const []; // 媒体入口单独渲染，不走条目列表
     }
   }
 
@@ -469,139 +720,405 @@ class _DiscoverPageState extends State<_DiscoverPage> {
                 const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
       );
 
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('发现')),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: ListView(
+  TextStyle get _subtitleStyle => TextStyle(
+      fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant);
+
+  Widget _itemPoster(_DiscoverItem item, {bool badge = true}) => _poster(
+        context,
+        item.pic,
+        progress: item.progress,
+        fav: item.fav,
+        badge: badge,
+        icon: item.icon,
+        headers: item.picHeaders,
+      );
+
+  /// 四种分区样式渲染（条目已按数据源备好，空分区调用方已过滤）。
+  Widget _sectionBody(DiscoverSection sec, List<_DiscoverItem> items) {
+    switch (sec.style) {
+      case DiscoverStyle.hScroll:
+        final list = items.take(20).toList();
+        return SizedBox(
+          height: 222,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            itemCount: list.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 12),
+            itemBuilder: (ctx, i) {
+              final item = list[i];
+              return GestureDetector(
+                onTap: item.onTap,
+                child: SizedBox(
+                  width: 112,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SizedBox(height: 150, child: _itemPoster(item)),
+                      const SizedBox(height: 6),
+                      Text(item.title,
+                          maxLines: 2, overflow: TextOverflow.ellipsis),
+                      if (item.subtitle.isNotEmpty)
+                        Text(item.subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: _subtitleStyle),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+      case DiscoverStyle.grid:
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: posterColumns(context),
+              mainAxisSpacing: 16,
+              crossAxisSpacing: 12,
+              childAspectRatio: 0.52,
+            ),
+            itemCount: items.length,
+            itemBuilder: (ctx, i) {
+              final item = items[i];
+              return GestureDetector(
+                onTap: item.onTap,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: _itemPoster(item)),
+                    const SizedBox(height: 6),
+                    // 标题/副标题各一行截断，海报墙行高对齐不歪。
+                    Text(item.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w600)),
+                    Text(item.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: _subtitleStyle),
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+      case DiscoverStyle.wideList:
+        return Column(
           children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Row(
-                children: [
-                  for (final (icon, label, kind) in [
-                    (Icons.music_note, '音乐', MediaKind.music),
-                    (Icons.menu_book, '漫画', MediaKind.comic),
-                    (Icons.book, '小说', MediaKind.novel),
-                  ])
-                    Expanded(
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 4),
-                        child: FilledButton.tonalIcon(
-                          onPressed: () => Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                                builder: (_) => MediaHomePage(kind: kind)),
+            for (final item in items.take(10))
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                child: Card(
+                  margin: EdgeInsets.zero,
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: item.onTap,
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 64,
+                          height: 92,
+                          child: _itemPoster(item, badge: false),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(item.title,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600)),
+                              if (item.subtitle.isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Text(item.subtitle,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: _subtitleStyle),
+                              ],
+                            ],
                           ),
-                          icon: Icon(icon),
-                          label: Text(label),
                         ),
-                      ),
-                    ),
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      child: FilledButton.tonalIcon(
-                        onPressed: () => Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => const AudiobookPage()),
+                        const Padding(
+                          padding: EdgeInsets.only(right: 10),
+                          child: Icon(Icons.chevron_right),
                         ),
-                        icon: const Icon(Icons.headphones),
-                        label: const Text('听书'),
-                      ),
+                      ],
                     ),
                   ),
-                ],
+                ),
               ),
-            ),
-            if (_history.isNotEmpty) ...[
-              _title('继续观看'),
-              SizedBox(
-                height: 210,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: _history.take(20).length,
-                  separatorBuilder: (_, __) => const SizedBox(width: 12),
-                  itemBuilder: (ctx, i) {
-                    final h = _history[i];
-                    return GestureDetector(
-                      onTap: () => _resume(context, h),
-                      child: SizedBox(
-                        width: 112,
+          ],
+        );
+      case DiscoverStyle.ranking:
+        final list = items.take(10).toList();
+        final primary = Theme.of(context).colorScheme.primary;
+        return Column(
+          children: [
+            for (var i = 0; i < list.length; i++) ...[
+              InkWell(
+                onTap: list[i].onTap,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 30,
+                        child: Text('${i + 1}',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              color: i < 3
+                                  ? primary
+                                  : Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                            )),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 42,
+                        height: 60,
+                        child: _itemPoster(list[i], badge: false),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            SizedBox(
-                                height: 150,
-                                child: _poster(context, h.pic,
-                                    progress: h.progress)),
-                            const SizedBox(height: 6),
-                            Text(h.title,
-                                maxLines: 2, overflow: TextOverflow.ellipsis),
+                            Text(list[i].title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600)),
+                            if (list[i].subtitle.isNotEmpty)
+                              Text(list[i].subtitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: _subtitleStyle),
                           ],
                         ),
                       ),
-                    );
-                  },
-                ),
-              ),
-            ],
-            if (_favs.isNotEmpty) ...[
-              _title('我的收藏'),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate:
-                      SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: posterColumns(context),
-                    mainAxisSpacing: 16,
-                    crossAxisSpacing: 12,
-                    childAspectRatio: 0.52,
+                    ],
                   ),
-                  itemCount: _favs.length,
-                  itemBuilder: (ctx, i) {
-                    final f = _favs[i];
-                    return GestureDetector(
-                      onTap: () => _openFav(context, f).then((_) => _load()),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Expanded(
-                              child: _poster(context, f.cover,
-                                  fav: true, icon: _favIcon(f.kind))),
-                          const SizedBox(height: 6),
-                          Text(f.title,
-                              maxLines: 2, overflow: TextOverflow.ellipsis),
-                          Text(f.subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: 12,
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .onSurfaceVariant)),
-                        ],
-                      ),
-                    );
-                  },
                 ),
               ),
+              if (i < list.length - 1)
+                const Divider(height: 1, indent: 96, endIndent: 16),
             ],
-            if (_history.isEmpty && _favs.isEmpty)
+          ],
+        );
+    }
+  }
+
+  /// 媒体入口分区：四个快捷入口，样式同样可换。
+  Widget _mediaSection(DiscoverSection sec) {
+    final entries = <(IconData, String, VoidCallback)>[
+      (
+        Icons.music_note,
+        '音乐',
+        () => Navigator.push(context,
+            MaterialPageRoute(builder: (_) => const MediaHomePage(kind: MediaKind.music)))
+      ),
+      (
+        Icons.menu_book,
+        '漫画',
+        () => Navigator.push(context,
+            MaterialPageRoute(builder: (_) => const MediaHomePage(kind: MediaKind.comic)))
+      ),
+      (
+        Icons.book,
+        '小说',
+        () => Navigator.push(context,
+            MaterialPageRoute(builder: (_) => const MediaHomePage(kind: MediaKind.novel)))
+      ),
+      (
+        Icons.headphones,
+        '听书',
+        () => Navigator.push(context,
+            MaterialPageRoute(builder: (_) => const AudiobookPage()))
+      ),
+    ];
+    switch (sec.style) {
+      case DiscoverStyle.hScroll:
+        // 旧发现页原样：一排四个 tonal 按钮。
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Row(
+            children: [
+              for (final (icon, label, onTap) in entries)
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: FilledButton.tonalIcon(
+                      onPressed: onTap,
+                      icon: Icon(icon),
+                      label: Text(label),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      case DiscoverStyle.grid:
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: isWide(context) ? 4 : 2,
+              mainAxisSpacing: 10,
+              crossAxisSpacing: 10,
+              childAspectRatio: 2.4,
+            ),
+            itemCount: entries.length,
+            itemBuilder: (ctx, i) => FilledButton.tonalIcon(
+              onPressed: entries[i].$3,
+              icon: Icon(entries[i].$1),
+              label: Text(entries[i].$2),
+            ),
+          ),
+        );
+      case DiscoverStyle.wideList:
+      case DiscoverStyle.ranking:
+        final compact = sec.style == DiscoverStyle.ranking;
+        return Column(
+          children: [
+            for (var i = 0; i < entries.length; i++)
+              Padding(
+                padding: EdgeInsets.fromLTRB(16, 0, 16, compact ? 4 : 10),
+                child: Card(
+                  margin: EdgeInsets.zero,
+                  child: ListTile(
+                    dense: compact,
+                    leading: compact
+                        ? Row(mainAxisSize: MainAxisSize.min, children: [
+                            SizedBox(
+                              width: 24,
+                              child: Text('${i + 1}',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700)),
+                            ),
+                            const SizedBox(width: 8),
+                            Icon(entries[i].$1),
+                          ])
+                        : Icon(entries[i].$1),
+                    title: Text(entries[i].$2),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: entries[i].$3,
+                  ),
+                ),
+              ),
+          ],
+        );
+    }
+  }
+
+  /// 一个分区；隐藏/空/站点拉取失败返回 null 不占位。
+  Widget? _sectionWidget(DiscoverSection sec) {
+    if (!sec.visible) return null;
+    if (sec.source == DiscoverSource.mediaEntries) {
+      // 媒体入口默认不带标题（旧观感），用户改过标题才显示。
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (sec.title.trim().isNotEmpty) _title(sec.displayTitle),
+          _mediaSection(sec),
+        ],
+      );
+    }
+    final items = _itemsFor(sec);
+    if (items.isEmpty) return null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _title(sec.displayTitle),
+        _sectionBody(sec, items),
+      ],
+    );
+  }
+
+  Future<void> _edit() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const DiscoverEditPage()),
+    );
+    if (mounted) _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rendered = <Widget>[];
+    for (final sec in _sections) {
+      final w = _sectionWidget(sec);
+      if (w != null) rendered.add(w);
+    }
+    final allHidden =
+        _sections.isEmpty || _sections.every((s) => !s.visible);
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('发现'),
+        actions: [
+          IconButton(
+            tooltip: '编辑发现页',
+            icon: const Icon(Icons.tune),
+            onPressed: _edit,
+          ),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: () => _load(forceSite: true),
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            ...rendered,
+            if (rendered.isEmpty && _loaded)
               Padding(
                 padding: const EdgeInsets.all(40),
-                child: Text('看过的和收藏的会出现在这里',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurfaceVariant)),
+                child: Column(
+                  children: [
+                    if (_siteLoading) ...[
+                      const CircularProgressIndicator(),
+                      const SizedBox(height: 16),
+                      Text('正在加载站点分区…',
+                          style: TextStyle(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant)),
+                    ] else ...[
+                      Text(
+                        allHidden
+                            ? '发现页是空的'
+                            : '看过的和收藏的会出现在这里\n也可以添加订阅站点分区，把常看的站放上发现页',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant),
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton.tonalIcon(
+                        onPressed: _edit,
+                        icon: const Icon(Icons.tune),
+                        label: const Text('编辑分区'),
+                      ),
+                    ],
+                  ],
+                ),
               ),
             const SizedBox(height: 100),
           ],
@@ -829,6 +1346,13 @@ class _MorePageState extends State<_MorePage> {
             onTap: () => _push(const PluginPage()),
           ),
           _card(
+            icon: Icons.link,
+            iconColor: Colors.cyanAccent,
+            label: '专用链接',
+            gradient: const [Color(0xFF1E3440), Color(0xFF182228)],
+            onTap: () => _push(const DeepLinkPage()),
+          ),
+          _card(
             icon: Icons.settings,
             iconColor: Colors.white70,
             label: '设置',
@@ -952,6 +1476,12 @@ class _HistoryPageState extends State<_HistoryPage> {
             tooltip: '清空',
             icon: const Icon(Icons.delete_sweep_outlined),
             onPressed: () async {
+              if (_all.isEmpty) return;
+              final ok = await confirmDelete(context,
+                  title: '清空播放历史',
+                  content: '清空全部 ${_all.length} 条播放历史？断点续播记录将全部删除。',
+                  confirmLabel: '清空');
+              if (!ok) return;
               await Store.clearHistory();
               await _load();
             },
@@ -1022,6 +1552,10 @@ class _HistoryPageState extends State<_HistoryPage> {
                       return GestureDetector(
                         onTap: () => _resume(context, h),
                         onLongPress: () async {
+                          final ok = await confirmDelete(context,
+                              title: '删除播放历史',
+                              content: '删除「${h.title} ${h.episode}」的播放历史和断点记录？');
+                          if (!ok) return;
                           await Store.removeHistory(h.url);
                           await _load();
                         },
@@ -1121,6 +1655,9 @@ class _FavoritesPageState extends State<_FavoritesPage> {
   }
 
   Future<void> _remove(FavEntry f) async {
+    final ok = await confirmDelete(context,
+        title: '取消收藏', content: '取消收藏「${f.title}」？', confirmLabel: '取消收藏');
+    if (!ok || !mounted) return;
     await Favorites.remove(f);
     await _load();
     if (mounted) {

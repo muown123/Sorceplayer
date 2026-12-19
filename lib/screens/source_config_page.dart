@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
+import '../widgets/confirm_delete.dart';
 import 'package:flutter/services.dart';
 
 import '../services/emby_spider.dart';
@@ -205,8 +206,15 @@ class _SourceConfigPageState extends State<SourceConfigPage> {
                         child: const Text('复制'),
                       ),
                       TextButton(
-                        onPressed: () => setState(
-                            () => SourceDebugLog.clear(widget.configKey)),
+                        onPressed: () async {
+                          final ok = await confirmDelete(context,
+                              title: '清空调试日志',
+                              content: '清空「${widget.title}」的 ${logs.length} 条调试日志？',
+                              confirmLabel: '清空');
+                          if (!ok || !mounted) return;
+                          setState(
+                              () => SourceDebugLog.clear(widget.configKey));
+                        },
                         child: const Text('清空'),
                       ),
                     ],
