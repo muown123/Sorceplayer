@@ -55,6 +55,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _collapseTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -67,6 +68,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   }
   int _moreTick = 0;
   bool _barCollapsed = false; // 滑动时收起底栏（仿映匣）
+  Timer? _collapseTimer; // 上滑收起延迟 0.3 秒，防误收
 
   static const _tabs = [
     (Icons.home_rounded, '首页'),
@@ -104,9 +106,20 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
               n is ScrollUpdateNotification) {
             final d = n.scrollDelta ?? 0;
             if (d > 6 && n.metrics.pixels > 80 && !_barCollapsed) {
-              setState(() => _barCollapsed = true);
-            } else if ((d < -6 || n.metrics.pixels <= 0) && _barCollapsed) {
-              setState(() => _barCollapsed = false);
+              // 上滑延迟 0.3 秒再收：短滑/误触后下滑可取消，
+              // 持续上滑不重置计时，到点照常收起。
+              _collapseTimer ??= Timer(
+                  const Duration(milliseconds: 300), () {
+                _collapseTimer = null;
+                if (mounted && !_barCollapsed) {
+                  setState(() => _barCollapsed = true);
+                }
+              });
+            } else if (d < -6 || n.metrics.pixels <= 0) {
+              // 下滑/回顶：取消待收并即时恢复
+              _collapseTimer?.cancel();
+              _collapseTimer = null;
+              if (_barCollapsed) setState(() => _barCollapsed = false);
             }
           }
           return false;
@@ -129,6 +142,8 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
           _MorePage(
             key: ValueKey(_moreTick),
             onGoTab: (i) => setState(() {
+              _collapseTimer?.cancel();
+              _collapseTimer = null;
               _barCollapsed = false;
               _index = i;
             }),
@@ -212,6 +227,8 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
                                 onTap: () => setState(() {
+                                  _collapseTimer?.cancel();
+                                  _collapseTimer = null;
                                   _barCollapsed = false;
                                   _index = i;
                                   if (i == 4) _moreTick++; // 更多页计数刷新
@@ -272,26 +289,16 @@ Widget _poster(BuildContext context, String pic,
         borderRadius: BorderRadius.circular(14),
         child: pic.isEmpty
             ? placeholder
-            : headers.isNotEmpty
-                // 部分源封面要 Referer/UA（首页站点分区），
-                // 走带头磁盘缓存；无头封面保持原 Image.network 路径。
-                ? CoverImage(
+            // 全部走 CoverImage：磁盘缓存/地址规范化/防盗链重试/
+            // 限解码尺寸。旧实现无头封面走 Image.network 全尺寸
+            // 解码且每次重下，是首页封面慢/不出的大头。
+            : CoverImage(
                     url: pic,
                     headers: headers,
                     width: double.infinity,
                     height: double.infinity,
                     placeholder: placeholder,
-                  )
-                : Image.network(pic,
-                    width: double.infinity,
-                    height: double.infinity,
-                    fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => Container(
-                          color: const Color(0xFF2A2A2E),
-                          child: const Center(
-                              child: Icon(Icons.broken_image_outlined,
-                                  color: Colors.white38)),
-                        )),
+                  ),
       ),
       // 小缩略图（宽幅/排行榜行）关掉爱心角标，免得占满封面。
       if (badge)
@@ -726,18 +733,13 @@ class _HomePageState extends State<_HomePage> {
     bool inGroup(Site s, int g) => switch (g) {
           1 => s.type == 8,
           2 => const [5, 6, 7].contains(s.type),
-          _ => !const [5, 6, 7, 8].contains(s.type),
+          _ => !const [5, 6, 7, 8, 9].contains(s.type),
         };
     String groupEmptyHint(int g) => switch (g) {
           1 => '还没有 Rex 模块，先去点播源添加带 Rex 模块的订阅',
           2 => '还没有插件，先去点播源添加带插件的订阅',
           3 => '还没添加 Emby 服务器，去资源库添加',
           _ => '还没有订阅，先去点播源添加订阅',
-        };
-    String expandedEmptyHint(int g) => switch (g) {
-          1 => '这个订阅里没有 Rex 模块',
-          2 => '这个订阅里没有插件',
-          _ => '这个订阅里没有可用站点',
         };
     String typeLabel(Site s) => switch (s.type) {
           5 => 'HG 插件',
@@ -777,44 +779,74 @@ class _HomePageState extends State<_HomePage> {
       isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetCtx) {
-        Subscription? expanded;
-        List<Site>? sites;
-        var loading = false;
+        // 按分区平铺：跨全部订阅展开站点后按 type 过滤，
+        // 不再每个分区都先列同一份订阅列表。
+        final allSites = <(Subscription, Site)>[];
+        // 单源偏好：禁用源不进首页选择器，分组名进副标题/搜索。
+        var sitePrefs = <String,
+            ({
+              bool pinned,
+              bool enabled,
+              String name,
+              String remark,
+              String group
+            })>{};
+        var loading = true;
         var query = '';
+        var loadStarted = false;
         return StatefulBuilder(
           builder: (ctx, setSheet) {
-            Future<void> expand(Subscription sub) async {
-              setSheet(() {
-                expanded = sub;
-                sites = null;
-                loading = true;
-              });
-              List<Site> list;
-              try {
-                // 只展开站点列表（缓存优先），不执行插件首页。
-                list = await TvBox.cachedSites(sub.url) ??
-                    await TvBox.fetchSites(sub.url)
+            Future<void> loadAll() async {
+              sitePrefs = await Store.loadSitePrefs();
+              bool siteEnabled(Subscription sub, Site site) =>
+                  sitePrefs[Store.sitePrefKey(sub.url, site)]?.enabled !=
+                  false;
+              final missing = <Subscription>[];
+              for (final sub in subs.where((e) => e.enabled)) {
+                final cached = await TvBox.cachedSites(sub.url);
+                if (cached != null && cached.isNotEmpty) {
+                  allSites.addAll(cached
+                      .where((site) => siteEnabled(sub, site))
+                      .map((site) => (sub, site)));
+                } else {
+                  missing.add(sub);
+                }
+              }
+              if (ctx.mounted) setSheet(() {});
+              var i = 0;
+              Future<void> worker() async {
+                while (i < missing.length) {
+                  final sub = missing[i++];
+                  try {
+                    final list = await TvBox.fetchSites(sub.url)
                         .timeout(const Duration(seconds: 30));
-              } catch (_) {
-                list = const [];
+                    allSites.addAll(list
+                        .where((site) => siteEnabled(sub, site))
+                        .map((site) => (sub, site)));
+                  } catch (_) {}
+                  if (ctx.mounted) setSheet(() {});
+                }
               }
-              if (ctx.mounted) {
-                setSheet(() {
-                  sites = list;
-                  loading = false;
-                });
-              }
+
+              await Future.wait([for (var k = 0; k < 4; k++) worker()]);
+              if (ctx.mounted) setSheet(() => loading = false);
             }
 
-            final shownSubs = query.isEmpty
-                ? subs
-                : subs
-                    .where((e) => e.name.toLowerCase().contains(query))
-                    .toList();
-            final shownSites = (sites ?? const <Site>[])
+            if (!loadStarted) {
+              loadStarted = true;
+              loadAll();
+            }
+            final shownSites = allSites
                 .where((e) =>
-                    inGroup(e, group) &&
-                    (query.isEmpty || e.name.toLowerCase().contains(query)))
+                    inGroup(e.$2, group) &&
+                    (query.isEmpty ||
+                        e.$2.name.toLowerCase().contains(query) ||
+                        e.$1.name.toLowerCase().contains(query) ||
+                        (sitePrefs[Store.sitePrefKey(e.$1.url, e.$2)]
+                                    ?.group ??
+                                '')
+                            .toLowerCase()
+                            .contains(query)))
                 .toList();
             final shownEmby = embyServers
                 .where((e) =>
@@ -866,8 +898,9 @@ class _HomePageState extends State<_HomePage> {
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                       child: TextField(
                         decoration: InputDecoration(
-                          hintText:
-                              group == 3 ? '搜索 Emby 服务器' : '搜索订阅 / 站点',
+                          hintText: group == 3
+                              ? '搜索 Emby 服务器'
+                              : '搜索${groups[group]}',
                           prefixIcon: const Icon(Icons.search),
                           filled: true,
                           border: OutlineInputBorder(
@@ -920,67 +953,48 @@ class _HomePageState extends State<_HomePage> {
                                     );
                                   },
                                 ),
-                          ] else if (subs.isEmpty)
-                            emptyHint(groupEmptyHint(group))
-                          else if (shownSubs.isEmpty)
-                            emptyHint('没有匹配的订阅')
+                          ] else if (shownSites.isEmpty)
+                            emptyHint(loading
+                                ? '正在展开订阅…'
+                                : query.isNotEmpty
+                                    ? '没有匹配的${groups[group]}'
+                                    : groupEmptyHint(group))
                           else
-                            for (final sub in shownSubs) ...[
+                            for (final (sub, site) in shownSites)
                               ListTile(
-                                leading: Icon(sub.pinned
-                                    ? Icons.push_pin
-                                    : Icons.subscriptions_outlined),
-                                title: Text(sub.name,
+                                leading: Icon(switch (group) {
+                                  1 => Icons.widgets_outlined,
+                                  2 => Icons.extension_outlined,
+                                  _ => Icons.play_circle_outline,
+                                }),
+                                title: Text(site.name,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis),
-                                subtitle: sub.remark.isEmpty
-                                    ? null
-                                    : Text(sub.remark,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis),
-                                trailing: Icon(expanded == sub
-                                    ? Icons.expand_less
-                                    : Icons.expand_more),
-                                onTap: () => expanded == sub
-                                    ? setSheet(() => expanded = null)
-                                    : expand(sub),
+                                subtitle: Text(
+                                    [
+                                      if (typeLabel(site).isNotEmpty)
+                                        typeLabel(site),
+                                      sub.name,
+                                      if ((sitePrefs[Store.sitePrefKey(
+                                                  sub.url, site)]
+                                              ?.group ??
+                                          '')
+                                          .isNotEmpty)
+                                        sitePrefs[Store.sitePrefKey(
+                                                sub.url, site)]!
+                                            .group,
+                                    ].join(' · '),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis),
+                                trailing: _homeSite?.key == site.key &&
+                                        _homeSite?.api == site.api
+                                    ? checkIcon
+                                    : null,
+                                onTap: () {
+                                  Navigator.pop(sheetCtx);
+                                  applyPick(sub, site);
+                                },
                               ),
-                              if (expanded == sub) ...[
-                                if (loading)
-                                  const Padding(
-                                    padding: EdgeInsets.all(20),
-                                    child: Center(
-                                        child: CircularProgressIndicator()),
-                                  )
-                                else if (shownSites.isEmpty)
-                                  emptyHint(expandedEmptyHint(group))
-                                else
-                                  for (final site in shownSites)
-                                    ListTile(
-                                      contentPadding: const EdgeInsets.only(
-                                          left: 56, right: 16),
-                                      leading: Icon(switch (group) {
-                                        1 => Icons.widgets_outlined,
-                                        2 => Icons.extension_outlined,
-                                        _ => Icons.play_circle_outline,
-                                      }),
-                                      title: Text(site.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis),
-                                      subtitle: typeLabel(site).isEmpty
-                                          ? null
-                                          : Text(typeLabel(site)),
-                                      trailing: _homeSite?.key == site.key &&
-                                              _homeSite?.api == site.api
-                                          ? checkIcon
-                                          : null,
-                                      onTap: () {
-                                        Navigator.pop(sheetCtx);
-                                        applyPick(sub, site);
-                                      },
-                                    ),
-                              ],
-                            ],
                         ],
                       ),
                     ),
@@ -1690,10 +1704,12 @@ class _HomePageState extends State<_HomePage> {
       padding: EdgeInsets.zero,
       child: Row(
         children: [
-          // 胶囊占满可用空间（编辑/搜索按钮固定宽），
-          // 源名完整显示：禁止省略号截断，长名靠 FittedBox
-          // 自动缩字号（曾只显示「选…」）。
-          Expanded(
+          // 胶囊按源名自适应收窄（右侧往左收，不占满宽），
+          // 上限为屏宽 58%；源名完整显示：禁止省略号截断，
+          // 长名靠 FittedBox 自动缩字号（曾只显示「选…」）。
+          ConstrainedBox(
+            constraints: BoxConstraints(
+                maxWidth: MediaQuery.sizeOf(context).width * 0.58),
             child: Material(
               color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
               borderRadius: BorderRadius.circular(28),
@@ -1702,11 +1718,11 @@ class _HomePageState extends State<_HomePage> {
                 onTap: _pickHomeSource,
                 child: Padding(
                   padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  child: Row(children: [
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
                     Icon(Icons.play_circle_fill, size: 20, color: cs.primary),
-                    const SizedBox(width: 8),
-                    Expanded(
+                    const SizedBox(width: 7),
+                    Flexible(
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
                         alignment: Alignment.centerLeft,
@@ -1726,6 +1742,7 @@ class _HomePageState extends State<_HomePage> {
               ),
             ),
           ),
+          const Spacer(),
           const SizedBox(width: 4),
           SizedBox(
             width: 44,

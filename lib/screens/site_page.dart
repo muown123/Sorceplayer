@@ -1,8 +1,16 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import '../widgets/confirm_delete.dart';
 
 import '../models/models.dart';
 import '../services/cover_image.dart';
+import '../services/file_pick.dart';
+import '../services/local_files.dart';
+import 'package:file_picker/file_picker.dart' show FileType;
+import 'package:path_provider/path_provider.dart';
 import '../services/poster_badge.dart';
 import '../services/source_router.dart';
 import '../services/spider.dart';
@@ -29,6 +37,7 @@ class _SitePageState extends State<SitePage> {
   String? _currentCat;
   int _page = 1;
   bool _loading = true;
+  bool _loadingMore = false;
   String? _error;
   Spider? _spider;
 
@@ -71,11 +80,24 @@ class _SitePageState extends State<SitePage> {
     _loadHome();
   }
 
+  bool get _isCms =>
+      widget.site.type == 0 || widget.site.type == 1 || widget.site.type == 4;
+
+  void _prefetchCovers(List<Vod> vods) {
+    CoverImage.prefetchAll([
+      for (final v in vods.take(18))
+        if (v.pic.isNotEmpty) (url: v.pic, headers: v.picHeaders),
+    ]);
+  }
+
   Future<void> _loadHome({bool force = false}) async {
-    _spider ??= await spiderForAsync(widget.site);
-    if (!force && _spider == null) {
+    // CMS 先查缓存再建 spider：旧实现先 await spiderForAsync
+    // （本地文件还要读盘自愈）才看缓存，秒显被串行挡住。
+    if (_isCms && !force) {
       final hit = _homeCache[_siteKey(widget.site)];
-      if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+      if (hit != null) {
+        final fresh =
+            DateTime.now().difference(hit.at) < _cacheTtl;
         setState(() {
           _cats = hit.cats;
           _vods = hit.vods;
@@ -85,17 +107,38 @@ class _SitePageState extends State<SitePage> {
           _error = null;
         });
         _prefetchCategories(hit.cats);
+        _prefetchCovers(hit.vods);
+        if (fresh) return;
+        // 过期缓存先上屏，后台刷新（stale-while-revalidate），
+        // 不再整页骨架等网络。
+        unawaited(_refreshHome());
         return;
       }
     }
+    if (!_isCms) _spider ??= await spiderForAsync(widget.site);
     setState(() {
       _loading = true;
       _error = null;
     });
+    await _refreshHome();
+  }
+
+  Future<void> _refreshHome() async {
     try {
       final (cats, vods) = _spider != null
           ? await _spider!.home()
-          : await TvBox.home(widget.site);
+          : await TvBox.home(widget.site, onPartial: (c, v) {
+              // 分类/列表谁先到谁先上屏，不等两路都齐。
+              if (!mounted) return;
+              setState(() {
+                if (c != null) _cats = c;
+                if (v != null) _vods = v;
+                _currentCat = null;
+                _page = 1;
+                _loading = false;
+                _error = null;
+              });
+            });
       if (_spider == null) {
         _homeCache[_siteKey(widget.site)] =
             (cats: cats, vods: vods, at: DateTime.now());
@@ -107,14 +150,21 @@ class _SitePageState extends State<SitePage> {
         _currentCat = null;
         _page = 1;
         _loading = false;
+        _error = null;
       });
       _prefetchCategories(cats);
+      _prefetchCovers(vods);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _error = '$e';
-      });
+      // 已有缓存内容时刷新失败不整页报错，保留旧内容。
+      if (_vods.isEmpty && _cats.isEmpty) {
+        setState(() {
+          _loading = false;
+          _error = '$e';
+        });
+      } else {
+        setState(() => _loading = false);
+      }
     }
   }
 
@@ -137,7 +187,7 @@ class _SitePageState extends State<SitePage> {
   Future<void> _loadCategory(Category cat) async {
     if (_spider == null) {
       final hit = _catCache['${_siteKey(widget.site)}|${cat.id}'];
-      if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+      if (hit != null) {
         setState(() {
           _currentCat = cat.id;
           _page = 1;
@@ -145,17 +195,22 @@ class _SitePageState extends State<SitePage> {
           _loading = false;
           _error = null;
         });
-        return;
+        _prefetchCovers(hit.vods);
+        if (DateTime.now().difference(hit.at) < _cacheTtl) return;
+        // 过期先显旧列表，下方继续后台拉新覆盖。
       }
     }
-    setState(() {
-      _loading = true;
-      _error = null;
-      _currentCat = cat.id;
-      _page = 1;
-    });
+    if (_vods.isEmpty || _currentCat != cat.id) {
+      setState(() {
+        _loading = true;
+        _error = null;
+        _currentCat = cat.id;
+        _page = 1;
+      });
+    }
     try {
       final vods = _spider != null ? await _spider!.category(cat.id, 1) : await TvBox.category(widget.site, cat.id, 1);
+      _prefetchCovers(vods);
       if (_spider == null) {
         _catCache['${_siteKey(widget.site)}|${cat.id}'] =
             (vods: vods, at: DateTime.now());
@@ -175,7 +230,9 @@ class _SitePageState extends State<SitePage> {
   }
 
   Future<void> _loadMore() async {
-    if (_currentCat == null) return;
+    // 滚动通知会连发多次，无守卫会同页并发拉多次、重复追加。
+    if (_currentCat == null || _loadingMore) return;
+    _loadingMore = true;
     final next = _page + 1;
     try {
       final vods = _spider != null ? await _spider!.category(_currentCat!, next) : await TvBox.category(widget.site, _currentCat!, next);
@@ -186,6 +243,38 @@ class _SitePageState extends State<SitePage> {
       });
     } catch (_) {
       // 加载更多失败静默
+    } finally {
+      _loadingMore = false;
+    }
+  }
+
+  /// 本地源文件丢了（旧条目无内嵌副本）：一键重新导入，
+  /// 选回原文件写到条目期望的 imported_files/<原文件名>，
+  /// 存内嵌副本后直接重载，不用删条目重加。
+  Future<void> _reimportLocal() async {
+    try {
+      final result = await FilePick.pick(
+          type: FileType.custom, allowedExtensions: ['py', 'js', 'json', 'txt']);
+      final f = result?.files.single;
+      if (f == null) return;
+      final bytes =
+          f.bytes ?? (f.path != null ? await File(f.path!).readAsBytes() : null);
+      if (bytes == null) throw Exception('无法读取所选文件');
+      final rel = LocalFiles.relativeOf(widget.site.api) ??
+          'imported_files/${LocalFiles.fileNameOf(widget.site.api)}';
+      final docs = await getApplicationDocumentsDirectory();
+      final dest = File('${docs.path}/$rel');
+      await dest.parent.create(recursive: true);
+      await dest.writeAsBytes(bytes, flush: true);
+      await LocalFiles.saveEmbedded(
+          rel, utf8.decode(bytes, allowMalformed: true));
+      if (!mounted) return;
+      _spider = null;
+      await _loadHome(force: true);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('重新导入失败：$e')));
     }
   }
 
@@ -380,7 +469,21 @@ class _SitePageState extends State<SitePage> {
                     ? Center(
                         child: Padding(
                           padding: const EdgeInsets.all(24),
-                          child: Text(_error!, textAlign: TextAlign.center),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(_error!, textAlign: TextAlign.center),
+                              if (_error!.contains('已不存在') ||
+                                  _error!.contains('重新导入')) ...[
+                                const SizedBox(height: 16),
+                                FilledButton.icon(
+                                  onPressed: _reimportLocal,
+                                  icon: const Icon(Icons.file_upload_outlined),
+                                  label: const Text('重新导入文件'),
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
                       )
                     : _vods.isEmpty
