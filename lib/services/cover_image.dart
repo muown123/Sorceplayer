@@ -9,6 +9,8 @@ import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'hd_image.dart';
+
 /// 封面图磁盘缓存：Image.network 只有内存缓存，重启/翻页回来
 /// 全部重下。落盘到文档目录 cover_cache/，30 天有效。
 /// 本地代理地址（127.0.0.1 加密封面解密）不落盘，走原路径。
@@ -43,6 +45,11 @@ class CoverImage extends StatefulWidget {
   final int maxFiles;
   final bool showProgress;
 
+  /// 高清升级：原图先上屏保速度，URL 带缩略图标记时后台拉
+  /// 更大图校验像素后无感替换（见 _upgradeUrls）。阅读器大图
+  /// （cacheWidth>900）不升级，避免整章双份下载。
+  final bool hdUpgrade;
+
   const CoverImage({
     super.key,
     required this.url,
@@ -51,12 +58,13 @@ class CoverImage extends StatefulWidget {
     this.width,
     this.height,
     this.fit = BoxFit.cover,
-    this.cacheWidth = 360,
+    this.cacheWidth = 540,
     required this.placeholder,
     this.cacheDirName = 'cover_cache',
     this.maxBytes = 12 * 1024 * 1024,
     this.maxFiles = 1500,
     this.showProgress = false,
+    this.hdUpgrade = true,
   });
 
   /// 并发预载一批图片到磁盘缓存（低优先级，不抢可见图并发路）。
@@ -241,9 +249,141 @@ class _CoverImageState extends State<CoverImage> {
     }
   }
 
+  /// 推导高清版 URL：Emby/TMDB/查询尺寸参数直接抬到目标宽
+  /// （同服务器同图，只是要大一档，不猜路径）；其余缩略图
+  /// 标记（_thumb/-300x200/!320x440 等）走 HdImage 原图推导。
+  /// 签名 URL HdImage 已排除，抬尺寸类只改尺寸/质量参数。
+  List<String> _upgradeUrls(String url) {
+    if (!widget.hdUpgrade || widget.cacheWidth > 900) return const [];
+    var target = widget.cacheWidth;
+    final w = widget.width;
+    if (w != null && w.isFinite && w * 3 > target) {
+      target = (w * 3).round();
+    }
+    if (target < 360) target = 360;
+    if (target > 1080) target = 1080;
+    final uri = Uri.tryParse(url);
+    if (uri == null) return const [];
+    final q = Map<String, String>.from(uri.queryParameters);
+    // Emby/Jellyfin 图片接口：maxWidth/quality 抬档。
+    if (uri.path.contains('/Images/') && q.containsKey('maxWidth')) {
+      final cur = int.tryParse(q['maxWidth'] ?? '') ?? 0;
+      if (cur > 0 && cur < target) {
+        q['maxWidth'] = '$target';
+        final qual = int.tryParse(q['quality'] ?? '') ?? 0;
+        if (qual > 0 && qual < 90) q['quality'] = '90';
+        return [uri.replace(queryParameters: q).toString()];
+      }
+      return const [];
+    }
+    // TMDB：/t/p/w500/ -> 够用的下一档。
+    final tmdb = RegExp(r'/t/p/w(\d+)/').firstMatch(uri.path);
+    if (tmdb != null) {
+      final cur = int.parse(tmdb.group(1)!);
+      if (cur >= target) return const [];
+      const sizes = [185, 342, 500, 780, 1280];
+      final next = sizes.firstWhere((e) => e >= target, orElse: () => 0);
+      final seg = next == 0 ? 'original' : 'w$next';
+      return [
+        uri
+            .replace(
+                path: uri.path.replaceFirst(RegExp(r'/t/p/w\d+/'), '/t/p/$seg/'))
+            .toString()
+      ];
+    }
+    // 通用查询尺寸：w/width/maxwidth 小于目标时等比抬高，
+    // q/quality 太低顺带抬到 88。不删参数（删了可能回原图
+    // 几 MB，也可能 403），只改数值更稳。
+    const wKeys = ['w', 'width', 'maxwidth', 'maxWidth'];
+    const hKeys = ['h', 'height', 'maxheight', 'maxHeight'];
+    String? wk;
+    for (final k in wKeys) {
+      if (q.containsKey(k)) wk = k;
+    }
+    if (wk != null) {
+      final cur = int.tryParse(q[wk] ?? '') ?? 0;
+      if (cur > 0 && cur < target) {
+        q[wk] = '$target';
+        for (final hk in hKeys) {
+          final hv = int.tryParse(q[hk] ?? '') ?? 0;
+          if (hv > 0) q[hk] = '${(hv * target / cur).round()}';
+        }
+        for (final qk in ['q', 'quality']) {
+          final qv = int.tryParse(q[qk] ?? '') ?? 0;
+          if (qv > 0 && qv < 88) q[qk] = '88';
+        }
+        return [uri.replace(queryParameters: q).toString()];
+      }
+      return const [];
+    }
+    return HdImage.originalCandidates(url).take(2).toList();
+  }
+
+  static Future<File?> _cachedFile(String key, String cacheDirName) async {
+    try {
+      final dir = await (_docsDir ??= getApplicationDocumentsDirectory());
+      final file = File('${dir.path}/$cacheDirName/$key.img');
+      final stat = await file.stat();
+      if (stat.type == FileSystemEntityType.file &&
+          stat.size > 0 &&
+          DateTime.now().difference(stat.modified) <
+              const Duration(days: 30)) {
+        return file;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<int> _pixelArea(File f) async {
+    try {
+      final head = await f.openRead(0, 65536).fold<List<int>>(
+          <int>[], (a, b) => a..addAll(b));
+      final d = HdImage.dimensions(Uint8List.fromList(head));
+      return d.width * d.height;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// 后台拉高清版：像素确实更大才替换当前图；失败记 24 小时
+  /// 负缓存，滚动回收不再反复试同一个死候选。
+  Future<void> _upgradeInBackground(
+      File current, List<String> hdUrls, String forUrl) async {
+    final curArea = await _pixelArea(current);
+    for (final hd in hdUrls) {
+      final key = cacheKey(hd);
+      final f = await _fetch(key, hd, widget.headers, widget.cacheDirName,
+          widget.maxBytes, widget.maxFiles,
+          high: false);
+      if (f == null) {
+        _failedUntil[key] = DateTime.now().add(const Duration(hours: 24));
+        continue;
+      }
+      final area = await _pixelArea(f);
+      if (area > 0 && curArea > 0 && area <= curArea) continue;
+      if (!mounted || _url != forUrl) return;
+      setState(() => _file = f);
+      return;
+    }
+  }
+
   Future<void> _load({bool force = false}) async {
     if (force) _failedUntil.remove(_key);
-    final f = await _fetch(_key, _url, widget.headers, widget.cacheDirName,
+    final url = _url;
+    final hdUrls = _upgradeUrls(url);
+    // 高清版已在磁盘缓存：直接用，不先闪一帧低清。
+    for (final hd in hdUrls) {
+      final cached = await _cachedFile(cacheKey(hd), widget.cacheDirName);
+      if (cached != null) {
+        if (!mounted) return;
+        setState(() {
+          _file = cached;
+          _failed = false;
+        });
+        return;
+      }
+    }
+    final f = await _fetch(_key, url, widget.headers, widget.cacheDirName,
         widget.maxBytes, widget.maxFiles,
         high: true);
     if (!mounted) return;
@@ -261,6 +401,9 @@ class _CoverImageState extends State<CoverImage> {
       _file = f;
       _failed = f == null;
     });
+    if (f != null && hdUrls.isNotEmpty) {
+      unawaited(_upgradeInBackground(f, hdUrls, url));
+    }
   }
 
   /// 可解码图片魔数：JPEG/PNG/GIF/WebP/BMP。AVIF/HEIC（ftyp）
@@ -438,6 +581,16 @@ class _CoverImageState extends State<CoverImage> {
 
   @override
   Widget build(BuildContext context) {
+    // 解码宽按显示宽×设备像素比×1.5 过采样：旧实现网格统一
+    // 360 解码 + FilterQuality.low 缩放，海报明显发糊。
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    var decodeW = widget.cacheWidth;
+    final w = widget.width;
+    if (w != null && w.isFinite) {
+      final want = (w * dpr * 1.5).ceil();
+      if (want > decodeW) decodeW = want;
+    }
+    if (decodeW > 1600) decodeW = 1600;
     if (!_cacheable) {
       return Image.network(
         _url,
@@ -445,9 +598,8 @@ class _CoverImageState extends State<CoverImage> {
         width: widget.width,
         height: widget.height,
         fit: widget.fit,
-        cacheWidth: widget.cacheWidth,
-        filterQuality:
-            widget.cacheWidth <= 400 ? FilterQuality.low : FilterQuality.medium,
+        cacheWidth: decodeW,
+        filterQuality: FilterQuality.medium,
         errorBuilder: (_, __, ___) => widget.placeholder,
       );
     }
@@ -484,9 +636,8 @@ class _CoverImageState extends State<CoverImage> {
       width: widget.width,
       height: widget.height,
       fit: widget.fit,
-      cacheWidth: widget.cacheWidth,
-      filterQuality:
-          widget.cacheWidth <= 400 ? FilterQuality.low : FilterQuality.medium,
+      cacheWidth: decodeW,
+      filterQuality: FilterQuality.medium,
       frameBuilder: (ctx, child, frame, wasSync) {
         if (wasSync || frame != null) return child;
         return widget.placeholder;

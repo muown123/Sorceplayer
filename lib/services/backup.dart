@@ -58,6 +58,7 @@ class BackupService {
       'source_groups',
       'site_prefs',
       'local_source_embedded_v1',
+      'icon_libraries_v1',
     ],
     sectionFavorites: [
       'favorites',
@@ -95,6 +96,7 @@ class BackupService {
       key == 'source_configs' ||
       key == 'tmdb_api_key' ||
       key == 'danmaku_apiKey' ||
+      key == 'danmaku_apis_v1' ||
       key == 'plugin_verify_cookies' ||
       key == 'danmaku_search_records' ||
       key.startsWith('tmdb_cache_') ||
