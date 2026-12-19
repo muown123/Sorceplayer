@@ -283,11 +283,31 @@ jobs:
       - name: Jar 注入（TVBox csp_ jar 插件）
         run: |
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib, re, shutil, sys
           root = pathlib.Path('.')
           kt = next((root/'android/app/src/main/kotlin').rglob('MainActivity.kt'))
           pkg = re.search(r'package\s+([\w.]+)', kt.read_text()).group(1)
           print('package:', pkg)
+          FILES = [
+              'android-jar/stubs/com/github/catvod/crawler/Spider.kt',
+              'android-jar/stubs/com/github/catvod/crawler/SpiderDebug.kt',
+              'android-jar/stubs/com/github/catvod/utils/Json.kt',
+              'android-jar/stubs/com/github/catvod/utils/OkHttp.kt',
+              'android-jar/stubs/com/github/catvod/utils/Path.kt',
+              'android-jar/stubs/com/github/catvod/utils/Util.kt',
+              'android-jar/JarSpiderPlugin.kt',
+          ]
+          for rel in FILES:
+              src = root/rel
+              if not src.is_file():
+                  print('MISSING stub/plugin file:', rel, file=sys.stderr)
+                  sys.exit(1)
+              if rel.endswith('JarSpiderPlugin.kt'):
+                  continue
+              dst = root/'android/app/src/main/kotlin'/rel.split('stubs/', 1)[1]
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src, dst)
+              print('copied stub:', rel, '->', dst)
           plugin = (root/'android-jar/JarSpiderPlugin.kt').read_text()
           plugin = re.sub(r'^package\s+[\w.]+', f'package {pkg}', plugin, count=1, flags=re.M)
           (kt.parent/'JarSpiderPlugin.kt').write_text(plugin)
@@ -296,6 +316,7 @@ jobs:
               s = s.replace('super.configureFlutterEngine(flutterEngine)',
                             'super.configureFlutterEngine(flutterEngine)\n        JarSpiderPlugin.registerWith(flutterEngine)')
               kt.write_text(s)
+          print('MainActivity:', kt)
           print(kt.read_text())
           for gradle in [root/'android/app/build.gradle.kts', root/'android/app/build.gradle']:
               if not gradle.exists(): continue
@@ -310,13 +331,26 @@ jobs:
           '''
                   s = s.rstrip() + '\n' + deps
                   gradle.write_text(s)
+              print('gradle:', gradle)
               print(gradle.read_text())
           mf = root/'android/app/src/main/AndroidManifest.xml'
           s = mf.read_text()
           if 'com.github.catvod.spider.Proxy' not in s:
               s = s.replace('</application>', '<service android:name="com.github.catvod.spider.Proxy" android:exported="false" />\n    </application>')
               mf.write_text(s)
-          print('jar plugin injected')
+          print('manifest:', mf)
+          print(mf.read_text())
+          pg = root/'android/app/proguard-rules.pro'
+          rules = '-keep class com.github.catvod.** { *; }\n-keep class com.muown.** { *; }\n-dontwarn com.github.catvod.**\n'
+          if pg.exists():
+              t = pg.read_text()
+              if 'com.github.catvod' not in t:
+                  pg.write_text(t.rstrip() + '\n' + rules)
+          else:
+              pg.write_text(rules)
+          print('proguard:', pg)
+          print(pg.read_text())
+          print('jar plugin injected OK')
           PY
       - name: 安卓注入（TTS 查询/sorce intent/CAMERA）
         run: |
