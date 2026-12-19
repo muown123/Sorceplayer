@@ -227,7 +227,7 @@ class DeepLink {
     );
     try {
       final text = await MediaSources.fetchText(url);
-      final detected = SourceDetect.detect(text);
+      final detected = SourceDetect.detect(text, fileName: url);
       final mediaKind = switch (detected.target) {
         'music' => MediaKind.music,
         'comic' => MediaKind.comic,
@@ -267,8 +267,8 @@ class DeepLink {
         _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
         return null;
       }
-      if (detected.format == 'rexenc') {
-        _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
+      if (detected.isEncrypted) {
+        _toast(detected.encryptedMessage);
         return null;
       }
       if (detected.target == 'live') {

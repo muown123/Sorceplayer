@@ -146,13 +146,40 @@ class LxSpider {
       case 'charts':
         return _charts();
       case 'play':
-        return _invokeBridge('play', _clampQuality(args));
+        return _play(args);
       case 'lyrics':
       case 'pic':
         return _invokeBridge(method, args);
       default:
         throw Exception('LX 源不支持方法 $method');
     }
+  }
+
+  /// 取链：请求音质拿不到时逐档降级（后端常某档无资源/未开通，
+  /// 如夜雨解析 master/flac24bit/flac/320k/128k 分档返回）；
+  /// 网络类错误不降级重试，避免后端已挂时每档都等一遍。
+  Future<dynamic> _play(Map<String, dynamic> args) async {
+    final clamped = _clampQuality(args);
+    final want = '${clamped['quality'] ?? '320k'}';
+    const ladder = ['master', 'flac24bit', 'flac', '320k', '128k'];
+    final start = ladder.indexOf(want);
+    final tries = start < 0 ? [want] : ladder.sublist(start);
+    Object? lastError;
+    for (final q in tries) {
+      try {
+        return await _invokeBridge('play', {...clamped, 'quality': q});
+      } catch (e) {
+        lastError = e;
+        final msg = '$e';
+        if (msg.contains('连接被关闭') ||
+            msg.contains('请求超时') ||
+            msg.contains('无法连接') ||
+            msg.contains('Connection closed')) {
+          rethrow;
+        }
+      }
+    }
+    throw lastError ?? Exception('未获取到播放地址，换个源或音质试试');
   }
 
   Future<Map<String, dynamic>> _meta() async {
@@ -188,7 +215,7 @@ class LxSpider {
     if (qualitys is! List || qualitys.isEmpty) return args;
     final declared = qualitys.map((e) => '$e').toList();
     if (declared.contains(quality)) return args;
-    const order = ['128k', '320k', 'flac', 'flac24bit'];
+    const order = ['128k', '320k', 'flac', 'flac24bit', 'master'];
     final want = order.indexOf(quality);
     String? best;
     for (final q in declared) {
@@ -1004,7 +1031,23 @@ function __lxRequest(url, options, callback) {
   if (bodyType) hostArgs.bodyType = bodyType;
   // 未缓存时 __hostCall 抛 __need，照抛给调用方（顶层被 pluginCode
   // 包裹吞掉、handler 内成为 rejected promise），__pendingNeed 已记录。
-  var r = __hostCall('idjHttp', hostArgs);
+  var r;
+  try {
+    r = __hostCall('idjHttp', hostArgs);
+  } catch (__lxReqErr) {
+    // __need 是重放信号，照抛；真实网络错误按 LX 规范走
+    // callback(err)，源的 reject/降级逻辑才能生效。
+    if (__lxReqErr && __lxReqErr.__need) throw __lxReqErr;
+    if (typeof callback === 'function') {
+      Promise.resolve().then(function () {
+        try { callback(__lxReqErr); } catch (e) {
+          if (!(e && e.__need) && !__lxInitError) __lxInitError = e;
+        }
+      });
+      return function () {};
+    }
+    throw __lxReqErr;
+  }
   var resp = {
     statusCode: r.status,
     statusMessage: __lxStatusText(r.status),

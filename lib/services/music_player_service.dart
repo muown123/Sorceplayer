@@ -149,13 +149,29 @@ class MusicPlayerService extends ChangeNotifier {
       if (key != _lyricsKey) unawaited(_loadLyrics(media, t, gen, key));
     } catch (e) {
       if (gen == _gen) {
-        error = '播放失败：$e\n音乐源后端不稳定，可换个源或音质重试';
+        error = '播放失败：${_friendlyError(e)}';
       }
     }
     if (gen == _gen) {
       loading = false;
       notifyListeners();
     }
+  }
+
+  /// 错误文案：脱敏（去掉 URL 查询串里的 key/token）+ 中文原因。
+  static String _friendlyError(Object e) {
+    var s = '$e';
+    s = s.replaceAll(RegExp(r'(https?://[^\s?]+)\?[^\s]*'), r'$1');
+    s = s.replaceAll(
+        RegExp(r'\b(key|token|api_key|apikey|sign|signature)=[^&\s]*',
+            caseSensitive: false),
+        r'$1=***');
+    s = s.replaceFirst(RegExp(r'^Exception:\s*'), '');
+    if (s.contains('Connection closed') || s.contains('连接被关闭')) {
+      return '音源后端连接被关闭（后端可能已失效，或当前代理节点'
+          '被后端拒绝；可换个源，或让该后端地址走直连后重试）';
+    }
+    return '$s\n音乐源后端不稳定，可换个源或音质重试';
   }
 
   void _onTick() {

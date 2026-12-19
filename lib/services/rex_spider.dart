@@ -8,6 +8,7 @@ import 'js_bridge.dart';
 import 'plugin_guard.dart';
 import 'source_config.dart';
 import 'spider.dart';
+import 'encrypted_source.dart';
 import 'tvbox.dart';
 import 'local_files.dart';
 
@@ -15,7 +16,8 @@ import 'local_files.dart';
 ///
 /// Site.type=8，Site.api=模块链接（或 file:// 本地文件），
 /// Site.ext=模块代码原文（导入时拉好存下，离线可开、覆盖更新清缓存）。
-/// REXENC 加密模块无法解密，导入/打开时明确提示用明文版。
+/// 加密模块（文件头 REXENC/FWENC 等）无法解密，导入/打开时
+/// 按实际种类明确提示用明文版；文件名带 enc 的明文照常打开。
 ///
 /// 首页功能：WidgetMetadata.modules 即首页分区/分类（推荐/榜单/分类），
 /// 映射为站点页分类 chips，第一个模块同时作首页列表；
@@ -62,9 +64,9 @@ class RexSpider implements Spider {
       <String, Future<({String url, bool parse, Map<String, String> headers})>>{};
   String get _ck => '$api|${code.length}';
 
-  static bool isRexEnc(String text) =>
-      text.trimLeft().startsWith('REXENC') ||
-      text.trimLeft().startsWith('FWENC');
+  /// 确凿加密提示（文件头判定，种类对应）；明文返回 null。
+  static String? encryptedMessage(String text, {String name = ''}) =>
+      EncryptedSource.messageOf(text, name: name);
 
   static bool looksLikeRex(String text) =>
       text.contains('WidgetMetadata') &&
@@ -73,7 +75,7 @@ class RexSpider implements Spider {
   Future<SourceConfig> _config() async =>
       _cfg ??= await SourceConfigs.load(api);
 
-  /// 拉模块代码（链接/本地文件），REXENC 明确报错。
+  /// 拉模块代码（链接/本地文件），确凿加密按种类明确报错。
   static Future<String> fetchCode(String api) async {
     String text;
     if (LocalFiles.isLocalRef(api)) {
@@ -88,9 +90,8 @@ class RexSpider implements Spider {
       }
       text = utf8.decode(resp.bodyBytes, allowMalformed: true);
     }
-    if (isRexEnc(text)) {
-      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
-    }
+    final encMsg = encryptedMessage(text, name: api);
+    if (encMsg != null) throw Exception(encMsg);
     return text;
   }
 
@@ -583,9 +584,8 @@ HtmlDocument.prototype.dispose = function() {};
       {List<String> fnNames = const []}) async {
     final cfg = await _config();
     final code = await _code();
-    if (isRexEnc(code)) {
-      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
-    }
+    final encMsg = encryptedMessage(code, name: api);
+    if (encMsg != null) throw Exception(encMsg);
     // 模块函数是顶层 function 声明：同脚本尾部按名捕获进 __rexFns，
     // 名字来自 WidgetMetadata.modules/search 的 functionName
     // 与约定的 loadDetail/loadResource。

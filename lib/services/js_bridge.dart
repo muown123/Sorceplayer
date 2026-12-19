@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show GZipCodec, ZLibCodec;
+import 'dart:io' show GZipCodec, ZLibCodec, SocketException, HttpClient;
 import 'dart:math' show Random;
 import 'dart:typed_data' show Uint8List;
 
@@ -10,6 +10,7 @@ import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:charset/charset.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:pointycastle/export.dart' as pc;
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -103,6 +104,35 @@ class JsBridge {
   // 表现为获取播放链接失败。排队后预取先完成，点播命中缓存。
   Future<void> _queue = Future.value();
 
+  // 全桥 JS 执行闸：evaluate 是主线程同步执行，并发多开只会
+  // 轮流冻 UI。更危险的是超时放弃：检测单站 20 秒超时后 worker
+  // 立刻派下一个，内层 JS/抓站还在跑（fetch 上限 60 秒、桥
+  // 超时 90 秒），yw.json 这类 35 个 drpy 订阅检测时并发无界
+  // 堆积，内存/CPU 爆掉被 iOS 杀进程（检测闪退）。闸限 2 个
+  // 内层同时跑，被放弃的也占闸，后来者排队等真结束。
+  static const _maxConcurrent = 2;
+  static int _gateActive = 0;
+  static final List<Completer<void>> _gateWaiters = [];
+
+  static Future<void> _acquireGate() async {
+    if (_gateActive < _maxConcurrent) {
+      _gateActive++;
+      return;
+    }
+    final c = Completer<void>();
+    _gateWaiters.add(c);
+    await c.future;
+  }
+
+  static void _releaseGate() {
+    if (_gateWaiters.isNotEmpty) {
+      // 名额直接转交队首，_gateActive 不变。
+      _gateWaiters.removeAt(0).complete();
+    } else if (_gateActive > 0) {
+      _gateActive--;
+    }
+  }
+
   // fresh 模式（MusicFree）专用 runtime：建一次后常驻复用、永不
   // dispose。旧实现每轮 getJavascriptRuntime()+dispose()，插件里
   // setTimeout 的回调（如酷我榜单翻页 sleep）可能在 runtime 销毁后
@@ -135,6 +165,8 @@ class JsBridge {
     // 拿到错误，内层未结束前下一 call 不得并发进同一 runtime
     // （复用 runtime 时并发 evaluate 会互相踩状态）。
     final inner = _queue.then((_) async {
+      await _acquireGate();
+      try {
       await _ensureStorageLoaded();
       try {
         return await _callInner(
@@ -167,6 +199,9 @@ class JsBridge {
           reuseRuntime: reuseRuntime,
           maxRounds: maxRounds,
           guard: guard);
+      }
+      } finally {
+        _releaseGate();
       }
     });
     _queue = inner.then((_) {}, onError: (_) {});
@@ -232,7 +267,15 @@ var __storage = ${jsonEncode(snapshot)};
 var __out = null, __err = null, __done = false;
 function __hostCall(kind, a) {
   var i = __seq++;
-  if (i < __cacheList.length) return __cacheList[i];
+  if (i < __cacheList.length) {
+    var __v = __cacheList[i];
+    // 宿主请求失败以哨兵回传：抛进插件让它自己的 catch/回调
+    // 处理（LX request 的 err、iDuanju 换镜像），而不是整轮中止。
+    if (__v && typeof __v === 'object' && __v.__hostError) {
+      throw new Error(String(__v.__hostError));
+    }
+    return __v;
+  }
   if (!__pendingNeed) __pendingNeed = {kind: kind, args: a, index: i};
   var e = new Error('__need');
   e.__need = __pendingNeed;
@@ -511,22 +554,34 @@ try {
 
           if (data['need'] != null) {
             final need = data['need'] as Map<String, dynamic>;
-            final dynamic value;
+            dynamic value;
             try {
               value =
                   await _fulfill(need['kind'] as String, need['args'], guard);
             } on Exception catch (e) {
+              // idjHttp（LX lx.request / iDuanju host.http）：网络失败
+              // 不整轮中止，把错误回传插件回调/ catch，让源自己
+              // 降级或换镜像；旧实现直接抛到界面，源的容错全失效，
+              // 且裸 ClientException 带完整 URL（含 key）显示出来。
+              if (need['kind'] == 'idjHttp') {
+                value = {'__hostError': _sanitizeError(e)};
+              } else if ('$e'.contains('InvalidCipherText')) {
               // pointycastle 裸英文异常中文化（界面不再出现
               // Instance of 'InvalidCipherTextException'）。
-              if ('$e'.contains('InvalidCipherText')) {
                 throw Exception(
                     '插件数据解密失败（密钥或校验不匹配，源站会话可能已过期）');
+              } else {
+                rethrow;
               }
-              rethrow;
             } catch (e) {
+              if (need['kind'] == 'idjHttp') {
+                value = {'__hostError': _sanitizeError(e)};
+              } else {
               // FormatException/TypeError 等裸异常统一转可读报错，
               // 界面提示而不是无声失败。
-              throw Exception('插件宿主请求失败（${need['kind']}）：$e');
+                throw Exception(
+                    '插件宿主请求失败（${need['kind']}）：${_sanitizeError(e)}');
+              }
             }
             final encoded = jsonEncode(value);
             cacheBytes += encoded.length;
@@ -660,6 +715,29 @@ try {
     return r;
   }
 
+  /// 错误文案脱敏：去掉 URL 查询串（key/token 等）与裸异常包装，
+  /// 界面/日志不再明文显示源的密钥。
+  static String _sanitizeError(Object e) {
+    var s = '$e';
+    s = s.replaceAll(RegExp(r'(https?://[^\s?]+)\?[^\s]*'), r'$1');
+    s = s.replaceAll(
+        RegExp(r'\b(key|token|api_key|apikey|sign|signature)=[^&\s]*',
+            caseSensitive: false),
+        r'$1=***');
+    s = s.replaceFirst(RegExp(r'^Exception:\s*'), '');
+    return s;
+  }
+
+  static bool _isConnectionClosed(Object e) {
+    final s = '$e';
+    return s.contains('Connection closed') ||
+        s.contains('connection closed') ||
+        s.contains('Connection reset') ||
+        s.contains('connection reset') ||
+        s.contains('Broken pipe') ||
+        e is SocketException;
+  }
+
   Future<({int status, Map<String, String> headers, List<int> bytes})>
       _fetchBytes(Map a, PluginGuardContext? guard,
           {bool isVerifyRetry = false}) async {
@@ -681,6 +759,8 @@ try {
       headers[key] = '$v';
     });
     bool has(String name) => seen.contains(name.toLowerCase());
+    final pluginGaveUa = has('User-Agent');
+    final pluginGaveAccept = has('Accept');
     // 源没给时补浏览器形态的默认头：Dart HttpClient 默认不发
     // Accept/Accept-Language，只带 UA 的裸请求容易被站点 WAF 403。
     if (!has('User-Agent')) {
@@ -761,21 +841,79 @@ try {
     http.StreamedResponse resp;
     List<int> bytes;
     var attempt = 0;
+    final upperMethod = method.toUpperCase();
     while (true) {
       attempt++;
+      final attemptStart = DateTime.now();
+      http.Client? freshClient;
       try {
         final r = attempt == 1 ? req : _cloneRequest(req, a);
-        resp = await _sharedClient
+        var client = _sharedClient;
+        if (attempt > 1) {
+          // 连接被关重试：不用共享 keep-alive 池（服务端已关的
+          // 旧连接复用正是 'Connection closed before full header'
+          // 的常见成因），换全新连接 + 简单请求头（部分小后端
+          // 对浏览器形态 Accept/压缩头直接断连；源自己给的头不动）。
+          freshClient = IOClient(HttpClient()
+            ..connectionTimeout = const Duration(seconds: 15));
+          client = freshClient;
+          r.headers['Connection'] = 'close';
+          r.headers['Accept-Encoding'] = 'identity';
+          if (!pluginGaveAccept) r.headers['Accept'] = '*/*';
+          if (attempt > 2 && !pluginGaveUa) {
+            r.headers['User-Agent'] =
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                'AppleWebKit/537.36 (KHTML, like Gecko) '
+                'lx-music-desktop/2.6.0 Chrome/120.0.6099.56 '
+                'Electron/28.1.0 Safari/537.36';
+          }
+        }
+        resp = await client
             .send(r)
             .timeout(Duration(milliseconds: effMs));
-        bytes = await resp.stream
-            .toBytes()
-            .timeout(Duration(milliseconds: effMs));
+        // 响应体上限 8MB 流式截断：旧实现 toBytes 无界读，
+        // 源站回巨型页面/误回视频流时整包进内存，批量检测
+        // 多路并发叠加直接 OOM 闪退。插件页面/JSON 远小于此。
+        final buf = <int>[];
+        final deadline =
+            DateTime.now().add(Duration(milliseconds: effMs));
+        await for (final chunk in resp.stream
+            .timeout(Duration(milliseconds: effMs))) {
+          buf.addAll(chunk);
+          if (buf.length > 8 * 1024 * 1024) {
+            throw Exception('源站响应过大（>8MB），已中止：${uri.host}');
+          }
+          if (DateTime.now().isAfter(deadline)) {
+            throw TimeoutException('read timeout');
+          }
+        }
+        bytes = buf;
+        freshClient?.close();
         break;
       } on TimeoutException {
+        freshClient?.close();
         if (idempotent && attempt == 1) continue;
         throw Exception(
             '请求超时（${effMs ~/ 1000} 秒，站点响应慢或被验证墙拦）：${uri.host}');
+      } catch (e) {
+        freshClient?.close();
+        // 连接被关/重置：GET/HEAD 换新连接重试（快失败最多 3 次，
+        // 慢断连最多 2 次，避免后端已挂时叠加等待）。旧实现只
+        // 重试超时，这类错误直接判死，手动重试才偶尔能播。
+        final elapsedMs =
+            DateTime.now().difference(attemptStart).inMilliseconds;
+        final canRetry = (upperMethod == 'GET' || upperMethod == 'HEAD') &&
+            _isConnectionClosed(e) &&
+            attempt < 3 &&
+            !(attempt == 2 && elapsedMs > 8000) &&
+            !(shortBudget && attempt >= 2);
+        if (canRetry) continue;
+        if (_isConnectionClosed(e)) {
+          throw Exception(
+              '源站连接被关闭（${uri.host}，后端可能已失效，'
+              '或拒绝当前网络/代理节点）');
+        }
+        throw Exception('请求失败（${uri.host}）：${_sanitizeError(e)}');
       }
     }
     final hdrs = <String, String>{};

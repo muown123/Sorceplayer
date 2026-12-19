@@ -381,6 +381,10 @@ class HlsProxy {
   static int _netBytesTotal = 0;
   static final _netSamples = <(int, int)>[]; // (毫秒, 累计字节)
 
+  /// 代理累计下载字节：播放页每 500ms 取增量算持续网速
+  /// （分片突发下载之间靠平滑衰减常驻显示，不归零消失）。
+  static int get netBytesTotal => _netBytesTotal;
+
   /// 外部下载（如 RemuxProxy 重封装拉源文件）计入主网速实测。
   /// PiP/投屏等第二路转发不要调用，避免双倍计数。
   static void recordExternalBytes(int n) => _recordBytes(n);
@@ -427,7 +431,9 @@ class HlsProxy {
       if (bw < bestBw) continue;
       final codecs =
           RegExp(r'CODECS="([^"]+)"').firstMatch(line)?.group(1) ?? '';
-      final codec = codecs.contains('hvc1') || codecs.contains('hev1')
+      final codec = codecs.contains('dvh1') || codecs.contains('dvhe')
+          ? '杜比视界'
+          : codecs.contains('hvc1') || codecs.contains('hev1')
           ? 'HEVC'
           : codecs.contains('av01')
               ? 'AV1'
@@ -639,10 +645,18 @@ class HlsProxy {
       String? topVariant;
       if (result.text.contains('#EXT-X-STREAM-INF')) {
         qualities = _parseQualities(result.text);
+        // 杜比视界 master（CODECS=dvh1/dvhe）：不剥成单 variant，
+        // master 的 DV 信令（CODECS/VIDEO-RANGE）丢了 AVPlayer
+        // 可能按 SDR 播甚至绿屏；整 master 交播放器选档。
+        final isDolbyVision = RegExp(r'dv[he]1\.').hasMatch(result.text);
         // 优先最高画质：直接播最高档 variant，不把 master 交给
         // AVPlayer/ExoPlayer ABR（常从低档起播、慢网长期低清）；
         // 用户可在播放页画质菜单自行切低档保进度。
-        topVariant = qualities.isNotEmpty ? qualities.first.$2 : _topVariant(result.text);
+        topVariant = isDolbyVision
+            ? null
+            : qualities.isNotEmpty
+                ? qualities.first.$2
+                : _topVariant(result.text);
         if (topVariant != null) {
           try {
             final sub = await _fetchAndStrip(topVariant, headers);
@@ -698,8 +712,9 @@ class HlsProxy {
           (codecs.contains('av01') || codecs.contains('vp09') || codecs.contains('vp9'))
               ? 1
               : 0;
+      final isDv = codecs.contains('dvh1') || codecs.contains('dvhe');
       final label = height > 0
-          ? '${height}p'
+          ? '${height}p${isDv ? ' 杜比视界' : ''}'
           : bw > 0
               ? '${(bw / 1000000).toStringAsFixed(1)}Mbps'
               : '档位${rows.length + 1}';

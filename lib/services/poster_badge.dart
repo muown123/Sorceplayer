@@ -18,14 +18,19 @@ class PosterBadge {
     } else if (upper.contains('720P')) {
       quality = '720P';
     }
-    final hdr = upper.contains('HDR') ||
-        upper.contains('DOLBY') ||
+    final dolbyVision = upper.contains('DOLBY') ||
+        upper.contains('DOVI') ||
         text.contains('杜比视界');
+    final hdr = upper.contains('HDR') || dolbyVision;
     final badges = <String>[];
-    if (quality != null && hdr) {
+    if (quality != null && dolbyVision) {
+      badges.add('$quality 杜比视界');
+    } else if (quality != null && hdr) {
       badges.add('$quality HDR');
     } else if (quality != null) {
       badges.add(quality);
+    } else if (dolbyVision) {
+      badges.add('杜比视界');
     } else if (hdr) {
       badges.add('HDR');
     }

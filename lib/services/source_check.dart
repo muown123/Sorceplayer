@@ -42,7 +42,7 @@ class SourceCheckResult {
 
 /// 订阅内源批量检测：复用打开路径（spiderForAsync/home→分类→详情
 /// 深查，绕结果缓存），只有分类/列表空/详情无资源都判失效。单站 20 秒（用户规矩，不缩短），
-/// CMS/直连 10 并发、JS 插件 3 并发、py 串行。
+/// CMS/直连 6 并发、JS 插件 2 并发、py 串行。
 /// 检测走 PluginGuard 探针模式：不弹新域名/真人验证窗，
 /// 命中直接标黄「需验证/需授权」，免得批量检测连环弹窗。
 class SourceChecker {
@@ -57,7 +57,7 @@ class SourceChecker {
 
   /// 测单个源。enabled=false 直接灰标跳过。
   static Future<SourceCheckResult> checkOne(Site site,
-      {bool enabled = true}) async {
+      {bool enabled = true, bool holdSlotOnTimeout = false}) async {
     SourceCheckResult r(SourceCheckStatus s, String m) => SourceCheckResult(
         s, m,
         checkedAtMs: DateTime.now().millisecondsSinceEpoch);
@@ -74,7 +74,7 @@ class SourceChecker {
     var phase = 'home';
     var homeHadContent = false;
     try {
-      final msg = await PluginGuard.probe(() async {
+      final probeFuture = PluginGuard.probe(() async {
         final spider = await spiderForAsync(site);
         // 检测与实际打开同一链路，但绕过结果缓存：
         // 5 分钟前的首页/常驻详情缓存不能掩盖现在已无资源。
@@ -161,7 +161,22 @@ class SourceChecker {
               '${lastErr == null ? '' : '，最近错误：${_short(lastErr)}'}');
         }
         return '可用 · ${sw.elapsedMilliseconds}ms · $from ${vods.length} 条';
-      }).timeout(const Duration(seconds: 20));
+      });
+      String msg;
+      try {
+        msg = await probeFuture.timeout(const Duration(seconds: 20));
+      } on TimeoutException {
+        if (holdSlotOnTimeout) {
+          // 批量检测防堆积：20 秒判超时后不立刻放 worker 派
+          // 下一个，内层 JS/抓站还在跑（yw.json 35 个 drpy
+          // 这样叠出无界并发，闪退）。占槽等内层真结束，
+          // 最多再等 30 秒；结果仍按 20 秒超时报。
+          await probeFuture
+              .then((_) {}, onError: (_) {})
+              .timeout(const Duration(seconds: 30), onTimeout: () {});
+        }
+        rethrow;
+      }
       sw.stop();
       return r(SourceCheckStatus.ok, msg);
     } on _CheckFail catch (e) {
@@ -281,7 +296,7 @@ class SourceChecker {
         while (next < q.length) {
           if (isCancelled()) return;
           final i = q[next++];
-          final r = await checkOne(sites[i]);
+          final r = await checkOne(sites[i], holdSlotOnTimeout: true);
           done++;
           onProgress(done, i, r);
         }
@@ -291,7 +306,10 @@ class SourceChecker {
           workers.clamp(1, q.isEmpty ? 1 : q.length), (_) => worker()));
     }
 
-    await Future.wait([runQueue(cmsQ, 10), runQueue(jsQ, 3), runQueue(pyQ, 1)]);
+    // 深查（首页+分类+详情）比旧版只查首页重得多：CMS 10→6、
+    // JS 3→2（与 JsBridge 全局闸一致），单站 20 秒不变。
+    // yw.json 151 站检测闪退后下调，宁慢勿崩。
+    await Future.wait([runQueue(cmsQ, 6), runQueue(jsQ, 2), runQueue(pyQ, 1)]);
   }
 
   // ---------- 结果持久化（按订阅 URL + 源标识） ----------

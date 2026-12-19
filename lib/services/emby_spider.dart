@@ -56,6 +56,21 @@ class EmbyStreamInfo {
   final String colorSpace;
   final String colorTransfer;
   final String videoRange; // SDR / HDR10 / DOVI ...
+  final String videoRangeType; // DOVIWithHDR10 / DOVIWithHLG / HDR10 ...
+
+  bool get isDolbyVision =>
+      videoRange.toUpperCase().contains('DOVI') ||
+      videoRangeType.toUpperCase().contains('DOVI');
+
+  /// 动态范围显示名：杜比视界带兼容层说明，其余原样。
+  String get rangeLabel {
+    if (!isDolbyVision) return videoRange;
+    final t = videoRangeType.toUpperCase();
+    if (t.contains('WITHHDR10')) return '杜比视界 · HDR10 兼容';
+    if (t.contains('WITHHLG')) return '杜比视界 · HLG 兼容';
+    if (t.contains('WITHSDR')) return '杜比视界 · SDR 兼容';
+    return '杜比视界';
+  }
   final int channels;
   final String channelLayout;
   final int sampleRate;
@@ -75,6 +90,7 @@ class EmbyStreamInfo {
     this.colorSpace = '',
     this.colorTransfer = '',
     this.videoRange = '',
+    this.videoRangeType = '',
     this.channels = 0,
     this.channelLayout = '',
     this.sampleRate = 0,
@@ -95,6 +111,7 @@ class EmbyItem {
   final double rating;
   final String officialRating;
   final int runtimeMin;
+  final int runtimeSec; // 精确总时长（秒），续播按钮显示「共 xx:xx」用
   final int childCount; // 剧集总集数 / 库条目数
   final List<String> genres;
   final List<({String name, String role, String image})> people;
@@ -117,6 +134,7 @@ class EmbyItem {
     this.rating = 0,
     this.officialRating = '',
     this.runtimeMin = 0,
+    this.runtimeSec = 0,
     this.childCount = 0,
     this.genres = const [],
     this.people = const [],
@@ -439,7 +457,7 @@ class EmbySpider implements Spider {
   }
 
   String _image(String itemId, String type, SourceConfig cfg,
-      {int maxWidth = 400, int quality = 82, String tag = ''}) {
+      {int maxWidth = 640, int quality = 90, String tag = ''}) {
     if (itemId.isEmpty) return '';
     return '$_base/Items/$itemId/Images/$type'
         '?maxWidth=$maxWidth&quality=$quality'
@@ -600,7 +618,7 @@ class EmbySpider implements Spider {
       content: base.content,
       playFrom: froms.isEmpty ? null : froms.join(r'$$$'),
       playUrl: groups.isEmpty ? null : groups.join(r'$$$'),
-      backdrops: [_image(id, 'Backdrop', cfg, maxWidth: 1280)]
+      backdrops: [_image(id, 'Backdrop', cfg, maxWidth: 1920)]
           .where((s) => s.isNotEmpty)
           .toList(),
     );
@@ -727,10 +745,18 @@ class EmbySpider implements Spider {
   /// 播放候选链：按兼容性排序的多个地址，播放页一个失败
   /// 自动切下一个，不再一条地址判死。
   /// - 干净 h264 / 8bit SDR hevc（mp4/mov/m4v）：[直放, 转码, 低码率转码]
-  /// - HEVC 10bit/HDR/DOVI/Main10 或 >1080p hevc：转码优先，
-  ///   直放只作最后兜底（部分设备能播，但起播慢/易黑屏）
-  /// - .cas/.strm 占位、mkv 等不直放容器、不兼容音视频编码：
-  ///   直放注定播不了，不进候选拖超时，只给 [转码, 低码率转码]
+  /// - 杜比视界 mp4/mov（Profile 5/8 单层）：直放优先。AVPlayer
+  ///   原生支持 P5/P8.1/P8.4，转码必丢杜比视界（降 HDR/SDR），
+  ///   旧版一律转码优先等于永远点不亮 DV。黑屏看门狗兜底切转码。
+  /// - mkv/ts/m2ts 且编码兼容（h264/hevc + aac/ac3/eac3 等）：
+  ///   本地重封装优先（免服务器转码冷启动，DV 保留 dvcC/RPU，
+  ///   见 RemuxProxy），失败切服务器转码。安卓 ExoPlayer 原生
+  ///   认这些容器，直接直放。
+  /// - HEVC 10bit/HDR/Main10/4K（mp4/mov）：AVPlayer 原生解，
+  ///   直放优先，黑屏看门狗兜底切转码；仅 RExt/4:2:2/8K 等
+  ///   真播不了的规格转码优先。
+  /// - .cas/.strm 占位、不兼容音视频编码：直放注定播不了，
+  ///   不进候选拖超时，只给 [转码, 低码率转码]
   /// 全部 MediaSources 都评估，选最兼容的一条（多版本时
   /// 不再无条件挑第一个 Supports* 的）。
   Future<List<({String url, Map<String, String> headers})>>
@@ -871,6 +897,8 @@ class EmbySpider implements Spider {
         String aCodec,
         bool placeholder,
         bool hevcRisk,
+        bool dolbyVision,
+        String remuxExt,
       })? best;
       for (final e in sources) {
         if (e is! Map) continue;
@@ -884,7 +912,7 @@ class EmbySpider implements Spider {
             containers.contains('cas') ||
             containers.contains('strm');
         var vCodec = '', aCodec = '', vProfile = '';
-        var videoRange = '', colorTransfer = '';
+        var videoRange = '', videoRangeType = '';
         var bitDepth = 0, width = 0, height = 0;
         var hasVideo = false, hasAudio = false;
         for (final st in (m['MediaStreams'] as List?) ?? const []) {
@@ -895,7 +923,7 @@ class EmbySpider implements Spider {
             vCodec = '${st['Codec'] ?? ''}'.toLowerCase();
             vProfile = '${st['Profile'] ?? ''}'.toLowerCase();
             videoRange = '${st['VideoRange'] ?? ''}'.toLowerCase();
-            colorTransfer = '${st['ColorTransfer'] ?? ''}'.toLowerCase();
+            videoRangeType = '${st['VideoRangeType'] ?? ''}'.toLowerCase();
             bitDepth = (st['BitDepth'] as num?)?.toInt() ?? 0;
             width = (st['Width'] as num?)?.toInt() ?? 0;
             height = (st['Height'] as num?)?.toInt() ?? 0;
@@ -929,24 +957,61 @@ class EmbySpider implements Spider {
                 vProfile.contains('high 10') ||
                 vProfile.contains('high10'));
         final isHevc = vCodec == 'hevc' || vCodec == 'h265';
-        final hdr = (videoRange.isNotEmpty && videoRange != 'sdr') ||
-            colorTransfer.contains('smpte2084') ||
-            colorTransfer.contains('arib-std-b67') ||
-            vProfile.contains('main 10') ||
-            vProfile.contains('main10');
-        final hevcRisk =
-            isHevc && (bitDepth > 8 || hdr || width > 1920 || height > 1080);
+        final dolbyVision = videoRange.contains('dovi') ||
+            videoRangeType.contains('dovi') ||
+            vCodec == 'dvhe' ||
+            vCodec == 'dvh1';
+        // DV mp4/mov 单层 AVPlayer 原生播，不按 hevcRisk 降级。
+        final dvDirect = dolbyVision && containerOk && isHevc;
+        // mkv/ts/m2ts 编码兼容就本地重封装（cls 3）：换容器
+        // 不重编码，起播只等本地解析，不等服务器转码冷启动
+        // （候选 2/2 转码干等的主因就是这类文件被判只能转码）。
+        // 音轨不兼容（TrueHD/DTS）时重封装会无声，宁可转码保声音；
+        // 视频编码不兼容（VP9/AV1 等）重封装也救不了，同样转码。
+        final remuxExt = containers.contains('mkv')
+            ? 'mkv'
+            : containers.contains('m2ts')
+                ? 'm2ts'
+                : containers.contains('ts')
+                    ? 'ts'
+                    : '';
+        final remuxable = remuxExt.isNotEmpty &&
+            hasVideo &&
+            videoOk &&
+            !h264TenBit &&
+            !placeholder &&
+            audioOk;
+        // HEVC 10bit/HDR/4K AVPlayer 都原生解，直放优先；
+        // 只有 RExt/4:2:2/4:4:4/8K 这类真播不了的才转码优先，
+        // 其余直放黑屏有看门狗切转码兜底，不先干等转码。
+        final hevcRisk = isHevc &&
+            !dvDirect &&
+            (vProfile.contains('rext') ||
+                vProfile.contains('4:2:2') ||
+                vProfile.contains('4:4:4') ||
+                width > 3840 ||
+                height > 2160);
+        // 安卓 ExoPlayer 原生认 mkv/ts/m2ts，不必重封装/转码
+        final androidDirectContainer =
+            Platform.isAndroid && remuxExt.isNotEmpty;
         final directPossible = !placeholder &&
-            containerOk &&
+            (containerOk || androidDirectContainer) &&
             videoOk &&
             audioOk &&
             !h264TenBit &&
-            (!supportsKnown || supportsDirect);
-        final cls = !directPossible ? 2 : (hevcRisk ? 1 : 0);
+            // DV mp4 服务器按 DeviceProfile（hevc 只声明 8bit Main）
+            // 会判 SupportsDirectPlay=false，但 static 直链 AVPlayer
+            // 能原生播 DV，不因服务器判断放弃直放。
+            (!supportsKnown || supportsDirect || dvDirect);
+        final cls = (remuxable && !Platform.isAndroid)
+            ? 3
+            : (!directPossible ? 2 : (hevcRisk ? 1 : 0));
         final bitrate = (m['Bitrate'] as num?)?.toInt() ?? 0;
         final bitrateScore =
             bitrate <= 0 ? 0 : (bitrate ~/ 10000).clamp(0, 20000).toInt();
-        final score = cls * 1000000000000 +
+        // 多版本择优排名：直放 < 重封装 < 转码优先 < 只能转码
+        final clsRank = switch (cls) { 0 => 0, 3 => 1, 1 => 2, _ => 3 };
+        final score = clsRank * 1000000000000 +
             (supportsTranscoding ? 0 : 100000000000) -
             height.clamp(0, 4320) * 100000 -
             bitrateScore;
@@ -959,6 +1024,8 @@ class EmbySpider implements Spider {
           aCodec: aCodec,
           placeholder: placeholder,
           hevcRisk: hevcRisk,
+          dolbyVision: dolbyVision,
+          remuxExt: remuxExt,
         );
         if (best == null || cand.score < best.score) best = cand;
       }
@@ -1012,6 +1079,19 @@ class EmbySpider implements Spider {
           (url: low, kind: 'transcode-low'),
           (url: direct, kind: 'direct'),
         ];
+      } else if (best.cls == 3) {
+        // mkv/ts/m2ts：static 直链打 sorceRemux=<容器> 标记，
+        // 播放页路由本地重封装（DV 保留 dvcC/RPU）；失败/黑屏
+        // 自动切服务器转码。
+        ordered = [
+          (
+            url: setQueryParam(
+                direct, 'sorceRemux', best.remuxExt.isEmpty ? 'mkv' : best.remuxExt),
+            kind: 'remux'
+          ),
+          (url: transcode, kind: 'transcode'),
+          (url: low, kind: 'transcode-low'),
+        ];
       } else {
         // 注定播不了的 direct 不进候选，避免逐个超时拖长起播
         ordered = [
@@ -1033,7 +1113,8 @@ class EmbySpider implements Spider {
           'play candidates=${result.length} kinds=${kinds.join(',')} '
           'sources=${sources.length} container=${best.container} '
           'v=${best.vCodec} a=${best.aCodec} cls=${best.cls} '
-          'placeholder=${best.placeholder} hevcRisk=${best.hevcRisk}');
+          'placeholder=${best.placeholder} hevcRisk=${best.hevcRisk} '
+          'dv=${best.dolbyVision}');
       return result;
     } catch (e) {
       await reloadCfg();
@@ -1053,11 +1134,13 @@ class EmbySpider implements Spider {
   /// 播放前探测：null=可播，返回可读失败原因（不含完整 URL、
   /// api_key/token）。播放页逐个候选探测，失败立刻切下一个，
   /// 不再让播放器对着死地址转圈到超时。
-  /// m3u8 总预算约 20 秒（转码冷启动/云盘拉取要等）：校验
-  /// #EXTM3U，master 跟进 variant，variant 暂无分片时预算内
-  /// 重试；不探测首分片（Range 会招 400 且取消会杀转码会话）。
-  /// 非 m3u8 流式 GET Range bytes=0-65535、约 10 秒，
-  /// 读到响应头即取消 body，不下载整片。
+  /// m3u8 总预算约 8 秒：校验 #EXTM3U，master 跟进 variant；
+  /// variant 合法但暂无分片只短等约 3 秒就放行给播放器
+  /// （AVPlayer 自己轮询清单，分片一出就起播），不再探测
+  /// 阶段干等满转码冷启动。HTTP 错误/非清单仍立刻判失败
+  /// 切下一候选。不探测首分片（Range 会招 400 且取消会
+  /// 杀转码会话）。非 m3u8 流式 GET Range bytes=0-65535、
+  /// 约 5 秒，读到响应头即取消 body，不下载整片。
   /// 向服务器报播放会话（Playing/Stopped），stopped 时顺带
   /// DELETE ActiveEncodings 释放转码名额。从播放 URL 解析
   /// 服务器根（含反代前缀）/条目/PlaySessionId，失败静默。
@@ -1126,7 +1209,7 @@ class EmbySpider implements Spider {
     try {
       if (!isM3u8) {
         final r = await _probeHeaders(uri, headers,
-            const Duration(seconds: 10),
+            const Duration(seconds: 5),
             range: true);
         if (r.status != 200 && r.status != 206) {
           final auth = (r.status == 401 || r.status == 403)
@@ -1145,14 +1228,14 @@ class EmbySpider implements Spider {
         return null;
       }
       final sw = Stopwatch()..start();
-      const budget = Duration(seconds: 20);
+      const budget = Duration(seconds: 8);
       Duration remaining() => budget - sw.elapsed;
       var current = uri;
       var masterHops = 0;
       var emptyRetries = 0;
       while (true) {
         if (remaining() <= const Duration(seconds: 1)) {
-          return '转码探测超时：20 秒内未产出可播分片'
+          return '转码探测超时：8 秒内清单无响应'
               '（云盘拉取/转码冷启动太慢或服务器离线）';
         }
         final r = await _probeText(current, headers, remaining());
@@ -1188,16 +1271,17 @@ class EmbySpider implements Spider {
           continue;
         }
         if (mediaLines.isEmpty) {
-          // 转码刚启动 variant 可能暂时无分片：预算内等一等重试，
-          // 而不是立刻判死切低码率档从头再等。
-          if (emptyRetries < 8 &&
-              remaining() > const Duration(seconds: 4)) {
+          // 转码刚启动 variant 可能暂时无分片：短等约 3 秒
+          // 还没有就放行——清单合法说明转码会话已起，交给
+          // 播放器轮询等分片（起播超时/报错再切下一候选），
+          // 不在探测阶段把冷启动时间整段干等完。
+          if (emptyRetries < 3 &&
+              remaining() > const Duration(seconds: 2)) {
             emptyRetries++;
-            await Future<void>.delayed(const Duration(seconds: 2));
+            await Future<void>.delayed(const Duration(seconds: 1));
             continue;
           }
-          return '转码播放列表暂无分片'
-              '（转码未产出首片，源文件拉取太慢或转码失败）';
+          return null;
         }
         // 不探测首分片：Emby/Jellyfin 分片端点对 Range 请求
         // 回 HTTP 400，且探测后取消 body 会让服务器杀掉转码
@@ -1208,9 +1292,9 @@ class EmbySpider implements Spider {
       }
     } on TimeoutException {
       return isM3u8
-          ? '转码探测超时：服务器 20 秒内未产出可播分片'
+          ? '转码探测超时：服务器 8 秒内清单无响应'
               '（云盘拉取/转码冷启动太慢）'
-          : '直放地址连接超时：服务器 10 秒内没响应';
+          : '直放地址连接超时：服务器 5 秒内没响应';
     } catch (e) {
       return _probeErrorText(e, uri, isM3u8);
     }
@@ -1330,7 +1414,7 @@ class EmbySpider implements Spider {
       people.add((
         name: '${e['Name'] ?? ''}',
         role: '${e['Role'] ?? e['Type'] ?? ''}',
-        image: pid.isEmpty ? '' : _image(pid, 'Primary', cfg, maxWidth: 200),
+        image: pid.isEmpty ? '' : _image(pid, 'Primary', cfg, maxWidth: 342),
       ));
     }
     final ticks = (m['RunTimeTicks'] as num?)?.toInt() ?? 0;
@@ -1348,12 +1432,13 @@ class EmbySpider implements Spider {
       backdrop: backdropTags.isEmpty
           ? ''
           : _image(id, 'Backdrop', cfg,
-              maxWidth: 960, tag: '${backdropTags.first}'),
+              maxWidth: 1280, tag: '${backdropTags.first}'),
       overview: '${m['Overview'] ?? ''}',
       year: (m['ProductionYear'] as num?)?.toInt(),
       rating: (m['CommunityRating'] as num?)?.toDouble() ?? 0,
       officialRating: '${m['OfficialRating'] ?? ''}',
       runtimeMin: ticks > 0 ? (ticks / 600000000).round() : 0,
+      runtimeSec: ticks > 0 ? (ticks / 10000000).round() : 0,
       childCount: (m['ChildCount'] as num?)?.toInt() ??
           (m['RecursiveItemCount'] as num?)?.toInt() ??
           0,
@@ -1779,6 +1864,7 @@ class EmbySpider implements Spider {
             colorSpace: '${j['ColorSpace'] ?? ''}',
             colorTransfer: '${j['ColorTransfer'] ?? ''}',
             videoRange: '${j['VideoRange'] ?? ''}',
+            videoRangeType: '${j['VideoRangeType'] ?? ''}',
             channels: asInt(j['Channels']),
             channelLayout: '${j['ChannelLayout'] ?? ''}',
             sampleRate: asInt(j['SampleRate']),

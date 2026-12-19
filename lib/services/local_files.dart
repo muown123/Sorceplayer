@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'encrypted_source.dart';
+
 /// 本地导入源文件引用：只存相对 Documents 的路径
 /// （imported_files/文件名、media_sources/<kind>/文件名、
 /// imported/<包名>/…），读取时拼当前 Documents。
@@ -194,24 +196,14 @@ class LocalFiles {
     return null;
   }
 
-  /// enc 加密版文件名标记：… enc.js / …-enc.js / ….enc.js。
-  static bool hasEncName(String ref) {
-    final name = fileNameOf(ref).toLowerCase();
-    return RegExp(r'(^|[\s._-])enc(\.|$|[\s._-])').hasMatch(name) ||
-        name.contains('.enc.');
-  }
-
-  static String encryptedMessage(String ref) =>
-      '「${fileNameOf(ref)}」是 Rex 加密模块，Sorce 无法解密，'
-      '请在 Rex 中使用或导入明文版';
-
+  /// 文件缺失提示：只说缺失这一真实原因。文件名带 enc
+  /// 不构成加密证据，不附带猜测；仅 `.webox.enc` 扩展名
+  /// 本身是 WeBox 加密格式声明，附带说明找回也解不了。
   static String missingMessage(String ref) {
     final base = '本地源文件「${fileNameOf(ref)}」已不存在'
         '（重装/换签后 App 文件可能已丢失），请重新导入该文件';
-    return hasEncName(ref)
-        ? '$base；另外该文件是 Rex 加密模块，Sorce 无法解密，'
-            '请在 Rex 中使用或导入明文版'
-        : base;
+    final enc = EncryptedSource.messageOfNameOnly(ref);
+    return enc == null ? base : '$base；另外$enc';
   }
 
   // ---------- 内嵌副本（防 Documents 文件丢失） ----------
@@ -225,9 +217,11 @@ class LocalFiles {
 
   static bool _embeddable(String ref, String text) {
     final name = fileNameOf(ref).toLowerCase();
+    // 文件名带 enc 的明文照常存内嵌副本；确凿加密内容
+    // （文件头 REXENC/FWENC/WBXJS1）存了也打不开，不存。
     return _embeddedExts.any(name.endsWith) &&
         text.length <= _embeddedCap &&
-        !hasEncName(ref);
+        EncryptedSource.kindOf(text, name: name) == null;
   }
 
   /// 保存内嵌副本（导入时与每次成功读到本地源时调用）。

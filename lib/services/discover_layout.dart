@@ -379,6 +379,33 @@ class DiscoverLayout {
     }
   }
 
+  static const _mediaContinueKey = 'media_home_show_continue';
+  static const _mediaFavoritesKey = 'media_home_show_favorites';
+
+  /// 漫画/小说/音乐（及听书）源首页的继续阅读 / 收藏开关，默认都显示。
+  /// 三类共用一对开关；关掉只是源首页不展示，不删进度/收藏数据。
+  static Future<({bool continueReading, bool favorites})>
+      loadMediaHomeToggles() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (
+      continueReading: prefs.getBool(_mediaContinueKey) ?? true,
+      favorites: prefs.getBool(_mediaFavoritesKey) ?? true,
+    );
+  }
+
+  static Future<void> saveMediaHomeToggle({
+    bool? continueReading,
+    bool? favorites,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (continueReading != null) {
+      await prefs.setBool(_mediaContinueKey, continueReading);
+    }
+    if (favorites != null) {
+      await prefs.setBool(_mediaFavoritesKey, favorites);
+    }
+  }
+
   /// 恢复默认：清掉存档，下次 load 给 defaults。
   static Future<List<DiscoverSection>> reset() async {
     final prefs = await SharedPreferences.getInstance();

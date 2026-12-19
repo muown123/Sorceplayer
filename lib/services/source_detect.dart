@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'encrypted_source.dart';
 import 'media_sources.dart';
 
 /// 全格式源识别（点播源「导入文件」/ 粘贴链接共用）。
@@ -8,14 +9,18 @@ import 'media_sources.dart';
 class DetectedSource {
   /// tvbox / m3u / py / drpy / hg / webox / idj-sub / idj-plugin /
   /// venera / venera-repo / legado / lx / musicfree / musicfree-sub /
-  /// rex / rexenc /
+  /// rex / rexenc / fwenc / weboxenc /
   /// rss / alist / angellive / sqlite / ctts / cat / unknown
   final String format;
 
   /// 归属：video（点播）/ live / music / comic / novel / audiobook
   final String target;
 
-  const DetectedSource(this.format, this.target);
+  /// 加密证据（文件头 REXENC/FWENC2/WBXJS1 或 .webox.enc），
+  /// 非加密为空。提示按实际证据写，不猜。
+  final String evidence;
+
+  const DetectedSource(this.format, this.target, {this.evidence = ''});
 
   String get label => switch (format) {
         'tvbox' => 'TVBox 订阅',
@@ -40,13 +45,31 @@ class DetectedSource {
         'cat' => '猫源',
         'rex' => 'Rex JS 模块',
         'rexenc' => 'Rex 加密模块',
+        'fwenc' => 'Forward 加密模块',
+        'weboxenc' => 'WeBox 加密源',
         'html' => 'HTML 网页',
         _ => '未知格式',
       };
 
+  /// 确凿加密（文件头 REXENC/FWENC/WBXJS1 或 .webox.enc）：
+  /// 提示必须与种类对应，不凭文件名猜（见 EncryptedSource）。
+  bool get isEncrypted =>
+      format == 'rexenc' || format == 'fwenc' || format == 'weboxenc';
+
+  /// 与种类对应的准确提示（非加密返回空串）。
+  String get encryptedMessage => switch (format) {
+        'rexenc' =>
+          EncryptedSource.messageForKind('rex', evidence: evidence),
+        'fwenc' =>
+          EncryptedSource.messageForKind('forward', evidence: evidence),
+        'weboxenc' =>
+          EncryptedSource.messageForKind('webox', evidence: evidence),
+        _ => '',
+      };
+
   /// 引擎是否已接入（false 时 UI 明确提示待接入）。
   bool get engineReady => switch (format) {
-        'cat' || 'rexenc' => false,
+        'cat' || 'rexenc' || 'fwenc' || 'weboxenc' => false,
         'unknown' => false,
         _ => true,
       };
@@ -70,6 +93,21 @@ class SourceDetect {
         t.toLowerCase().startsWith('<!doctype html') ||
         t.toLowerCase().startsWith('<html')) {
       return const DetectedSource('html', 'video');
+    }
+
+    // 加密源：只认文件头 REXENC/FWENC/WBXJS1 与 .webox.enc
+    // 扩展名（内容明文除外）；文件名带 enc 不算加密证据，
+    // 明文 enc.js 走下面正常识别打开。
+    final encKind = EncryptedSource.kindOf(t, name: fileName);
+    if (encKind != null) {
+      return DetectedSource(
+          switch (encKind) {
+            'rex' => 'rexenc',
+            'forward' => 'fwenc',
+            _ => 'weboxenc',
+          },
+          'video',
+          evidence: EncryptedSource.evidenceOf(t, name: fileName));
     }
 
     // 媒体格式先走既有识别（venera/legado/lx/musicfree/idj）
@@ -143,17 +181,8 @@ class SourceDetect {
       }
     }
 
-    // Rex / Forward JS 模块（WidgetMetadata 明文）与 REXENC 加密版
-    // 糖心Vlog enc.js：内容 REXENC 或文件名 enc 标记且无明文特征
-    if (t.startsWith('REXENC') || t.startsWith('FWENC') ||
-        (RegExp(r'(^|[\s._-])enc(\.|$|[\s._-])')
-                .hasMatch(lowerName) &&
-            !t.contains('WidgetMetadata') &&
-            !t.contains('WeBox.define') &&
-            !t.contains('var rule') &&
-            !t.contains('class Spider'))) {
-      return const DetectedSource('rexenc', 'video');
-    }
+    // Rex / Forward JS 模块明文（WidgetMetadata）；加密版已在
+    // 上面按文件头判掉，文件名带 enc 的明文照常识别。
     if (t.contains('WidgetMetadata')) {
       return const DetectedSource('rex', 'video');
     }

@@ -10,8 +10,10 @@ import 'sqlite_spider.dart';
 import 'py_spider.dart';
 import 'rex_spider.dart';
 import 'spider.dart';
+import 'platform_spiders.dart';
 import 'jar_hint.dart';
 import 'jar_spider.dart';
+import 'encrypted_source.dart';
 import 'local_files.dart';
 import 'tvbox.dart';
 import 'webox_spider.dart';
@@ -19,7 +21,8 @@ import 'webox_spider.dart';
 /// 按 Site.type / api 返回对应 Spider：
 /// 5=HGhubX 插件，6=WeBox 明文，7=iDuanju 插件，8=Rex JS 模块，
 /// 9=Emby/Jellyfin 服务器，10=AList 网盘，11=RSS 订阅，
-/// 12=SQLite 本地源库，
+/// 12=SQLite 本地源库，13=HTML 网页，14=哔哩哔哩，
+/// 15=抖音，16=红果短剧（平台直连，见 platform_spiders），
 /// 3=drpy JS / py 爬虫。
 /// type=3 但 api 是 csp_ jar 爬虫：iOS 跑不了 Java jar，
 /// 抛明确异常由界面提示（不静默跳过、不闪退）。
@@ -43,6 +46,12 @@ Spider? spiderFor(Site site) {
       return RssSpider(name: site.name, url: site.api, xmlText: site.ext);
     case 12:
       return SqliteSpider(name: site.name, api: site.api);
+    case 14:
+      return BilibiliSpider(name: site.name);
+    case 15:
+      return DouyinSpider(name: site.name);
+    case 16:
+      return HongguoSpider(name: site.name);
     case 3:
       final api = site.api.trim();
       final lower = api.toLowerCase();
@@ -62,9 +71,10 @@ Spider? spiderFor(Site site) {
         throw Exception(JarHint.message(site.name, api));
       }
       if (LocalFiles.isLocalRef(api)) {
-        throw Exception(LocalFiles.hasEncName(api)
-            ? LocalFiles.encryptedMessage(api)
-            : '本地源文件「${LocalFiles.fileNameOf(api)}」格式无法识别，'
+        // 同步判定拿不到内容：仅 .webox.enc 扩展名可判
+        // WeBox 加密；文件名带 enc 不猜，按格式无法识别提示。
+        throw Exception(EncryptedSource.messageOfNameOnly(api) ??
+            '本地源文件「${LocalFiles.fileNameOf(api)}」格式无法识别，'
                 '请确认文件完整后重新导入');
       }
       throw Exception('「${site.name}」爬虫源类型暂不支持（api=$api）');
@@ -78,8 +88,8 @@ Spider? spiderFor(Site site) {
 /// api=file://…/imported_files/io.dramasq.kr.json（容器
 /// UUID 已变）。先把 api 迁移为相对路径，再读当前
 /// Documents 里的文件用 TvBox.siteFromText 重新识别为
-/// HG(5)/WeBox(6)/iDuanju(7)/Rex(8) 等；文件丢了/REXENC
-/// 加密抛明确提示，不判「爬虫类型暂不支持」。
+/// HG(5)/WeBox(6)/iDuanju(7)/Rex(8) 等；文件丢了按缺失、
+/// 确凿加密按种类抛明确提示，不判「爬虫类型暂不支持」。
 Future<Site> resolveSite(Site site) async {
   final api = site.api.trim();
   if (!LocalFiles.isLocalRef(api)) return site;
@@ -99,7 +109,7 @@ Future<Site> resolveSite(Site site) async {
           (site.ext == null || site.ext!.trim().isEmpty ||
               site.ext!.trim() == '{}'));
   if (!needsHeal) return migrated;
-  // 缺失/加密在此抛明确说明（检测与打开一致）
+  // 缺失/确凿加密在此抛明确说明（检测与打开一致）
   final text = await LocalFiles.readText(rel);
   return TvBox.siteFromText(rel, text) ?? migrated;
 }

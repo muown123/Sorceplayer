@@ -22,8 +22,29 @@ class PlayerControls {
   bool showScreenshotButton;
   int forwardSec;
   int backSec;
-  String doubleTapCenter; // playPause / none
-  String doubleTapSides; // seek / playPause / none
+  String doubleTapCenter; // playPause / seek / speed / none
+  String doubleTapSides; // seek / playPause / speed / none
+
+  // ---- 播放手势页（截图）----
+  double gestureLeftSpeed; // 长按/双击左边屏幕倍速
+  double gestureRightSpeed; // 长按/双击右边屏幕倍速
+  String singleTapCenter; // toggleControls / playPause / none
+  String singleTapSides;
+  bool hapticDoubleTap;
+  bool hapticLongPress;
+  bool hapticSlideSeek;
+  bool hapticSeekBarDrag;
+  bool rememberZoom; // 记住缩放大小（及偏移）
+  bool pinchMove; // 双指移动画面
+  bool twoFingerTapReset; // 双指单击重置画面
+  bool horizontalSeek; // 水平滑动调节进度
+  bool verticalLeftBrightness;
+  bool verticalRightVolume;
+  bool verticalCenterSwitchMedia; // 中间垂直滑动切换媒体（上/下集）
+  bool longPressPlayPauseExit; // 长按播放暂停键退出播放器
+  double savedZoomScale;
+  double savedZoomDx;
+  double savedZoomDy;
 
   /// 独立播放亮度/音量（沿用上次，不改系统亮度：亮度为画面遮罩模拟，
   /// 零新依赖；音量为播放器音量）。亮度 0.2~1.0，音量 0~1.0。
@@ -82,6 +103,25 @@ class PlayerControls {
     this.backSec = 15,
     this.doubleTapCenter = 'playPause',
     this.doubleTapSides = 'seek',
+    this.gestureLeftSpeed = 0.5,
+    this.gestureRightSpeed = 3.0,
+    this.singleTapCenter = 'toggleControls',
+    this.singleTapSides = 'toggleControls',
+    this.hapticDoubleTap = true,
+    this.hapticLongPress = true,
+    this.hapticSlideSeek = true,
+    this.hapticSeekBarDrag = true,
+    this.rememberZoom = false,
+    this.pinchMove = false,
+    this.twoFingerTapReset = true,
+    this.horizontalSeek = true,
+    this.verticalLeftBrightness = true,
+    this.verticalRightVolume = true,
+    this.verticalCenterSwitchMedia = false,
+    this.longPressPlayPauseExit = false,
+    this.savedZoomScale = 1.0,
+    this.savedZoomDx = 0,
+    this.savedZoomDy = 0,
     this.playbackBrightness = 1.0,
     this.playbackVolume = 1.0,
     this.skipMode = 'auto',
@@ -172,6 +212,25 @@ class PlayerControls {
         'backSec': backSec,
         'doubleTapCenter': doubleTapCenter,
         'doubleTapSides': doubleTapSides,
+        'gestureLeftSpeed': gestureLeftSpeed,
+        'gestureRightSpeed': gestureRightSpeed,
+        'singleTapCenter': singleTapCenter,
+        'singleTapSides': singleTapSides,
+        'hapticDoubleTap': hapticDoubleTap,
+        'hapticLongPress': hapticLongPress,
+        'hapticSlideSeek': hapticSlideSeek,
+        'hapticSeekBarDrag': hapticSeekBarDrag,
+        'rememberZoom': rememberZoom,
+        'pinchMove': pinchMove,
+        'twoFingerTapReset': twoFingerTapReset,
+        'horizontalSeek': horizontalSeek,
+        'verticalLeftBrightness': verticalLeftBrightness,
+        'verticalRightVolume': verticalRightVolume,
+        'verticalCenterSwitchMedia': verticalCenterSwitchMedia,
+        'longPressPlayPauseExit': longPressPlayPauseExit,
+        'savedZoomScale': savedZoomScale,
+        'savedZoomDx': savedZoomDx,
+        'savedZoomDy': savedZoomDy,
         'playbackBrightness': playbackBrightness,
         'playbackVolume': playbackVolume,
         'skipMode': skipMode,
@@ -225,6 +284,49 @@ class PlayerControls {
     c.backSec = (j['backSec'] as num?)?.toInt() ?? c.backSec;
     c.doubleTapCenter = '${j['doubleTapCenter'] ?? c.doubleTapCenter}';
     c.doubleTapSides = '${j['doubleTapSides'] ?? c.doubleTapSides}';
+    if (!const ['seek', 'playPause', 'speed', 'none']
+        .contains(c.doubleTapSides)) {
+      c.doubleTapSides = 'seek';
+    }
+    if (!const ['playPause', 'seek', 'speed', 'none']
+        .contains(c.doubleTapCenter)) {
+      c.doubleTapCenter = 'playPause';
+    }
+    c.gestureLeftSpeed =
+        ((j['gestureLeftSpeed'] as num?)?.toDouble() ?? 0.5).clamp(0.25, 8.0);
+    c.gestureRightSpeed =
+        ((j['gestureRightSpeed'] as num?)?.toDouble() ?? 3.0).clamp(0.25, 8.0);
+    c.singleTapCenter = '${j['singleTapCenter'] ?? c.singleTapCenter}';
+    if (!const ['toggleControls', 'playPause', 'none']
+        .contains(c.singleTapCenter)) {
+      c.singleTapCenter = 'toggleControls';
+    }
+    c.singleTapSides = '${j['singleTapSides'] ?? c.singleTapSides}';
+    if (!const ['toggleControls', 'playPause', 'none']
+        .contains(c.singleTapSides)) {
+      c.singleTapSides = 'toggleControls';
+    }
+    c.hapticDoubleTap = b('hapticDoubleTap', c.hapticDoubleTap);
+    c.hapticLongPress = b('hapticLongPress', c.hapticLongPress);
+    c.hapticSlideSeek = b('hapticSlideSeek', c.hapticSlideSeek);
+    c.hapticSeekBarDrag = b('hapticSeekBarDrag', c.hapticSeekBarDrag);
+    c.rememberZoom = b('rememberZoom', c.rememberZoom);
+    c.pinchMove = b('pinchMove', c.pinchMove);
+    c.twoFingerTapReset = b('twoFingerTapReset', c.twoFingerTapReset);
+    c.horizontalSeek = b('horizontalSeek', c.horizontalSeek);
+    // 旧版只有 verticalVolumeBrightness 总开关：关过则左右都关
+    c.verticalLeftBrightness =
+        b('verticalLeftBrightness', c.verticalVolumeBrightness);
+    c.verticalRightVolume =
+        b('verticalRightVolume', c.verticalVolumeBrightness);
+    c.verticalCenterSwitchMedia =
+        b('verticalCenterSwitchMedia', c.verticalCenterSwitchMedia);
+    c.longPressPlayPauseExit =
+        b('longPressPlayPauseExit', c.longPressPlayPauseExit);
+    c.savedZoomScale =
+        ((j['savedZoomScale'] as num?)?.toDouble() ?? 1.0).clamp(0.5, 4.0);
+    c.savedZoomDx = (j['savedZoomDx'] as num?)?.toDouble() ?? 0;
+    c.savedZoomDy = (j['savedZoomDy'] as num?)?.toDouble() ?? 0;
     c.playbackBrightness =
         ((j['playbackBrightness'] as num?)?.toDouble() ?? 1.0)
             .clamp(0.2, 1.0);

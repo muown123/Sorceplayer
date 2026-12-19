@@ -59,8 +59,8 @@ class JarHint {
           '榜单类内容可从其他 CMS 源进入';
     }
     if (has(['bili'])) {
-      return '这是哔哩哔哩源：Sorce 尚未接入 B 站，'
-          '可找同内容的 CMS/drpy/py 源替代';
+      return '这是哔哩哔哩源：到「点播源 → 账户 → 哔哩哔哩」'
+          '直接进入，免登录可看热门/分区/搜索/播放';
     }
     if (has(['xbpq', 'xpath', 'xbpq', 'appys', 'appget', 'appysv2'])) {
       return '这是通用规则爬虫（ext 里是抓取规则）：'

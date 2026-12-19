@@ -138,8 +138,11 @@ class RemuxProxy {
         return;
       }
       final file = parts[2];
-      if (file == 'index.m3u8') {
-        await _sendBytes(req, session.playlistBytes,
+      if (file == 'index.m3u8' || file == 'media.m3u8') {
+        final text = file == 'media.m3u8' && session.mediaPlaylist.isNotEmpty
+            ? session.mediaPlaylist
+            : session.playlist;
+        await _sendBytes(req, Uint8List.fromList(utf8.encode(text)),
             'application/vnd.apple.mpegurl');
       } else if (file == 'init.mp4') {
         final init = session.initBytes;
@@ -329,6 +332,7 @@ class _Session {
   final String url;
   final _Reader reader;
   String playlist = '';
+  String mediaPlaylist = ''; // DV 时 playlist 是 master，这里存 media
   Uint8List? initBytes;
 
   /// MKV 分段表；TS 会话为空。
@@ -766,6 +770,8 @@ class _MkvTrack {
   String language = 'und';
   int codecDelayNs = 0;
   bool compressed = false;
+  Uint8List? dvConfig; // BlockAdditionMapping 里的 dvcC 记录
+  int colourTransfer = 0; // Colour/TransferCharacteristics：16=PQ 18=HLG
 }
 
 class _Cue {
@@ -790,6 +796,15 @@ class _MkvInfo {
   double gSec = 0; // B 帧重排延迟，整体时间轴偏移
   double frameDurSec = 1 / 25;
   Uint8List? audioConfigBox; // esds / dac3 / dec3 完整 box
+  // 杜比视界：profile 5/8 单层 AVPlayer 原生支持，保留 dvcC+RPU；
+  // profile 7 双层（蓝光原盘 FEL/MEL）AVPlayer 不支持，剥 EL/RPU
+  // 只播 HDR10 基础层。dvConfig 非空才在 init 里写 dvcC。
+  int dvProfile = 0;
+  int dvLevel = 0;
+  int dvCompat = -1;
+  Uint8List? dvConfig;
+  bool stripRpu = false;
+  bool get keepDolbyVision => dvConfig != null && (dvProfile == 5 || dvProfile == 8);
 }
 
 /// 解析 MKV 并建会话（playlist + init + 分段表），预生成第 0 段。
@@ -962,14 +977,41 @@ Future<_Session> _buildMkvSession(String url, _Reader reader) async {
     info.frameDurSec = _estimateFrameDur(first.$1) ?? info.frameDurSec;
   }
   info.gSec = _reorderShiftTicks(first.$1, info.baseSec) / 90000;
+  // 无 dvcC 但码流带 RPU（NAL 62）且只有一条 HEVC 轨：
+  // 流媒体单层 DV 常见形态，按 Profile 8 合成 dvcC 保留 DV；
+  // 兼容层按 Colour transfer 推（PQ=8.1 / HLG=8.4 / 其余 8.2）。
+  if (info.isHevc && info.dvProfile == 0 && _hasRpu(first.$1)) {
+    info.dvProfile = 8;
+    info.dvCompat = switch (info.video.colourTransfer) {
+      16 => 1,
+      18 => 4,
+      _ => 2,
+    };
+    final fps = info.frameDurSec > 0 ? 1 / info.frameDurSec : 24;
+    info.dvLevel = info.video.height >= 2000
+        ? (fps <= 24 ? 6 : fps <= 30 ? 7 : fps <= 48 ? 8 : 9)
+        : 5;
+    info.dvConfig = Uint8List.fromList([
+      1, 0,
+      (8 << 1) | (info.dvLevel >> 5),
+      ((info.dvLevel & 31) << 3) | (1 << 2) | 1, // rpu=1 el=0 bl=1
+      info.dvCompat << 4,
+    ]);
+    _log('码流带杜比视界 RPU 无 dvcC，合成 Profile 8.${info.dvCompat} 配置');
+  }
   await _finalizeAudioConfig(reader, info, segs, first.$2);
   session.initBytes = _buildInit(info, segs.last.endSec - info.baseSec);
-  session.playlist = _mkvPlaylist(segs);
+  session.mediaPlaylist = _mkvPlaylist(segs);
+  session.playlist = info.keepDolbyVision
+      ? _mkvMasterPlaylist(info, reader.length,
+          segs.last.endSec - info.baseSec)
+      : session.mediaPlaylist;
   // 预生成第 0 段进缓存，首播少一次解析。
   final seg0 = _buildMediaSegment(info, 1, first.$1, first.$2);
   session._segCache[0] = seg0;
   session._segCacheBytes = seg0.length;
-  _log('MKV 就绪：${info.isHevc ? 'HEVC' : 'H264'} '
+  _log('MKV 就绪：${info.keepDolbyVision ? '杜比视界 Profile ${info.dvProfile} ' : ''}'
+      '${info.isHevc ? 'HEVC' : 'H264'} '
       '${info.video.width}x${info.video.height}，'
       '音频 ${info.audio?.codec ?? '无'}，${segs.length} 段，'
       '时长约 ${(segs.last.endSec - info.baseSec).toStringAsFixed(1)} 秒');
@@ -1003,6 +1045,26 @@ List<_MkvTrack> _parseTracks(Uint8List buf) {
           t.language = _bufString(buf, cbody, csize);
         case 0x56AA:
           t.codecDelayNs = _bufUint(buf, cbody, csize);
+        case 0x41E4: // BlockAdditionMapping（杜比视界 dvcC 在这里）
+          String? addName;
+          Uint8List? addExtra;
+          _eachChild(buf, cbody, cbody + csize, (aid, abody, asize) {
+            if (asize < 0) return;
+            if (aid == 0x41A4) {
+              addName = _bufString(buf, abody, asize);
+            } else if (aid == 0x41ED) {
+              addExtra = Uint8List.fromList(
+                  Uint8List.sublistView(buf, abody, abody + asize));
+            }
+          });
+          if (addExtra != null &&
+              addExtra!.length >= 5 &&
+              (addName == null ||
+                  addName!.toLowerCase().contains('dvc') ||
+                  addName!.toLowerCase().contains('dovi') ||
+                  addName!.toLowerCase().contains('dolby'))) {
+            t.dvConfig = addExtra;
+          }
         case 0xE0: // Video
           _eachChild(buf, cbody, cbody + csize, (vid, vbody, vsize) {
             if (vsize < 0) return;
@@ -1010,6 +1072,14 @@ List<_MkvTrack> _parseTracks(Uint8List buf) {
             if (vid == 0xBA) t.height = _bufUint(buf, vbody, vsize);
             if (vid == 0x54B0) t.displayWidth = _bufUint(buf, vbody, vsize);
             if (vid == 0x54BA) t.displayHeight = _bufUint(buf, vbody, vsize);
+            if (vid == 0x55B0) {
+              // Colour
+              _eachChild(buf, vbody, vbody + vsize, (cid2, cbody2, csize2) {
+                if (csize2 >= 0 && cid2 == 0x55BA) {
+                  t.colourTransfer = _bufUint(buf, cbody2, csize2);
+                }
+              });
+            }
           });
         case 0xE1: // Audio
           _eachChild(buf, cbody, cbody + csize, (aid, abody, asize) {
@@ -1094,8 +1164,15 @@ void _selectTracks(_MkvInfo info, List<_MkvTrack> tracks) {
     throw Exception(
         'MKV 视频编码为 ${_friendlyVideoCodec(shown.codec)}，iOS 无法硬解，无法播放');
   }
-  final video = compatible.firstWhere((t) => t.flagDefault,
-      orElse: () => compatible.first);
+  // 双层杜比视界（P7）有 BL+EL 两条 HEVC 轨：选分辨率大的
+  // 基础层，EL 轨不选（AVPlayer 不支持双层，EL 丢弃）。
+  final hevcTracks =
+      compatible.where((t) => t.codec == 'V_MPEGH/ISO/HEVC').toList();
+  final video = hevcTracks.length > 1
+      ? hevcTracks.reduce((a, b) =>
+          (a.width * a.height) >= (b.width * b.height) ? a : b)
+      : compatible.firstWhere((t) => t.flagDefault,
+          orElse: () => compatible.first);
   if (video.compressed) {
     throw Exception('MKV 视频轨使用了内容压缩（zlib），暂不支持播放');
   }
@@ -1129,6 +1206,26 @@ void _selectTracks(_MkvInfo info, List<_MkvTrack> tracks) {
     }
     info.nalLengthSize =
         info.videoConfig.length > 25 ? (info.videoConfig[25] & 3) + 1 : 4;
+  }
+
+  // 杜比视界配置：dvcC 记录解析 profile/level/兼容层
+  final dvCfg = video.dvConfig ??
+      tracks
+          .where((t) => t.type == 1 && t.dvConfig != null)
+          .map((t) => t.dvConfig)
+          .firstOrNull;
+  if (info.isHevc && dvCfg != null && dvCfg.length >= 5) {
+    info.dvProfile = dvCfg[2] >> 1;
+    info.dvLevel = ((dvCfg[2] & 1) << 5) | (dvCfg[3] >> 3);
+    info.dvCompat = dvCfg[4] >> 4;
+    if (info.dvProfile == 5 || info.dvProfile == 8) {
+      info.dvConfig = dvCfg;
+    } else {
+      // P7 双层等 AVPlayer 不支持：剥 RPU/EL，按 HDR10 基础层播
+      info.stripRpu = true;
+      _log('杜比视界 Profile ${info.dvProfile} 双层 iOS 不支持，'
+          '按 HDR10 基础层播放（杜比视界不保留）');
+    }
   }
 
   final audios =
@@ -1334,6 +1431,68 @@ String _mkvPlaylist(List<_SegInfo> segs) {
   return b.toString();
 }
 
+/// 杜比视界 master 清单：AVPlayer 靠 CODECS=dvh1.pp.ll +
+/// VIDEO-RANGE 信令点亮 DV，只给 media 清单可能按 SDR 播。
+String _mkvMasterPlaylist(_MkvInfo info, int fileBytes, double durSec) {
+  final pp = info.dvProfile.toString().padLeft(2, '0');
+  final ll = info.dvLevel.toString().padLeft(2, '0');
+  final audioCodec = switch (info.audio?.codec) {
+    'A_AAC' => 'mp4a.40.2',
+    'A_AC3' => 'ac-3',
+    'A_EAC3' => 'ec-3',
+    _ => '',
+  };
+  final range = switch (info.dvCompat) {
+    4 => 'HLG',
+    2 => 'SDR',
+    _ => 'PQ',
+  };
+  final bw = durSec > 0 ? (fileBytes * 8 / durSec).round() : 20000000;
+  final fps = info.frameDurSec > 0 ? 1 / info.frameDurSec : 24;
+  return '#EXTM3U\n'
+      '#EXT-X-VERSION:7\n'
+      '#EXT-X-INDEPENDENT-SEGMENTS\n'
+      '#EXT-X-STREAM-INF:BANDWIDTH=$bw,'
+      'CODECS="dvh1.$pp.$ll${audioCodec.isEmpty ? '' : ',$audioCodec'}",'
+      'RESOLUTION=${info.video.width}x${info.video.height},'
+      'FRAME-RATE=${fps.toStringAsFixed(3)},VIDEO-RANGE=$range\n'
+      'media.m3u8\n';
+}
+
+/// 首段 sample 里是否有杜比视界 RPU（HEVC NAL type 62）。
+bool _hasRpu(List<_Sample> samples) {
+  for (final sample in samples.take(30)) {
+    final d = sample.data;
+    var pos = 0;
+    while (pos + 4 < d.length) {
+      final len = (d[pos] << 24) | (d[pos + 1] << 16) | (d[pos + 2] << 8) | d[pos + 3];
+      if (len <= 0 || pos + 4 + len > d.length) break;
+      if (((d[pos + 4] >> 1) & 0x3F) == 62) return true;
+      pos += 4 + len;
+    }
+  }
+  return false;
+}
+
+/// 剥杜比视界 RPU（NAL 62）与增强层（layer_id!=0）NAL，
+/// P7 双层降 HDR10 基础层时用，其余 NAL 原样保留。
+Uint8List _stripDvNals(Uint8List data) {
+  final out = BytesBuilder(copy: false);
+  var pos = 0;
+  while (pos + 4 <= data.length) {
+    final len =
+        (data[pos] << 24) | (data[pos + 1] << 16) | (data[pos + 2] << 8) | data[pos + 3];
+    if (len <= 0 || pos + 4 + len > data.length) return data;
+    final nalType = (data[pos + 4] >> 1) & 0x3F;
+    final layerId = len >= 2 ? ((data[pos + 4] & 1) << 5) | (data[pos + 5] >> 3) : 0;
+    if (nalType != 62 && layerId == 0) {
+      out.add(Uint8List.sublistView(data, pos, pos + 4 + len));
+    }
+    pos += 4 + len;
+  }
+  return out.length == 0 ? data : out.toBytes();
+}
+
 // ---------------------------------------------------------------------------
 // MKV 段内 sample 收集
 // ---------------------------------------------------------------------------
@@ -1496,6 +1655,9 @@ void _parseBlock(Uint8List buf, int start, int end, double clusterTsSec,
     if (isVideo && info.nalLengthSize != 4) {
       data = _convertNalLength(data, info.nalLengthSize);
     }
+    if (isVideo && info.stripRpu) {
+      data = _stripDvNals(data);
+    }
     final sample = _Sample(pts + i * frameDur, keyframe, data);
     if (isVideo) {
       video.add(sample);
@@ -1649,7 +1811,9 @@ Uint8List _buildInit(_MkvInfo info, double durationSec) {
     Uint8List.fromList('isom'.codeUnits),
     _u32(0x200),
     Uint8List.fromList(
-        'isomiso6${info.isHevc ? 'hvc1' : 'avc1'}mp41'.codeUnits),
+        ('isomiso6${info.isHevc ? 'hvc1' : 'avc1'}mp41'
+                '${info.keepDolbyVision ? 'dby1' : ''}')
+            .codeUnits),
   ]);
   final mvhd = _fullBox('mvhd', 0, 0, [
     _u32(0), _u32(0), _u32(1000), _u32((durationSec * 1000).round()),
@@ -1703,7 +1867,12 @@ Uint8List _buildInit(_MkvInfo info, double durationSec) {
     return _box('trak', [tkhd, mdia]);
   }
 
-  final videoEntry = _box(info.isHevc ? 'hvc1' : 'avc1', [
+  // Profile 5 无 HDR10 兼容层必须 dvh1；Profile 8 用 hvc1+dvcC，
+  // 非 DV 设备还能按 HDR10/HLG/SDR 基础层播。
+  final videoEntryType = !info.isHevc
+      ? 'avc1'
+      : (info.keepDolbyVision && info.dvProfile == 5 ? 'dvh1' : 'hvc1');
+  final videoEntry = _box(videoEntryType, [
     Uint8List(6), _u16(1), // reserved + data_reference_index
     Uint8List(16),
     _u16(info.video.width), _u16(info.video.height),
@@ -1712,6 +1881,15 @@ Uint8List _buildInit(_MkvInfo info, double durationSec) {
     Uint8List(32), // compressorname
     _u16(0x18), _u16(0xFFFF), // depth + pre_defined
     _box(info.isHevc ? 'hvcC' : 'avcC', [info.videoConfig]),
+    if (info.keepDolbyVision) _box('dvcC', [info.dvConfig!]),
+    if (info.keepDolbyVision && info.dvProfile == 8)
+      _box('colr', [
+        Uint8List.fromList('nclx'.codeUnits),
+        _u16(info.dvCompat == 2 ? 1 : 9),
+        _u16(switch (info.dvCompat) { 4 => 18, 2 => 13, _ => 16 }),
+        _u16(info.dvCompat == 2 ? 1 : 9),
+        Uint8List.fromList([0]),
+      ]),
   ]);
   final vmhd = _fullBox('vmhd', 0, 1, [_u16(0), _u16(0), _u16(0), _u16(0)]);
   final traks = <Uint8List>[

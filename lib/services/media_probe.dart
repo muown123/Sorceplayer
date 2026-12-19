@@ -21,6 +21,33 @@ class MediaProbe {
   String audioCodec = '';
   String profile = '';
   String range = '';
+  int dvProfile = 0; // 杜比视界 Profile（5/7/8…），0=无/未知
+  int dvLevel = 0;
+  int dvCompat = -1; // bl_signal_compatibility_id：0 无兼容 1 HDR10 2 SDR 4 HLG
+
+  bool get isDolbyVision => dvProfile > 0 || videoCodec == '杜比视界';
+
+  /// 杜比视界显示名：Profile 8 按兼容层细分为 8.1/8.2/8.4。
+  String get dvLabel {
+    if (!isDolbyVision) return '';
+    final prof = dvProfile == 8
+        ? switch (dvCompat) { 1 => '8.1', 2 => '8.2', 4 => '8.4', _ => '8' }
+        : '$dvProfile';
+    final compat = switch (dvCompat) {
+      1 => 'HDR10 兼容',
+      2 => 'SDR 兼容',
+      4 => 'HLG 兼容',
+      _ => '',
+    };
+    return [
+      '杜比视界',
+      if (dvProfile > 0) 'Profile $prof',
+      if (compat.isNotEmpty) compat,
+      // AVPlayer 只认单层 P5/P8；P7 双层（蓝光原盘）明确标注，
+      // 免得用户以为能点亮杜比视界。
+      if (dvProfile == 7) '双层，iOS 不支持杜比视界、按 HDR10 播放',
+    ].join(' · ');
+  }
 
   bool get hasVideo => width > 0 || videoCodec.isNotEmpty;
 }
@@ -103,6 +130,13 @@ class MediaProbeService {
                 RegExp(r'(?:^|,)BANDWIDTH=(\d+)').firstMatch(l)?.group(1) ??
                     '') ??
             0;
+        // CODECS="dvh1.08.06,..."：杜比视界 Profile/Level
+        final dv = RegExp(r'dv[he]1\.(\d+)\.(\d+)').firstMatch(l);
+        if (dv != null && probe.dvProfile == 0) {
+          probe.dvProfile = int.tryParse(dv.group(1)!) ?? 0;
+          probe.dvLevel = int.tryParse(dv.group(2)!) ?? 0;
+          if (probe.videoCodec.isEmpty) probe.videoCodec = '杜比视界';
+        }
         for (var j = i + 1; j < lines.length; j++) {
           final u = lines[j].trim();
           if (u.isEmpty || u.startsWith('#')) continue;
@@ -336,6 +370,17 @@ class MediaProbeService {
           _ => 'Profile $profileIdc',
         };
         if (profileIdc == 2) p.bitDepth = 10;
+      } else if ((type == 'dvcC' || type == 'dvvC') && o + 13 <= boxEnd) {
+        // DOVIDecoderConfigurationRecord：profile 7bit + level 6bit +
+        // rpu/el/bl present + bl_signal_compatibility_id 4bit
+        final d = o + 8;
+        p.dvProfile = b[d + 2] >> 1;
+        p.dvLevel = ((b[d + 2] & 1) << 5) | (b[d + 3] >> 3);
+        p.dvCompat = b[d + 4] >> 4;
+        if (p.videoCodec.isEmpty || p.videoCodec == 'HEVC') {
+          p.videoCodec = '杜比视界';
+        }
+        p.bitDepth = 10;
       } else if (type == 'colr' && o + 12 <= boxEnd) {
         final kind = String.fromCharCodes(b.sublist(o + 8, o + 12));
         if ((kind == 'nclc' || kind == 'nclx') && o + 18 <= boxEnd) {
