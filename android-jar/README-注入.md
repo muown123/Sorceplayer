@@ -1,8 +1,21 @@
 # Jar 爬虫源 Android 原生 — workflow 注入说明
 
 仅 Android。iOS/Windows 无 JVM/ART，Dart 侧不要调用本通道
-（继续走 jar_hint 提示）。本目录文件需随上传进仓库（路径按仓库实际
-位置调整下面 `SRC`，下例假设仓库根下 `android-jar/`）。
+（继续走 jar_hint 提示）。本目录文件需随上传进仓库（假设仓库根下
+`android-jar/`，脚本会自动定位并校验，找不到当场 fail）。
+
+> **build39 编译失败修复（2026-12-19）**：① `Unresolved catvod/Path`
+> ——桩类包名本身正确（`com.github.catvod.utils`），是注入时 stubs
+> 没拷进 `android/app/src/main/kotlin/com/github/catvod/...`；旧脚本
+> 用 rglob 静默遍历，stubs 路径不对时一个都不拷也不报错。现脚本改
+> 显式 7 文件清单 + 拷贝后验包声明 + 缺失当场 fail，MainActivity
+> 包名不同时补 import。② `JarSpiderPlugin.kt:254` 类型不匹配
+> ——`arrayOf(context, ext)` 推断 `Array<Any>` 与声明 `Array<Any?>`
+> 因 Array 不变性不匹配，已显式写 `arrayOf<Any?>(...)` /
+> `arrayOf<Class<*>>(...)`。**重新打包前必须重传
+> `android-jar/JarSpiderPlugin.kt`，并按新脚本改仓库 build.yml 的
+> Jar 注入 step（整段替换），确认 stubs 在仓库里是
+> `android-jar/stubs/com/github/catvod/...` 没被拍平。**
 
 ## 文件清单
 
@@ -26,54 +39,105 @@ okhttp/gson/jsoup 是给 spider jar 运行时直接引用的（见下）。
 - name: Jar 爬虫 Android 注入
   run: |
     python3 - <<'EOF'
-    import pathlib, shutil
+    import pathlib, re, shutil, sys
 
-    SRC = pathlib.Path('android-jar')          # 按仓库实际路径改
     KT = pathlib.Path('android/app/src/main/kotlin')
+    if not KT.is_dir():
+        sys.exit(f'找不到 {KT}（注入必须在 flutter create 之后、build 之前，'
+                 '且在 Android job 里）')
 
-    # 1) 拷贝插件与桩类到对应包路径
+    # 1) 定位 android-jar 源目录。build39 失败教训：旧脚本对
+    #    (SRC/'stubs').rglob('*.kt') 静默遍历，stubs 没传到预期路径时
+    #    一个桩类都不拷也不报错，直到编译才 Unresolved catvod/Path。
+    #    现改为：找不到就当场 fail 并列出仓库里实际位置。
+    def has_stubs(d):
+        return (d / 'JarSpiderPlugin.kt').is_file() and \
+            (d / 'stubs/com/github/catvod/utils/Path.kt').is_file()
+
+    SRC = next((d for d in [pathlib.Path('android-jar')] if has_stubs(d)), None)
+    if SRC is None:
+        found = [f.parent for f in pathlib.Path('.').rglob('JarSpiderPlugin.kt')
+                 if 'android/app' not in str(f)]
+        SRC = next((d for d in found if has_stubs(d)), None)
+        if SRC is None:
+            sys.exit('android-jar 源不完整：需要 JarSpiderPlugin.kt + '
+                     'stubs/com/github/catvod/{crawler,utils}/*.kt 共 7 个 kt；'
+                     f'仓库里 JarSpiderPlugin.kt 实际位置: {found}。'
+                     '检查上传时 stubs 子目录有没有被拍平。')
+    print('android-jar SRC =', SRC)
+
+    # 2) 显式清单拷贝（不 rglob 猜）：插件包名 com.muown.muown_player
+    #    与 applicationId 一致；桩类拷到 com/github/catvod/... 包路径。
     copies = [
         (SRC / 'JarSpiderPlugin.kt',
-         KT / 'com/muown/muown_player/JarSpiderPlugin.kt'),
+         KT / 'com/muown/muown_player/JarSpiderPlugin.kt',
+         'com.muown.muown_player'),
+        (SRC / 'stubs/com/github/catvod/crawler/Spider.kt',
+         KT / 'com/github/catvod/crawler/Spider.kt',
+         'com.github.catvod.crawler'),
+        (SRC / 'stubs/com/github/catvod/crawler/SpiderDebug.kt',
+         KT / 'com/github/catvod/crawler/SpiderDebug.kt',
+         'com.github.catvod.crawler'),
+        (SRC / 'stubs/com/github/catvod/utils/OkHttp.kt',
+         KT / 'com/github/catvod/utils/OkHttp.kt',
+         'com.github.catvod.utils'),
+        (SRC / 'stubs/com/github/catvod/utils/Json.kt',
+         KT / 'com/github/catvod/utils/Json.kt',
+         'com.github.catvod.utils'),
+        (SRC / 'stubs/com/github/catvod/utils/Util.kt',
+         KT / 'com/github/catvod/utils/Util.kt',
+         'com.github.catvod.utils'),
+        (SRC / 'stubs/com/github/catvod/utils/Path.kt',
+         KT / 'com/github/catvod/utils/Path.kt',
+         'com.github.catvod.utils'),
     ]
-    for src in (SRC / 'stubs').rglob('*.kt'):
-        copies.append((src, KT / src.relative_to(SRC / 'stubs')))
-    for src, dst in copies:
+    for src, dst, pkg in copies:
+        if not src.is_file():
+            sys.exit(f'缺源文件: {src}')
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
+        # 拷完当场验：文件在、包声明对（防拍平/拷错位再次静默）
+        text = dst.read_text()
+        if not re.search(rf'^package {re.escape(pkg)}\s*$', text, re.M):
+            sys.exit(f'{dst} 包声明不是 {pkg}，人工检查')
+        print('copied', src, '->', dst)
 
-    # 2) MainActivity 注册插件（不动父类，PiP/后台音乐的
-    #    FlutterFragmentActivity / AudioServiceFragmentActivity 保持原样）
-    for kt in KT.rglob('MainActivity.kt'):
+    # 3) MainActivity 注册插件（不动父类，PiP/后台音乐的
+    #    FlutterFragmentActivity / AudioServiceFragmentActivity 保持原样）。
+    #    MainActivity 包名与插件包名不同时补 import，否则同样 Unresolved。
+    mains = list(KT.rglob('MainActivity.kt'))
+    if not mains:
+        sys.exit(f'{KT} 下找不到 MainActivity.kt')
+    for kt in mains:
         s = kt.read_text()
-        if 'JarSpiderPlugin' in s:
-            continue
+        pkg_m = re.search(r'^package ([\w.]+)', s, re.M)
+        main_pkg = pkg_m.group(1) if pkg_m else ''
+        imports = []
         if 'import io.flutter.embedding.engine.FlutterEngine' not in s:
-            lines = s.splitlines(True)
-            for i, line in enumerate(lines):
-                if line.startswith('package '):
-                    lines.insert(i + 1, '\nimport io.flutter.embedding.engine.FlutterEngine\n')
-                    break
-            s = ''.join(lines)
-        # 在类体最后一个 } 前插入 configureFlutterEngine
-        override = (
-            '\n    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {\n'
-            '        super.configureFlutterEngine(flutterEngine)\n'
-            '        JarSpiderPlugin.register(flutterEngine)\n'
-            '    }\n'
-        )
-        s = s.rstrip()
-        if s.endswith('}'):
-            # 已有类体：插在最后一个 } 前
-            s = s[:s.rfind('}')] + override + '}\n'
-        elif s.endswith('()'):
-            # flutter create 默认无类体：class MainActivity : XxxActivity()
-            s = s + ' {' + override + '}\n'
-        else:
-            raise SystemExit('MainActivity 结构异常，人工检查: ' + str(kt))
+            imports.append('import io.flutter.embedding.engine.FlutterEngine')
+        if main_pkg != 'com.muown.muown_player' and \
+                'import com.muown.muown_player.JarSpiderPlugin' not in s:
+            imports.append('import com.muown.muown_player.JarSpiderPlugin')
+        if imports and pkg_m:
+            s = s[:pkg_m.end()] + '\n\n' + '\n'.join(imports) + s[pkg_m.end():]
+        if 'JarSpiderPlugin.register' not in s:
+            override = (
+                '\n    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {\n'
+                '        super.configureFlutterEngine(flutterEngine)\n'
+                '        JarSpiderPlugin.register(flutterEngine)\n'
+                '    }\n'
+            )
+            s = s.rstrip()
+            if s.endswith('}'):
+                s = s[:s.rfind('}')] + override + '}\n'
+            elif s.endswith('()'):
+                s = s + ' {' + override + '}\n'
+            else:
+                sys.exit('MainActivity 结构异常，人工检查: ' + str(kt))
         kt.write_text(s)
+        print('MainActivity patched:', kt, 'package =', main_pkg)
 
-    # 3) build.gradle(.kts) 加 spider 运行时常用依赖（幂等）
+    # 4) build.gradle(.kts) 加 spider 运行时常用依赖（幂等）
     deps = [
         'com.squareup.okhttp3:okhttp:4.12.0',
         'com.google.code.gson:gson:2.11.0',
@@ -97,7 +161,7 @@ okhttp/gson/jsoup 是给 spider jar 运行时直接引用的（见下）。
                 s += '\ndependencies {\n' + block + '}\n'
             gradle.write_text(s)
 
-    # 4) proguard keep（仅 release 开 minify 时生效；不开也无害）
+    # 5) proguard keep（仅 release 开 minify 时生效；不开也无害）
     rules = pathlib.Path('android/app/proguard-rules.pro')
     keep = (
         '\n# Jar 爬虫：桩类只被外部 jar 在运行时引用，R8 会误判无用而删/改名\n'
@@ -111,10 +175,11 @@ okhttp/gson/jsoup 是给 spider jar 运行时直接引用的（见下）。
     old = rules.read_text() if rules.exists() else ''
     if 'com.github.catvod' not in old:
         rules.write_text(old + keep)
+    print('Jar 注入完成')
     EOF
 ```
 
-注意第 4 步：若 release 开了 `minifyEnabled = true`，还要确认
+注意第 4 步5 步：若 release 开了 `minifyEnabled = true`，还要确认
 build.gradle 的 release buildType 引用了 proguard-rules.pro
 （Flutter 模板默认 `proguardFiles(getDefaultProguardFile(...), "proguard-rules.pro")`
 在开启 minify 的模板里有；没开 minify 时 keep 规则不生效也无需生效）。

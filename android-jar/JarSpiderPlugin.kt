@@ -251,10 +251,15 @@ class JarSpiderPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         val context = appContext
             ?: throw SpiderException("NO_CONTEXT", "插件尚未 attach 到 FlutterEngine")
         Path.init(context)
+        // 显式写死元素类型：Array 不变性下 arrayOf(context, ext) 推断为
+        // Array<Any>、arrayOf(Context::class.java, ...) 推断为
+        // Array<Class<out Any>>，与声明的 Array<Any?> / Array<Class<*>>
+        // 不匹配，build39 在此行报类型不匹配。
         val candidates: List<Pair<Array<Class<*>>, Array<Any?>>> = listOf(
-            arrayOf(Context::class.java, String::class.java) to arrayOf(context, ext),
-            arrayOf(Context::class.java) to arrayOf(context),
-            arrayOf(String::class.java) to arrayOf(ext)
+            arrayOf<Class<*>>(Context::class.java, String::class.java) to
+                arrayOf<Any?>(context, ext),
+            arrayOf<Class<*>>(Context::class.java) to arrayOf<Any?>(context),
+            arrayOf<Class<*>>(String::class.java) to arrayOf<Any?>(ext)
         )
         for ((types, values) in candidates) {
             val method = findMethod(instance.javaClass, "init", types) ?: continue
