@@ -131,9 +131,49 @@ def load_spider(name, code, ext=""):
     here = os.path.dirname(os.path.abspath(__file__))
     if here not in sys.path:
         sys.path.insert(0, here)
-    mod = types.ModuleType("sorce_user_spider")
-    mod.__file__ = os.path.join(here, "user_spider.py")
-    exec(compile(code, "user_spider.py", "exec"), mod.__dict__)
+    # 源源码落盘到可写数据目录再按文件加载：不少 py 源在模块顶层
+    # 或 init 里用 __file__ 拼相对路径（读同目录配置/缓存），
+    # exec(compile(...), mod.__dict__) 在真机上出现过
+    # NameError: name '__file__' is not defined（夜色短剧现场），
+    # 且 bundle 内路径只读。用 importlib 按文件加载会完整注入
+    # __file__/__name__/__package__/__loader__/__spec__/__cached__。
+    work = os.getcwd()
+    if work not in sys.path:
+        sys.path.insert(0, work)
+    path = os.path.join(work, "user_spider.py")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(code)
+    except Exception:
+        # 落盘失败退回内存 exec，但 globals 必须手动补齐
+        path = os.path.join(here, "user_spider.py")
+    spec = importlib.util.spec_from_file_location("sorce_user_spider", path)
+    if spec is not None and spec.loader is not None \
+            and os.path.exists(path):
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["sorce_user_spider"] = mod
+        spec.loader.exec_module(mod)
+    else:
+        mod = types.ModuleType("sorce_user_spider")
+        mod.__dict__.update({
+            "__name__": "sorce_user_spider",
+            "__file__": path,
+            "__package__": "",
+            "__loader__": None,
+            "__spec__": None,
+            "__cached__": path + "c",
+            "__builtins__": __builtins__,
+        })
+        sys.modules["sorce_user_spider"] = mod
+        exec(compile(code, path, "exec"), mod.__dict__)
+    # 兜底：部分源（尤其混淆源）自己 exec(decoded) 时用的是全新
+    # globals，__file__ 只能从 builtins 找到。注入后嵌套 exec
+    # 也不会再报 __file__ not defined。
+    try:
+        import builtins
+        builtins.__file__ = path
+    except Exception:
+        pass
     cls = getattr(mod, "Spider", None)
     if cls is None:
         raise ValueError("py 源里没有 Spider 类")
