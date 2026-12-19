@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -17,6 +18,7 @@ import 'audiobook_page.dart';
 import 'deep_link_page.dart';
 import 'detail_page.dart';
 import 'discover_edit_page.dart';
+import 'emby_page.dart';
 import 'home_page.dart';
 import 'library_pages.dart';
 import 'live_page.dart';
@@ -26,9 +28,12 @@ import 'plugin_page.dart';
 import 'player_page.dart';
 import 'search_page.dart';
 import 'settings_page.dart';
+import 'site_page.dart';
 
-/// 主框架（仿映匣）：底部悬浮胶囊五栏
-/// 现在观看 / 发现 / 点播源 / 全局搜索 / 更多。
+/// 主框架：底部悬浮毛玻璃胶囊五栏
+/// 首页（左上选源+轮播+分类+分区编排，融合 Rex 首页）/ 点播源 /
+/// 资源库（Emby/Jellyfin 独立分类，不进点播源）/ 搜索 / 更多。
+/// 原「现在观看」「发现」已并入首页（继续观看是首页分区之一）。
 class ShellPage extends StatefulWidget {
   const ShellPage({super.key});
 
@@ -37,7 +42,7 @@ class ShellPage extends StatefulWidget {
 }
 
 class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
-  int _index = 2; // 默认点播源，保持老习惯
+  int _index = 0; // 默认首页
 
   @override
   void initState() {
@@ -63,25 +68,32 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   bool _barCollapsed = false; // 滑动时收起底栏（仿映匣）
 
   static const _tabs = [
-    (Icons.play_circle_fill, '现在观看'),
-    (Icons.explore, '发现'),
+    (Icons.home_rounded, '首页'),
     (Icons.grid_view_rounded, '点播源'),
-    (Icons.search, '全局搜索'),
+    (Icons.dns_rounded, '资源库'),
+    (Icons.search, '搜索'),
     (Icons.more_horiz, '更多'),
   ];
 
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    // 毛玻璃底栏配色：半透明底 + 细亮边，深浅色各一套。
+    // 毛玻璃底栏（加强版）：blur 30 + 底色不透明度约七成 +
+    // 更亮的描边 + 外阴影，透得出底下海报又不糊字。
+    // 文字/图标加深：深色主题用近纯白（未选中也不发灰），
+    // 浅色主题用近纯黑，未选中 alpha 0.72 而非原来的 0.45。
     final glassColor =
-        dark ? const Color(0x8C1C1C1F) : const Color(0x8CFFFFFF);
-    final glassBorder =
-        dark ? Colors.white.withValues(alpha: 0.14) : Colors.white.withValues(alpha: 0.65);
-    final selectedPill =
-        dark ? Colors.white.withValues(alpha: 0.14) : Colors.black.withValues(alpha: 0.07);
-    final fg = dark ? Colors.white : const Color(0xFF1C1C1F);
-    final fgDim = dark ? Colors.white60 : Colors.black45;
+        dark ? const Color(0xB31C1C1F) : const Color(0xBFFFFFFF);
+    final glassBorder = dark
+        ? Colors.white.withValues(alpha: 0.28)
+        : Colors.white.withValues(alpha: 0.9);
+    final selectedPill = dark
+        ? Colors.white.withValues(alpha: 0.22)
+        : Colors.black.withValues(alpha: 0.12);
+    final fg = dark ? Colors.white : const Color(0xFF111114);
+    final fgDim = dark
+        ? Colors.white.withValues(alpha: 0.82)
+        : Colors.black.withValues(alpha: 0.72);
     return Scaffold(
       // 内容延伸到底栏下方，毛玻璃才有东西可透。
       extendBody: true,
@@ -109,9 +121,9 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
               child: IndexedStack(
         index: _index,
         children: [
-          const _NowWatchingPage(),
-          const _DiscoverPage(),
+          _HomePage(active: _index == 0),
           const HomePage(),
+          EmbyPage(active: _index == 2),
           const SearchPage(),
           _MorePage(
             key: ValueKey(_moreTick),
@@ -141,14 +153,14 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                     onTap: () => setState(() => _barCollapsed = false),
                     child: ClipOval(
                       child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                        filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
                         child: Container(
                           width: 50,
                           height: 50,
                           decoration: BoxDecoration(
                             color: glassColor,
                             shape: BoxShape.circle,
-                            border: Border.all(color: glassBorder),
+                            border: Border.all(color: glassBorder, width: 1),
                           ),
                           child: Icon(Icons.grid_view_rounded,
                               size: 22, color: fg),
@@ -169,17 +181,28 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                         ? (MediaQuery.sizeOf(context).width - 640) / 2
                         : 20,
                     24),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(32),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black
+                          .withValues(alpha: dark ? 0.45 : 0.18),
+                      blurRadius: 24,
+                      offset: const Offset(0, 8),
+                    ),
+                  ],
+                ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(32),
                   child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                    filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 5, vertical: 5),
                       decoration: BoxDecoration(
                         color: glassColor,
                         borderRadius: BorderRadius.circular(32),
-                        border: Border.all(color: glassBorder),
+                        border: Border.all(color: glassBorder, width: 1),
                       ),
                       child: Row(
                         children: [
@@ -205,12 +228,15 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       Icon(_tabs[i].$1,
-                                          size: 23,
+                                          size: 24,
                                           color: _index == i ? fg : fgDim),
                                       const SizedBox(height: 1),
                                       Text(_tabs[i].$2,
                                           style: TextStyle(
-                                              fontSize: 10.5,
+                                              fontSize: 11,
+                                              fontWeight: _index == i
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w600,
                                               color:
                                                   _index == i ? fg : fgDim)),
                                     ],
@@ -246,7 +272,7 @@ Widget _poster(BuildContext context, String pic,
         child: pic.isEmpty
             ? placeholder
             : headers.isNotEmpty
-                // 部分源封面要 Referer/UA（发现页站点分区），
+                // 部分源封面要 Referer/UA（首页站点分区），
                 // 走带头磁盘缓存；无头封面保持原 Image.network 路径。
                 ? CoverImage(
                     url: pic,
@@ -310,7 +336,12 @@ void _resume(BuildContext context, WatchHistory h) {
     context,
     MaterialPageRoute(
       builder: (_) => PlayerPage(
-          title: h.title, episode: h.episode, url: h.url, pic: h.pic),
+          title: h.title,
+          episode: h.episode,
+          url: h.url,
+          pic: h.pic,
+          sourceName: h.sourceName,
+          historyKind: h.kind),
     ),
   );
 }
@@ -336,7 +367,12 @@ Future<void> _openFav(BuildContext context, FavEntry f) async {
     case 'live':
       final url = '${e?['url'] ?? e?['itemId'] ?? ''}';
       if (url.isNotEmpty) {
-        page = PlayerPage(title: f.title, url: url, record: false);
+        page = PlayerPage(
+            title: f.title,
+            url: url,
+            record: false,
+            sourceName: f.sourceName,
+            historyKind: 'live');
       }
     case 'music':
       if (e != null && e['plugin'] is Map && e['track'] is Map) {
@@ -372,102 +408,23 @@ Future<void> _openFav(BuildContext context, FavEntry f) async {
         const SnackBar(content: Text('这条收藏信息不完整，无法打开')));
     return;
   }
+  if (f.kind == 'live') {
+    final url = '${e?['url'] ?? e?['itemId'] ?? ''}';
+    if (url.isNotEmpty) {
+      await Store.upsertHistory(WatchHistory(
+        title: f.title,
+        url: url,
+        updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        kind: 'live',
+        sourceName: f.sourceName,
+      ));
+    }
+  }
+  if (!context.mounted) return;
   await Navigator.push(context, MaterialPageRoute(builder: (_) => page!));
 }
 
-/// 现在观看：继续观看网格。
-class _NowWatchingPage extends StatefulWidget {
-  const _NowWatchingPage();
-
-  @override
-  State<_NowWatchingPage> createState() => _NowWatchingPageState();
-}
-
-class _NowWatchingPageState extends State<_NowWatchingPage> {
-  List<WatchHistory> _history = [];
-  bool _loading = true;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    final h = await Store.loadHistory();
-    if (mounted) {
-      setState(() {
-        _history = h;
-        _loading = false;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('现在观看')),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _history.isEmpty
-              ? Center(
-                  child: Text('还没有观看记录\n去点播源找一部开始看吧',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurfaceVariant)))
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: GridView.builder(
-                    // 底部留白：底栏高+边距，滑到底最后一行不被遮。
-                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 112),
-                    gridDelegate:
-                        SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: posterColumns(context),
-                      mainAxisSpacing: 16,
-                      crossAxisSpacing: 12,
-                      childAspectRatio: 0.5,
-                    ),
-                    itemCount: _history.length,
-                    itemBuilder: (ctx, i) {
-                      final h = _history[i];
-                      return GestureDetector(
-                        onTap: () => _resume(context, h),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                                child: _poster(context, h.pic,
-                                    progress: h.progress)),
-                            const SizedBox(height: 6),
-                            Text(h.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontSize: 15, fontWeight: FontWeight.w600)),
-                            Text(
-                                h.episode.isEmpty
-                                    ? '继续观看'
-                                    : '${h.episode} · 继续观看',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 12,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant)),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-                ),
-    );
-  }
-}
-
-/// 发现页条目：各数据源统一成一种卡片数据，四种样式共用渲染。
+/// 首页条目：各数据源统一成一种卡片数据，四种样式共用渲染。
 class _DiscoverItem {
   final String title;
   final String subtitle;
@@ -492,17 +449,22 @@ class _DiscoverItem {
   });
 }
 
-/// 发现：按分区编排渲染（services/discover_layout.dart），
+/// 首页（融合 Rex 首页 + 截图式首页）：左上角选源胶囊、
+/// 3D 轮播、分类胶囊，其下按分区编排渲染
+/// （services/discover_layout.dart，含继续观看/收藏/待看），
 /// 右上角进编辑页拖动排序/增删/改标题/换样式/显隐。
 /// 空分区、隐藏分区、站点分区拉取失败都不占位、不白屏。
-class _DiscoverPage extends StatefulWidget {
-  const _DiscoverPage();
+class _HomePage extends StatefulWidget {
+  /// 是否当前 tab：IndexedStack 会预建所有页，首页源（可能是
+  /// JS 插件站）只在首页可见时才拉，避免启动即执行插件。
+  final bool active;
+  const _HomePage({this.active = false});
 
   @override
-  State<_DiscoverPage> createState() => _DiscoverPageState();
+  State<_HomePage> createState() => _HomePageState();
 }
 
-class _DiscoverPageState extends State<_DiscoverPage> {
+class _HomePageState extends State<_HomePage> {
   List<DiscoverSection> _sections = [];
   List<WatchHistory> _history = [];
   List<FavEntry> _favs = [];
@@ -514,6 +476,21 @@ class _DiscoverPageState extends State<_DiscoverPage> {
   bool _loaded = false;
   bool _siteLoading = false;
 
+  // ---- 首页源（左上角胶囊切换订阅/站点，截图式首页）----
+  List<Subscription> _subs = [];
+  Subscription? _homeSub;
+  Site? _homeSite;
+  List<Category> _homeCats = [];
+  List<Vod> _homeVods = [];
+  final Map<String, List<Vod>> _catVods = {};
+  String? _homeCatId; // null = 最新（站点首页）
+  bool _homeLoading = false;
+  String? _homeError;
+  bool _homeTried = false;
+  final _carousel = PageController(viewportFraction: 0.58);
+  double _carouselPage = 0;
+  Timer? _carouselTimer;
+
   // 站点分区结果内存缓存 5 分钟：从详情/收藏返回、切 tab 回来
   // 不重复拉站；下拉刷新强制重拉。
   static final _siteCache =
@@ -523,17 +500,56 @@ class _DiscoverPageState extends State<_DiscoverPage> {
   @override
   void initState() {
     super.initState();
+    _carousel.addListener(() {
+      if (_carousel.hasClients) {
+        setState(() => _carouselPage = _carousel.page ?? 0);
+      }
+    });
+    // 轮播自动翻页：只在首页可见时推进，手动滑动后从新页继续。
+    _carouselTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (!widget.active || !_carousel.hasClients) return;
+      final n = _carouselItems.length;
+      if (n < 2) return;
+      final next = ((_carousel.page ?? 0).round() + 1) % n;
+      _carousel.animateToPage(next,
+          duration: const Duration(milliseconds: 450),
+          curve: Curves.easeOutCubic);
+    });
     _load();
+  }
+
+  @override
+  void didUpdateWidget(_HomePage old) {
+    super.didUpdateWidget(old);
+    if (widget.active && !old.active) _ensureHomeLoaded();
+  }
+
+  @override
+  void dispose() {
+    _carouselTimer?.cancel();
+    _carousel.dispose();
+    super.dispose();
+  }
+
+  /// 首页可见才拉首页源；没选过源就不拉，轮播用本地数据兜底。
+  void _ensureHomeLoaded() {
+    if (_homeTried || _homeSite == null) return;
+    _homeTried = true;
+    _loadHomeSource();
   }
 
   Future<void> _load({bool forceSite = false}) async {
     final sections = await DiscoverLayout.load();
+    final subs = await Store.loadSubscriptions();
+    await _restoreHomeSource(subs);
     final h = await Store.loadHistory();
     final f = await Favorites.loadAll();
     final w = await Store.loadWatchlist();
     if (!mounted) return;
     setState(() {
       _sections = sections;
+      _subs = subs.where((e) => e.enabled).toList()
+        ..sort((a, b) => (b.pinned ? 1 : 0).compareTo(a.pinned ? 1 : 0));
       _history = h;
       _favs = f;
       _watchlist = w;
@@ -541,7 +557,309 @@ class _DiscoverPageState extends State<_DiscoverPage> {
       _siteLoading = sections.any((s) =>
           s.visible && s.source == DiscoverSource.siteCategory);
     });
+    if (widget.active) _ensureHomeLoaded();
     await _loadSiteSections(sections, force: forceSite);
+  }
+
+  static const _homeSourceKey = 'home_source_v1';
+
+  /// 恢复上次选的首页源（只恢复选择，不拉数据；拉取等首页可见）。
+  Future<void> _restoreHomeSource(List<Subscription> subs) async {
+    if (_homeSite != null) return;
+    try {
+      final list = await Store.loadJsonList(_homeSourceKey);
+      if (list.isEmpty) return;
+      final m = list.first;
+      final subUrl = '${m['subUrl'] ?? ''}';
+      final siteJson = m['site'];
+      if (siteJson is! Map) return;
+      var site = Site.fromJson(siteJson.cast<String, dynamic>());
+      // 快照大 ext 被剥过：凭订阅缓存找回完整站点。
+      final hit = _matchSite(await TvBox.cachedSites(subUrl), site);
+      if (hit != null) site = hit;
+      _homeSite = site;
+      _homeSub = subs.where((e) => e.url == subUrl).firstOrNull;
+    } catch (_) {}
+  }
+
+  Future<void> _saveHomeSource() async {
+    final site = _homeSite;
+    if (site == null) return;
+    final json = site.toJson();
+    final ext = json['ext'];
+    if (ext is String && ext.length > 2000) json['ext'] = null;
+    try {
+      await Store.saveJsonList(_homeSourceKey, [
+        {
+          'subUrl': _homeSub?.url ?? '',
+          'subName': _homeSub?.name ?? '',
+          'site': json,
+        }
+      ]);
+    } catch (_) {}
+  }
+
+  Future<void> _loadHomeSource({bool force = false}) async {
+    final site = _homeSite;
+    if (site == null || _homeLoading) return;
+    setState(() {
+      _homeLoading = true;
+      _homeError = null;
+    });
+    try {
+      final spider = await spiderForAsync(site);
+      final (cats, vods) = spider != null
+          ? await spider.home().timeout(const Duration(seconds: 25))
+          : await TvBox.home(site).timeout(const Duration(seconds: 25));
+      if (!mounted) return;
+      setState(() {
+        _homeCats = cats;
+        _homeVods = vods;
+        _catVods.clear();
+        _homeCatId = null;
+        _homeLoading = false;
+      });
+      if (_carousel.hasClients) _carousel.jumpToPage(0);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _homeLoading = false;
+        _homeError = '首页源加载失败，点左上角换一个源试试';
+      });
+    }
+  }
+
+  Future<void> _pickCategory(Category? cat) async {
+    if (cat == null) {
+      setState(() => _homeCatId = null);
+      return;
+    }
+    setState(() => _homeCatId = cat.id);
+    if (_catVods.containsKey(cat.id) || _homeSite == null) return;
+    setState(() => _homeLoading = true);
+    try {
+      final site = _homeSite!;
+      final spider = await spiderForAsync(site);
+      final vods = spider != null
+          ? await spider.category(cat.id, 1)
+              .timeout(const Duration(seconds: 25))
+          : await TvBox.category(site, cat.id, 1)
+              .timeout(const Duration(seconds: 25));
+      if (!mounted) return;
+      setState(() {
+        _catVods[cat.id] = vods;
+        _homeLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _catVods[cat.id] = const [];
+        _homeLoading = false;
+        _homeError = '分类「${cat.name}」加载失败';
+      });
+    }
+  }
+
+  List<Vod> get _homeList =>
+      _homeCatId == null ? _homeVods : (_catVods[_homeCatId] ?? const []);
+
+  /// 左上角源选择：订阅列表 -> 展开站点 -> 选中设为首页源。
+  Future<void> _pickHomeSource() async {
+    final subs = _subs;
+    if (subs.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('还没有订阅，先去点播源添加')));
+      return;
+    }
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetCtx) {
+        Subscription? expanded;
+        List<Site>? sites;
+        var loading = false;
+        var query = '';
+        return StatefulBuilder(
+          builder: (ctx, setSheet) {
+            Future<void> expand(Subscription sub) async {
+              setSheet(() {
+                expanded = sub;
+                sites = null;
+                loading = true;
+              });
+              List<Site> list;
+              try {
+                list = await TvBox.cachedSites(sub.url) ??
+                    await TvBox.fetchSites(sub.url)
+                        .timeout(const Duration(seconds: 30));
+              } catch (_) {
+                list = const [];
+              }
+              if (ctx.mounted) {
+                setSheet(() {
+                  sites = list;
+                  loading = false;
+                });
+              }
+            }
+
+            final shownSubs = query.isEmpty
+                ? subs
+                : subs
+                    .where((e) => e.name.toLowerCase().contains(query))
+                    .toList();
+            final shownSites = (sites ?? const <Site>[])
+                .where((e) =>
+                    query.isEmpty || e.name.toLowerCase().contains(query))
+                .toList();
+            return SafeArea(
+              child: SizedBox(
+                height: MediaQuery.sizeOf(ctx).height * 0.78,
+                child: Column(
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text('选择首页源',
+                            style: TextStyle(
+                                fontSize: 18, fontWeight: FontWeight.w700)),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: TextField(
+                        decoration: InputDecoration(
+                          hintText: '搜索订阅 / 站点',
+                          prefixIcon: const Icon(Icons.search),
+                          filled: true,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                        onChanged: (v) =>
+                            setSheet(() => query = v.trim().toLowerCase()),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Expanded(
+                      child: ListView(
+                        children: [
+                          for (final sub in shownSubs) ...[
+                            ListTile(
+                              leading: Icon(sub.pinned
+                                  ? Icons.push_pin
+                                  : Icons.subscriptions_outlined),
+                              title: Text(sub.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis),
+                              subtitle: sub.remark.isEmpty
+                                  ? null
+                                  : Text(sub.remark,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis),
+                              trailing: Icon(expanded == sub
+                                  ? Icons.expand_less
+                                  : Icons.expand_more),
+                              onTap: () => expanded == sub
+                                  ? setSheet(() => expanded = null)
+                                  : expand(sub),
+                            ),
+                            if (expanded == sub) ...[
+                              if (loading)
+                                const Padding(
+                                  padding: EdgeInsets.all(20),
+                                  child: Center(
+                                      child: CircularProgressIndicator()),
+                                )
+                              else if (shownSites.isEmpty)
+                                const Padding(
+                                  padding: EdgeInsets.all(20),
+                                  child: Text('这个订阅里没有可用站点'),
+                                )
+                              else
+                                for (final site in shownSites)
+                                  ListTile(
+                                    contentPadding: const EdgeInsets.only(
+                                        left: 56, right: 16),
+                                    leading: const Icon(
+                                        Icons.play_circle_outline),
+                                    title: Text(site.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis),
+                                    trailing: _homeSite?.key == site.key &&
+                                            _homeSite?.api == site.api
+                                        ? const Icon(Icons.check_circle,
+                                            color: Colors.tealAccent)
+                                        : null,
+                                    onTap: () {
+                                      Navigator.pop(sheetCtx);
+                                      setState(() {
+                                        _homeSub = sub;
+                                        _homeSite = site;
+                                        _homeTried = true;
+                                        _homeVods = [];
+                                        _homeCats = [];
+                                        _catVods.clear();
+                                        _homeCatId = null;
+                                      });
+                                      _saveHomeSource();
+                                      _loadHomeSource(force: true);
+                                    },
+                                  ),
+                            ],
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// 轮播条目：优先首页源影片；没选源/没数据时用继续观看+收藏兜底。
+  List<_DiscoverItem> get _carouselItems {
+    final site = _homeSite;
+    if (site != null && _homeList.isNotEmpty) {
+      return _homeList
+          .where((v) => v.pic.isNotEmpty)
+          .take(8)
+          .map((v) => _DiscoverItem(
+                title: v.name,
+                subtitle: [v.remarks, v.year ?? '']
+                    .where((e) => e.isNotEmpty)
+                    .join(' · '),
+                pic: v.pic,
+                picHeaders: v.picHeaders,
+                onTap: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => DetailPage(site: site, vod: v)),
+                  );
+                  _load();
+                },
+              ))
+          .toList();
+    }
+    final local = <_DiscoverItem>[
+      ..._history.take(6).map((h) => _historyItem(h)),
+      ..._favs.take(6).map((f) => _DiscoverItem(
+            title: f.title,
+            pic: f.cover,
+            fav: true,
+            icon: _favIcon(f.kind),
+            onTap: () => _openFav(context, f).then((_) => _load()),
+          )),
+    ].where((e) => e.pic.isNotEmpty).take(8).toList();
+    return local;
   }
 
   Future<void> _loadSiteSections(List<DiscoverSection> sections,
@@ -585,7 +903,7 @@ class _DiscoverPageState extends State<_DiscoverPage> {
         _siteCache[cacheKey] = (site: site, vods: vods, at: DateTime.now());
         if (vods.isNotEmpty) results[sec.id] = (site, vods);
       } catch (_) {
-        // 站点挂了/超时/类型不支持：该分区隐藏，发现页其余照常。
+        // 站点挂了/超时/类型不支持：该分区隐藏，首页其余照常。
       }
     }));
     if (!mounted) return;
@@ -713,11 +1031,27 @@ class _DiscoverPageState extends State<_DiscoverPage> {
     }
   }
 
-  Widget _title(String t) => Padding(
+  Widget _title(String t, {VoidCallback? onMore}) => Padding(
         padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
-        child: Text(t,
-            style:
-                const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(t,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 20, fontWeight: FontWeight.w700)),
+            ),
+            if (onMore != null)
+              TextButton(
+                onPressed: onMore,
+                child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                  Text('更多'),
+                  Icon(Icons.chevron_right, size: 18),
+                ]),
+              ),
+          ],
+        ),
       );
 
   TextStyle get _subtitleStyle => TextStyle(
@@ -952,7 +1286,7 @@ class _DiscoverPageState extends State<_DiscoverPage> {
     ];
     switch (sec.style) {
       case DiscoverStyle.hScroll:
-        // 旧发现页原样：一排四个 tonal 按钮。
+        // 一排四个 tonal 按钮：一排四个 tonal 按钮。
         return Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
           child: Row(
@@ -1046,8 +1380,299 @@ class _DiscoverPageState extends State<_DiscoverPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _title(sec.displayTitle),
+        _title(sec.displayTitle, onMore: _edit),
         _sectionBody(sec, items),
+      ],
+    );
+  }
+
+
+  /// 顶部栏：左上角源选择胶囊 + 右上搜索（截图式首页）。
+  Widget _homeTopBar() {
+    final cs = Theme.of(context).colorScheme;
+    final name = _homeSite?.name ?? '选择源';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Row(
+        children: [
+          Flexible(
+            child: Material(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
+              borderRadius: BorderRadius.circular(28),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(28),
+                onTap: _pickHomeSource,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(Icons.play_circle_fill, size: 20, color: cs.primary),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: cs.primary)),
+                    ),
+                    const SizedBox(width: 2),
+                    Icon(Icons.keyboard_arrow_down, color: cs.primary),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+          const Spacer(),
+          IconButton(
+            tooltip: '编辑分区',
+            icon: const Icon(Icons.tune),
+            onPressed: _edit,
+          ),
+          Material(
+            color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
+            shape: const CircleBorder(),
+            child: IconButton(
+              tooltip: '搜索',
+              icon: Icon(Icons.search, color: cs.primary),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const SearchPage()),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 3D 轮播：中间大图、两侧倾斜缩小，标题+指示点在下方。
+  Widget _carouselWidget(List<_DiscoverItem> items) {
+    if (items.isEmpty) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+        child: Card(
+          child: ListTile(
+            leading: const Icon(Icons.play_circle_outline),
+            title: Text(_homeSite == null ? '点左上角选择一个源' : '这个源暂时没有首页内容'),
+            subtitle: Text(_homeError ?? '选好后首页会显示它的最新影片'),
+            trailing: const Icon(Icons.keyboard_arrow_down),
+            onTap: _pickHomeSource,
+          ),
+        ),
+      );
+    }
+    final current = _carouselPage.round().clamp(0, items.length - 1);
+    final wide = isWide(context);
+    return Column(
+      children: [
+        SizedBox(
+          height: wide ? 400 : 330,
+          child: PageView.builder(
+            controller: _carousel,
+            itemCount: items.length,
+            itemBuilder: (ctx, i) {
+              final delta = (i - _carouselPage).clamp(-1.0, 1.0);
+              final scale = 1 - delta.abs() * 0.16;
+              final item = items[i];
+              return GestureDetector(
+                onTap: item.onTap,
+                child: Transform(
+                  alignment: Alignment.center,
+                  transform: Matrix4.identity()
+                    ..setEntry(3, 2, 0.0012)
+                    ..rotateY(-delta * 0.45)
+                    ..scaleByDouble(scale, scale, 1, 1),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 6, vertical: 10),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _itemPoster(item, badge: item.fav),
+                          if (delta.abs() > 0.05)
+                            ColoredBox(
+                              color: Colors.black
+                                  .withValues(alpha: delta.abs() * 0.35),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: Text(items[current].title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style:
+                  const TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            for (var d = 0; d < items.length; d++)
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 250),
+                margin: const EdgeInsets.symmetric(horizontal: 3),
+                width: d == current ? 22 : 7,
+                height: 7,
+                decoration: BoxDecoration(
+                  color: d == current
+                      ? Theme.of(context).colorScheme.primary
+                      : Theme.of(context)
+                          .colorScheme
+                          .onSurfaceVariant
+                          .withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// 分类胶囊：最新 + 首页源分类，横滑。
+  Widget _categoryCapsules() {
+    if (_homeSite == null || _homeCats.isEmpty) {
+      return const SizedBox.shrink();
+    }
+    Widget capsule(String label, bool selected, VoidCallback onTap) {
+      final cs = Theme.of(context).colorScheme;
+      return Padding(
+        padding: const EdgeInsets.only(right: 10),
+        child: Material(
+          color: selected
+              ? cs.primaryContainer
+              : cs.surfaceContainerHighest.withValues(alpha: 0.7),
+          borderRadius: BorderRadius.circular(24),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(24),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
+              child: Text(label,
+                  style: TextStyle(
+                      fontSize: 15,
+                      fontWeight:
+                          selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected ? cs.onPrimaryContainer : cs.onSurface)),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return SizedBox(
+      height: 62,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(16, 14, 6, 4),
+        children: [
+          capsule('最新', _homeCatId == null, () => _pickCategory(null)),
+          for (final cat in _homeCats)
+            capsule(cat.name, _homeCatId == cat.id,
+                () => _pickCategory(cat)),
+        ],
+      ),
+    );
+  }
+
+  /// 首页源分区：当前分类横滑海报 + 更多（进站点页）。
+  Widget? _homeSection() {
+    final site = _homeSite;
+    if (site == null) return null;
+    final catName = _homeCatId == null
+        ? '最新视频'
+        : _homeCats
+            .where((c) => c.id == _homeCatId)
+            .map((c) => c.name)
+            .firstOrNull;
+    final items = _homeList
+        .take(20)
+        .map((v) => _DiscoverItem(
+              title: v.name,
+              subtitle: [
+                if ((v.year ?? '').isNotEmpty) v.year!,
+                if (v.remarks.isNotEmpty) v.remarks,
+              ].join(' · '),
+              pic: v.pic,
+              picHeaders: v.picHeaders,
+              onTap: () async {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => DetailPage(site: site, vod: v)),
+                );
+                _load();
+              },
+            ))
+        .toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _title(catName ?? '最新视频',
+            onMore: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => SitePage(site: site)),
+                )),
+        if (_homeLoading && items.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(28),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (items.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(_homeError ?? '这个分类暂时没有内容',
+                style: _subtitleStyle),
+          )
+        else
+          SizedBox(
+            height: 238,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              itemCount: items.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              itemBuilder: (ctx, i) {
+                final item = items[i];
+                return GestureDetector(
+                  onTap: item.onTap,
+                  child: SizedBox(
+                    width: 122,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(height: 166, child: _itemPoster(item)),
+                        const SizedBox(height: 6),
+                        Text(item.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 14, fontWeight: FontWeight.w600)),
+                        if (item.subtitle.isNotEmpty)
+                          Text(item.subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: _subtitleStyle),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
       ],
     );
   }
@@ -1067,61 +1692,74 @@ class _DiscoverPageState extends State<_DiscoverPage> {
       final w = _sectionWidget(sec);
       if (w != null) rendered.add(w);
     }
-    final allHidden =
-        _sections.isEmpty || _sections.every((s) => !s.visible);
+    final cs = Theme.of(context).colorScheme;
+    final homeSection = _homeSection();
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('发现'),
-        actions: [
-          IconButton(
-            tooltip: '编辑发现页',
-            icon: const Icon(Icons.tune),
-            onPressed: _edit,
+      body: Container(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.center,
+            colors: [
+              cs.primary.withValues(alpha: 0.16),
+              cs.surface,
+            ],
           ),
-        ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: () => _load(forceSite: true),
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          children: [
-            ...rendered,
-            if (rendered.isEmpty && _loaded)
-              Padding(
-                padding: const EdgeInsets.all(40),
-                child: Column(
-                  children: [
-                    if (_siteLoading) ...[
-                      const CircularProgressIndicator(),
-                      const SizedBox(height: 16),
-                      Text('正在加载站点分区…',
-                          style: TextStyle(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurfaceVariant)),
-                    ] else ...[
-                      Text(
-                        allHidden
-                            ? '发现页是空的'
-                            : '看过的和收藏的会出现在这里\n也可以添加订阅站点分区，把常看的站放上发现页',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant),
-                      ),
-                      const SizedBox(height: 16),
-                      FilledButton.tonalIcon(
-                        onPressed: _edit,
-                        icon: const Icon(Icons.tune),
-                        label: const Text('编辑分区'),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            const SizedBox(height: 100),
-          ],
+        ),
+        child: SafeArea(
+          bottom: false,
+          child: RefreshIndicator(
+            onRefresh: () async {
+              _homeTried = true;
+              await Future.wait([
+                _load(forceSite: true),
+                if (_homeSite != null) _loadHomeSource(force: true),
+              ]);
+            },
+            child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              children: [
+                _homeTopBar(),
+                if (_homeLoading && _homeVods.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(36),
+                    child: Center(child: CircularProgressIndicator()),
+                  )
+                else
+                  _carouselWidget(_carouselItems),
+                _categoryCapsules(),
+                if (homeSection != null) homeSection,
+                ...rendered,
+                if (rendered.isEmpty && homeSection == null && _loaded)
+                  Padding(
+                    padding: const EdgeInsets.all(40),
+                    child: Column(
+                      children: [
+                        if (_siteLoading) ...[
+                          const CircularProgressIndicator(),
+                          const SizedBox(height: 16),
+                          Text('正在加载站点分区…',
+                              style: TextStyle(color: cs.onSurfaceVariant)),
+                        ] else ...[
+                          Text(
+                            '点左上角选择一个源，首页就会显示它的影片\n看过的和收藏的也会出现在这里',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(color: cs.onSurfaceVariant),
+                          ),
+                          const SizedBox(height: 16),
+                          FilledButton.tonalIcon(
+                            onPressed: _pickHomeSource,
+                            icon: const Icon(Icons.play_circle_outline),
+                            label: const Text('选择首页源'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                const SizedBox(height: 112),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -1236,7 +1874,14 @@ class _MorePageState extends State<_MorePage> {
             iconColor: Colors.indigoAccent,
             label: '影视',
             gradient: const [Color(0xFF262E4A), Color(0xFF1C202A)],
-            onTap: () => widget.onGoTab?.call(2),
+            onTap: () => widget.onGoTab?.call(1), // 点播源 tab
+          ),
+          _card(
+            icon: Icons.dns_rounded,
+            iconColor: Colors.greenAccent,
+            label: '资源库',
+            gradient: const [Color(0xFF1E4034), Color(0xFF182A24)],
+            onTap: () => widget.onGoTab?.call(2), // 资源库独立分类 tab
           ),
           _card(
             icon: Icons.music_note,
@@ -1279,7 +1924,7 @@ class _MorePageState extends State<_MorePage> {
             label: '播放历史',
             count: '$_historyCount',
             gradient: const [Color(0xFF453A22), Color(0xFF2A2618)],
-            onTap: () => _push(const _HistoryPage()),
+            onTap: () => _push(const _FavoritesHistoryPage(initialTab: 1)),
           ),
           _card(
             icon: Icons.favorite,
@@ -1287,7 +1932,7 @@ class _MorePageState extends State<_MorePage> {
             label: '收藏',
             count: '$_favCount',
             gradient: const [Color(0xFF45262E), Color(0xFF2A1C20)],
-            onTap: () => _push(const _FavoritesPage()),
+            onTap: () => _push(const _FavoritesHistoryPage()),
           ),
           _card(
             icon: Icons.bookmark_border,
@@ -1432,209 +2077,39 @@ class _LiveListPageState extends State<_LiveListPage> {
   }
 }
 
-/// 播放历史（仿映匣：搜索框 + 分类胶囊 + 网格）。
-class _HistoryPage extends StatefulWidget {
-  const _HistoryPage();
+/// 收藏 / 浏览记录（仿截图：搜索 + 双段切换 + 按日期分组的列表）。
+/// 条目统一显示「类型 · 源名 · 时间」：收藏优先显示曾观看时间，
+/// 没看过显示收藏时间；历史显示观看时间。右上角 × 删除均二次确认。
+class _FavoritesHistoryPage extends StatefulWidget {
+  /// 0=我的收藏，1=浏览记录（更多页两个入口各进一段）。
+  final int initialTab;
+  const _FavoritesHistoryPage({this.initialTab = 0});
 
   @override
-  State<_HistoryPage> createState() => _HistoryPageState();
+  State<_FavoritesHistoryPage> createState() => _FavoritesHistoryPageState();
 }
 
-class _HistoryPageState extends State<_HistoryPage> {
-  List<WatchHistory> _all = [];
-  String _query = '';
-  String _filter = '全部';
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    final h = await Store.loadHistory();
-    if (mounted) setState(() => _all = h);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    bool isSeries(WatchHistory h) =>
-        h.episode.contains('集') || h.episode.contains('EP');
-    final list = _all
-        .where((h) => h.title.contains(_query))
-        .where((h) => switch (_filter) {
-              '剧集' => isSeries(h),
-              '电影' => !isSeries(h),
-              _ => true,
-            })
-        .toList();
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('播放历史'),
-        actions: [
-          IconButton(
-            tooltip: '清空',
-            icon: const Icon(Icons.delete_sweep_outlined),
-            onPressed: () async {
-              if (_all.isEmpty) return;
-              final ok = await confirmDelete(context,
-                  title: '清空播放历史',
-                  content: '清空全部 ${_all.length} 条播放历史？断点续播记录将全部删除。',
-                  confirmLabel: '清空');
-              if (!ok) return;
-              await Store.clearHistory();
-              await _load();
-            },
-          ),
-        ],
-      ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-            child: TextField(
-              decoration: InputDecoration(
-                hintText: '搜索播放历史',
-                prefixIcon: const Icon(Icons.search),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(28),
-                  borderSide: BorderSide.none,
-                ),
-                filled: true,
-              ),
-              onChanged: (v) => setState(() => _query = v.trim()),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: [
-                for (final f in ['全部', '剧集', '电影'])
-                  Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: ChoiceChip(
-                      label: Text(f),
-                      selected: _filter == f,
-                      onSelected: (_) => setState(() => _filter = f),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text('${list.length} 部影片',
-                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
-            ),
-          ),
-          Expanded(
-            child: list.isEmpty
-                ? Center(
-                    child: Text('暂无记录',
-                        style: TextStyle(
-                          color: Theme.of(context)
-                              .colorScheme
-                              .onSurfaceVariant)))
-                : GridView.builder(
-                    padding: const EdgeInsets.all(16),
-                    gridDelegate:
-                        SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: posterColumns(context),
-                      mainAxisSpacing: 16,
-                      crossAxisSpacing: 12,
-                      childAspectRatio: 0.50,
-                    ),
-                    itemCount: list.length,
-                    itemBuilder: (ctx, i) {
-                      final h = list[i];
-                      return GestureDetector(
-                        onTap: () => _resume(context, h),
-                        onLongPress: () async {
-                          final ok = await confirmDelete(context,
-                              title: '删除播放历史',
-                              content: '删除「${h.title} ${h.episode}」的播放历史和断点记录？');
-                          if (!ok) return;
-                          await Store.removeHistory(h.url);
-                          await _load();
-                        },
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(
-                                child: _poster(context, h.pic,
-                                    progress: h.progress)),
-                            const SizedBox(height: 6),
-                            Text(h.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontSize: 15, fontWeight: FontWeight.w600)),
-                            Text(h.episode,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 12,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant)),
-                            Text(
-                                '${_dateLabel(h.updatedAtMs)} · 从 ${_fmt(h.positionSec)} 继续',
-                                style: TextStyle(
-                                    fontSize: 12,
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .onSurfaceVariant)),
-                          ],
-                        ),
-                      );
-                    },
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _fmt(int sec) =>
-      '${(sec ~/ 60).toString().padLeft(2, '0')}:${(sec % 60).toString().padLeft(2, '0')}';
-
-  String _dateLabel(int ms) {
-    final d = DateTime.fromMillisecondsSinceEpoch(ms);
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final day = DateTime(d.year, d.month, d.day);
-    final diff = today.difference(day).inDays;
-    if (diff == 0) return '今天';
-    if (diff == 1) return '昨天';
-    if (diff < 7) return '$diff 天前';
-    return '${d.month}/${d.day}';
-  }
-}
-
-/// 收藏（仿映匣：分类页签横向滚动 + 网格，长按取消收藏）。
-class _FavoritesPage extends StatefulWidget {
-  const _FavoritesPage();
-
-  @override
-  State<_FavoritesPage> createState() => _FavoritesPageState();
-}
-
-class _FavoritesPageState extends State<_FavoritesPage> {
+class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
+  late int _tab = widget.initialTab;
   List<FavEntry> _favs = [];
+  List<WatchHistory> _history = [];
   bool _loading = true;
+  String _query = '';
+  String _favFilter = 'all';
+  String _historyFilter = 'all';
 
-  /// all / video / music / comic / novel / audiobook / live
-  String _filter = 'all';
-
-  static const _tabs = [
+  static const _favTabs = [
     ('all', '全部'),
-    ('video', '影片'),
+    ('video', '影视'),
     ('music', '音乐'),
     ('comic', '漫画'),
     ('novel', '小说'),
     ('audiobook', '听书'),
+    ('live', '直播'),
+  ];
+  static const _historyTabs = [
+    ('all', '全部'),
+    ('video', '影视'),
     ('live', '直播'),
   ];
 
@@ -1645,18 +2120,58 @@ class _FavoritesPageState extends State<_FavoritesPage> {
   }
 
   Future<void> _load() async {
-    final f = await Favorites.loadAll();
-    if (mounted) {
-      setState(() {
-        _favs = f;
-        _loading = false;
-      });
-    }
+    final favs = await Favorites.loadAll();
+    final history = await Store.loadHistory();
+    if (!mounted) return;
+    setState(() {
+      _favs = favs;
+      _history = history;
+      _loading = false;
+    });
   }
 
-  Future<void> _remove(FavEntry f) async {
+  String _kindLabel(String kind) =>
+      kind == 'video' ? '影视' : FavEntry.labelOf(kind);
+
+  String _timeLabel(int ms) {
+    if (ms <= 0) return '时间未知';
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    return '${d.hour.toString().padLeft(2, '0')}:'
+        '${d.minute.toString().padLeft(2, '0')}';
+  }
+
+  /// 日期分组标题：今天不显示（同截图），其余显示月日。
+  String? _groupLabel(int ms) {
+    if (ms <= 0) return '时间未知';
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    final now = DateTime.now();
+    if (d.year == now.year && d.month == now.month && d.day == now.day) {
+      return null;
+    }
+    return d.year == now.year
+        ? '${d.month}月${d.day}日'
+        : '${d.year}年${d.month}月${d.day}日';
+  }
+
+  String _groupKey(int ms) {
+    if (ms <= 0) return 'unknown';
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    return '${d.year}-${d.month}-${d.day}';
+  }
+
+  bool _matches(String title, String source, String extra) {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    return title.toLowerCase().contains(q) ||
+        source.toLowerCase().contains(q) ||
+        extra.toLowerCase().contains(q);
+  }
+
+  Future<void> _removeFav(FavEntry f) async {
     final ok = await confirmDelete(context,
-        title: '取消收藏', content: '取消收藏「${f.title}」？', confirmLabel: '取消收藏');
+        title: '取消收藏',
+        content: '取消收藏「${f.title}」？',
+        confirmLabel: '取消收藏');
     if (!ok || !mounted) return;
     await Favorites.remove(f);
     await _load();
@@ -1666,89 +2181,373 @@ class _FavoritesPageState extends State<_FavoritesPage> {
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final list =
-        _filter == 'all' ? _favs : _favs.where((f) => f.kind == _filter).toList();
-    final emptyLabel = _filter == 'all'
-        ? '暂无收藏'
-        : '暂无${FavEntry.labelOf(_filter)}收藏';
-    return Scaffold(
-      appBar: AppBar(title: const Text('收藏')),
-      body: Column(
-        children: [
-          SizedBox(
-            height: 52,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+  Future<void> _removeHistory(WatchHistory h) async {
+    final ok = await confirmDelete(context,
+        title: '删除浏览记录',
+        content:
+            '删除「${h.title}${h.episode.isEmpty ? '' : ' ${h.episode}'}」的浏览记录和断点记录？');
+    if (!ok || !mounted) return;
+    await Store.removeHistory(h.url);
+    await _load();
+  }
+
+  Future<void> _clearHistory() async {
+    if (_history.isEmpty) return;
+    final ok = await confirmDelete(context,
+        title: '清空浏览记录',
+        content: '清空全部 ${_history.length} 条浏览记录？断点续播记录将全部删除。',
+        confirmLabel: '清空');
+    if (!ok || !mounted) return;
+    await Store.clearHistory();
+    await _load();
+  }
+
+  Widget _cover(String pic, String kind,
+      {Map<String, String> headers = const {}}) {
+    final cs = Theme.of(context).colorScheme;
+    final placeholder = Container(
+      width: 72,
+      height: 88,
+      color: cs.surfaceContainerHighest,
+      child: Icon(_favIcon(kind),
+          color: cs.onSurfaceVariant, size: 30),
+    );
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: pic.isEmpty
+          ? placeholder
+          : CoverImage(
+              url: pic,
+              headers: headers,
+              width: 72,
+              height: 88,
+              fit: BoxFit.cover,
+              cacheWidth: 216,
+              placeholder: placeholder,
+            ),
+    );
+  }
+
+  Widget _row({
+    required String title,
+    required String cover,
+    required String kind,
+    required String meta,
+    String extra = '',
+    Map<String, String> coverHeaders = const {},
+    required VoidCallback onTap,
+    required VoidCallback onDelete,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: cs.surfaceContainer,
+        borderRadius: BorderRadius.circular(18),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(18),
+          onTap: onTap,
+          onLongPress: onDelete,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+            child: Row(
               children: [
-                for (final (kind, label) in _tabs)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 10),
-                    child: ChoiceChip(
-                      label: Text(label),
-                      selected: _filter == kind,
-                      onSelected: (_) => setState(() => _filter = kind),
+                _cover(cover, kind, headers: coverHeaders),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          if (kind == 'live') ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 7, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: cs.primaryContainer,
+                                borderRadius: BorderRadius.circular(8),
+                              ),
+                              child: Text('直播',
+                                  style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w700,
+                                      color: cs.onPrimaryContainer)),
+                            ),
+                            const SizedBox(width: 7),
+                          ],
+                          Expanded(
+                            child: Text(title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700)),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 7),
+                      Text(meta,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 13, color: cs.onSurfaceVariant)),
+                      if (extra.isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(extra,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant)),
+                      ],
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '删除',
+                  icon: const Icon(Icons.close, size: 21),
+                  color: cs.onSurfaceVariant,
+                  onPressed: onDelete,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 按日期分组渲染：items 已按时间倒序，(时间ms, 行) 列表。
+  List<Widget> _grouped(List<(int, Widget)> items) {
+    final out = <Widget>[];
+    String? lastKey;
+    for (final (ms, row) in items) {
+      final key = _groupKey(ms);
+      if (key != lastKey) {
+        lastKey = key;
+        final label = _groupLabel(ms);
+        if (label != null) {
+          out.add(Padding(
+            padding: const EdgeInsets.fromLTRB(2, 10, 0, 12),
+            child: Text(label,
+                style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant)),
+          ));
+        }
+      }
+      out.add(row);
+    }
+    return out;
+  }
+
+  List<Widget> _favRows() {
+    final list = _favs.where((f) {
+      if (_favFilter != 'all' && f.kind != _favFilter) return false;
+      return _matches(f.title, f.sourceName, f.subtitle);
+    }).toList()
+      ..sort((a, b) {
+        final at = a.watchedAtMs > 0 ? a.watchedAtMs : a.addedAtMs;
+        final bt = b.watchedAtMs > 0 ? b.watchedAtMs : b.addedAtMs;
+        return bt.compareTo(at);
+      });
+    return _grouped([
+      for (final f in list)
+        (
+          f.watchedAtMs > 0 ? f.watchedAtMs : f.addedAtMs,
+          _row(
+            title: f.title,
+            cover: f.cover,
+            kind: f.kind,
+            coverHeaders: f.video?.picHeaders ?? const {},
+            meta: '${_kindLabel(f.kind)} · '
+                '${f.sourceName.isEmpty ? '未知源' : f.sourceName} · '
+                '${f.watchedAtMs > 0 ? _timeLabel(f.watchedAtMs) : '收藏 ${_timeLabel(f.addedAtMs)}'}',
+            extra: f.subtitle == f.sourceName ? '' : f.subtitle,
+            onTap: () => _openFav(context, f).then((_) => _load()),
+            onDelete: () => _removeFav(f),
+          ),
+        ),
+    ]);
+  }
+
+  List<Widget> _historyRows() {
+    // 旧历史没存源名：用同名收藏的源补，补不到显示未知源。
+    final sourceByTitle = <String, String>{
+      for (final f in _favs)
+        if (f.sourceName.isNotEmpty) f.title.trim(): f.sourceName,
+    };
+    final list = _history.where((h) {
+      if (_historyFilter != 'all' && h.kind != _historyFilter) return false;
+      final source =
+          h.sourceName.isNotEmpty ? h.sourceName : (sourceByTitle[h.title.trim()] ?? '');
+      return _matches(h.title, source, h.episode);
+    }).toList()
+      ..sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
+    return _grouped([
+      for (final h in list)
+        (
+          h.updatedAtMs,
+          _row(
+            title: h.title,
+            cover: h.pic,
+            kind: h.kind,
+            meta: '${_kindLabel(h.kind)} · '
+                '${h.sourceName.isNotEmpty ? h.sourceName : (sourceByTitle[h.title.trim()] ?? '未知源')} · '
+                '${_timeLabel(h.updatedAtMs)}',
+            extra: [
+              if (h.episode.isNotEmpty) h.episode,
+              if (h.kind != 'live' && h.positionSec > 0)
+                '看到 ${_fmtSec(h.positionSec)}',
+            ].join(' · '),
+            onTap: () async {
+              if (h.kind == 'live') {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => PlayerPage(
+                      title: h.title,
+                      url: h.url,
+                      record: false,
+                      sourceName: h.sourceName,
+                      historyKind: 'live',
                     ),
                   ),
+                );
+                await _load();
+              } else {
+                _resume(context, h);
+              }
+            },
+            onDelete: () => _removeHistory(h),
+          ),
+        ),
+    ]);
+  }
+
+  String _fmtSec(int sec) =>
+      '${(sec ~/ 60).toString().padLeft(2, '0')}:'
+      '${(sec % 60).toString().padLeft(2, '0')}';
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final rows = _tab == 0 ? _favRows() : _historyRows();
+    final tabs = _tab == 0 ? _favTabs : _historyTabs;
+    final filter = _tab == 0 ? _favFilter : _historyFilter;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('收藏'),
+        actions: [
+          if (_tab == 1)
+            IconButton(
+              tooltip: '清空浏览记录',
+              icon: const Icon(Icons.delete_sweep_outlined),
+              onPressed: _clearHistory,
+            ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: centeredPadding(context, top: 8, bottom: 0),
+            child: Column(
+              children: [
+                TextField(
+                  decoration: InputDecoration(
+                    hintText: _tab == 0 ? '搜索收藏' : '搜索浏览记录',
+                    prefixIcon: const Icon(Icons.search),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(28),
+                      borderSide: BorderSide.none,
+                    ),
+                    filled: true,
+                  ),
+                  onChanged: (v) => setState(() => _query = v),
+                ),
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(4),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainer,
+                    borderRadius: BorderRadius.circular(28),
+                  ),
+                  child: Row(
+                    children: [
+                      for (final (i, label) in [(0, '我的收藏'), (1, '浏览记录')])
+                        Expanded(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => setState(() => _tab = i),
+                            child: Container(
+                              padding:
+                                  const EdgeInsets.symmetric(vertical: 11),
+                              decoration: BoxDecoration(
+                                color: _tab == i
+                                    ? cs.primaryContainer
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(24),
+                                border: _tab == i
+                                    ? Border.all(color: cs.primary)
+                                    : null,
+                              ),
+                              child: Text(label,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                      color: _tab == i
+                                          ? cs.onPrimaryContainer
+                                          : cs.onSurfaceVariant)),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  height: 40,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    children: [
+                      for (final (kind, label) in tabs)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: ChoiceChip(
+                            label: Text(label),
+                            selected: filter == kind,
+                            onSelected: (_) => setState(() {
+                              if (_tab == 0) {
+                                _favFilter = kind;
+                              } else {
+                                _historyFilter = kind;
+                              }
+                            }),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
-                : list.isEmpty
+                : rows.isEmpty
                     ? Center(
-                        child: Text(emptyLabel,
-                            style: TextStyle(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurfaceVariant)))
-                    : GridView.builder(
-                        padding: const EdgeInsets.all(16),
-                        gridDelegate:
-                            SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: posterColumns(context),
-                          mainAxisSpacing: 16,
-                          crossAxisSpacing: 12,
-                          childAspectRatio: 0.52,
-                        ),
-                        itemCount: list.length,
-                        itemBuilder: (ctx, i) {
-                          final f = list[i];
-                          return GestureDetector(
-                            onTap: () =>
-                                _openFav(context, f).then((_) => _load()),
-                            onLongPress: () => _remove(f),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(
-                                    child: _poster(context, f.cover,
-                                        fav: true, icon: _favIcon(f.kind))),
-                                const SizedBox(height: 6),
-                                Text(f.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w600)),
-                                Text(
-                                    _filter == 'all'
-                                        ? '${FavEntry.labelOf(f.kind)}${f.subtitle.isEmpty ? '' : ' · ${f.subtitle}'}'
-                                        : f.subtitle,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: 12,
-                                        color: Theme.of(context)
-                                            .colorScheme
-                                            .onSurfaceVariant)),
-                              ],
-                            ),
-                          );
-                        },
+                        child: Text(
+                            _query.trim().isNotEmpty
+                                ? '没有找到相关记录'
+                                : (_tab == 0 ? '暂无收藏' : '暂无浏览记录'),
+                            style:
+                                TextStyle(color: cs.onSurfaceVariant)))
+                    : ListView(
+                        padding: centeredPadding(context, top: 6),
+                        children: rows,
                       ),
           ),
         ],

@@ -12,6 +12,8 @@ import 'backup_page.dart';
 import 'data_resources_page.dart';
 import 'deep_link_page.dart';
 import 'player_controls_page.dart';
+import 'player_interface_page.dart';
+import '../services/player_controls.dart';
 
 /// 设置页：主题、默认倍速、缓存清理、检测版本。
 class SettingsPage extends StatefulWidget {
@@ -28,6 +30,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int _skipOutro = 0;
   bool _pipEnabled = true;
   bool _checking = false;
+  bool _autoLandscape = true;
 
   @override
   void initState() {
@@ -43,6 +46,9 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     Store.loadPipEnabled().then((v) {
       if (mounted) setState(() => _pipEnabled = v);
+    });
+    PlayerControls.load().then((c) {
+      if (mounted) setState(() => _autoLandscape = c.autoLandscape);
     });
   }
 
@@ -322,16 +328,63 @@ class _SettingsPageState extends State<SettingsPage> {
           Text('播放器', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
-            child: ListTile(
-              leading: const Icon(Icons.touch_app_outlined),
-              title: const Text('操控'),
-              subtitle: const Text('手势、倍速快进、旋转、播放器按钮'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => Navigator.push(
-                context,
-                MaterialPageRoute(
-                    builder: (_) => const PlayerControlsPage()),
-              ),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.screen_rotation_outlined),
+                  title: const Text('观看视频时自动横屏'),
+                  subtitle: const Text('进入播放器自动转横屏；方向细节在「界面偏好」'),
+                  value: _autoLandscape,
+                  onChanged: (v) async {
+                    setState(() => _autoLandscape = v);
+                    final c = await PlayerControls.load();
+                    c.autoLandscape = v;
+                    await c.save();
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.touch_app_outlined),
+                  title: const Text('操控'),
+                  subtitle: const Text('手势、倍速快进、旋转、播放器按钮'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const PlayerControlsPage()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.tune_outlined),
+                  title: const Text('界面偏好'),
+                  subtitle: const Text('进度条时间、自动隐藏、屏幕方向、提示信息'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) => const PlayerInterfacePage()),
+                    );
+                    final c = await PlayerControls.load();
+                    if (mounted) {
+                      setState(() => _autoLandscape = c.autoLandscape);
+                    }
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.info_outline),
+                  title: const Text('OSD信息显示'),
+                  subtitle: const Text('时间、帧率、网速、播放速度、电量等常驻小字'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const PlayerOsdPage()),
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 24),

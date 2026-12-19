@@ -170,7 +170,7 @@ class _ScanPageState extends State<ScanPage> {
           MobileScanner(
             controller: _controller,
             onDetect: _onDetect,
-            errorBuilder: (ctx, error, child) => ColoredBox(
+            errorBuilder: (ctx, error) => ColoredBox(
               color: Colors.black,
               child: Center(
                 child: Padding(

@@ -66,6 +66,9 @@ Widget _cover(String url, {double? width, double? height}) {
     url: url,
     width: width,
     height: height,
+    // 详情封面常是原图（FoamGirl 走代理的原图可超 5MB），
+    // 默认上限会把真图拒掉只剩黑占位；封面与正文同上限。
+    maxBytes: 25 * 1024 * 1024,
     cacheWidth: ((width ?? 112) * 3).round(),
     placeholder: Container(
       width: width,
@@ -1069,7 +1072,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                   : () async {
                       final now = await Favorites.toggleMedia(
                           Favorites.musicEntry(plugin, t));
-                      _favs = (await _loadMediaFavs())
+                      _favs = (await favsF)
                           .where((e) => e['kind'] == 'music')
                           .toList();
                       if (mounted) {
@@ -1536,6 +1539,38 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   bool _fav = false;
   Map<String, dynamic>? _progress;
   Set<String> _downloadedIds = {};
+  // 漫画章节预览图：当前预览章 + 图片列表（三列小图懒加载）。
+  int _previewIndex = 0;
+  List<({String url, Map<String, String> headers})> _previewImages = [];
+  bool _previewLoading = false;
+  String? _previewError;
+  int _previewToken = 0;
+  // 多图章预览分批显露：一进详情只加载首图作预览，
+  // 往下滚近底部（或点底部按钮）再放下一批，避免整章图一起拉。
+  static const int _previewBatch = 12; // 每批 4 行三列
+  int _previewVisible = 0;
+  final ScrollController _detailScrollCtl = ScrollController();
+
+  @override
+  void dispose() {
+    _detailScrollCtl.dispose();
+    super.dispose();
+  }
+
+  void _onDetailScroll() {
+    if (!_detailScrollCtl.hasClients) return;
+    final pos = _detailScrollCtl.position;
+    if (pos.pixels >= pos.maxScrollExtent - 600) _revealMorePreview();
+  }
+
+  void _revealMorePreview() {
+    if (_previewVisible >= _previewImages.length) return;
+    setState(() {
+      final next = _previewVisible + _previewBatch;
+      _previewVisible =
+          next > _previewImages.length ? _previewImages.length : next;
+    });
+  }
 
   String get _key =>
       '${widget.kind.name}|${widget.plugin.manifestUrl}|${widget.item.id}';
@@ -1545,6 +1580,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     super.initState();
     _title = widget.item.title;
     _coverUrl = widget.item.cover;
+    _detailScrollCtl.addListener(_onDetailScroll);
     _load();
   }
 
@@ -1552,14 +1588,14 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     try {
       final d = await IdjMedia(widget.plugin).detail(widget.item.id);
       _title = d.title.isNotEmpty ? d.title : _title;
-      _coverUrl = d.cover.isNotEmpty ? d.cover : _coverUrl;
+      // 列表封面（缩略图）已验证能加载时优先用它；详情 cover
+      // 常是原图直链/代理原图，易超限或被拦成黑图，无列表封面才用。
+      _coverUrl = widget.item.cover.isNotEmpty
+          ? widget.item.cover
+          : (d.cover.isNotEmpty ? d.cover : _coverUrl);
       _desc = d.desc;
       _author = d.author;
       _chapters = d.chapters;
-      if (widget.kind == MediaKind.comic && _chapters.isNotEmpty) {
-        IdjMedia(widget.plugin)
-            .prefetchPages(widget.item.id, _chapters.first.id);
-      }
       final favsF = _loadMediaFavs();
       final progF = _loadProgress();
       final favs = await favsF;
@@ -1570,11 +1606,156 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
       if (widget.kind == MediaKind.comic) {
         _downloadedIds =
             await Offline.downloadedComicIds(_title, widget.plugin.name);
+        if (_chapters.isNotEmpty) {
+          final ci = _progress == null
+              ? 0
+              : _chapters
+                  .indexWhere((c) => c.id == '${_progress!['chapterId']}');
+          _loadPreview(ci < 0 ? 0 : ci);
+        }
       }
     } catch (e) {
       _error = '$e';
     }
     if (mounted) setState(() => _loading = false);
+  }
+
+
+  /// 加载某章预览图列表（只拿 URL 列表；图片分批显露，
+  /// 多图章先只显首图，滚动再懒加载其余，不整章预下）。
+  Future<void> _loadPreview(int index) async {
+    if (index < 0 || index >= _chapters.length) return;
+    final token = ++_previewToken;
+    setState(() {
+      _previewIndex = index;
+      _previewLoading = true;
+      _previewError = null;
+      _previewImages = [];
+      _previewVisible = 0;
+    });
+    try {
+      final imgs = await IdjMedia(widget.plugin)
+          .pages(widget.item.id, _chapters[index].id);
+      if (!mounted || token != _previewToken) return;
+      setState(() {
+        _previewImages = imgs;
+        // 图少直接全显；图多先只加载首图作预览，其余滚动分批。
+        _previewVisible = imgs.length <= _previewBatch ? imgs.length : 1;
+        _previewLoading = false;
+      });
+    } catch (e) {
+      if (!mounted || token != _previewToken) return;
+      setState(() {
+        _previewError = '$e';
+        _previewLoading = false;
+      });
+    }
+  }
+
+  Future<bool> _savePreviewToAlbum(int i) async {
+    try {
+      if (!await Gal.hasPermission() && !await Gal.requestPermission()) {
+        throw Exception('没有相册权限');
+      }
+      final img = _previewImages[i];
+      final hd = img.url.startsWith('file://')
+          ? null
+          : await HdImage.fetchOriginal(img.url, img.headers,
+              compareOriginal: true);
+      final bytes = hd?.bytes ??
+          await File(TvBox.filePath(img.url)).readAsBytes();
+      if (bytes.isEmpty) throw Exception('图片下载为空');
+      await Gal.putImageBytes(bytes, name: 'sorce_${_title}_${i + 1}');
+      if (mounted) {
+        final size =
+            (hd != null && hd.width > 0) ? '（${hd.width}×${hd.height}）' : '';
+        final small = hd != null && HdImage.isSmall(hd.width, hd.height)
+            ? '，源图本身较小，未找到更大原图'
+            : '';
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已保存高清原图到相册$size$small')));
+      }
+      return true;
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+      }
+      return false;
+    }
+  }
+
+  Future<void> _downloadPreviewOffline(int i) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+        SnackBar(content: Text('正在下载第 ${i + 1} 张到离线…')));
+    try {
+      final entry = await Offline.downloadComicImage(
+        title: _title,
+        episode: _chapters[_previewIndex].name,
+        pageIndex: i,
+        coverUrl: _coverUrl,
+        sourceName: widget.plugin.name,
+        image: _previewImages[i],
+      );
+      final size = entry.imageWidth > 0
+          ? '（${entry.imageWidth}×${entry.imageHeight}）'
+          : '';
+      final small =
+          HdImage.isSmall(entry.imageWidth, entry.imageHeight)
+              ? '，源图本身较小，未找到更大原图'
+              : '';
+      messenger.showSnackBar(SnackBar(
+          content: Text('第 ${i + 1} 张已下载到离线$size$small')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('下载失败：$e')));
+    }
+  }
+
+  /// 长按预览图：保存高清原图 / 下载此图到离线。
+  void _previewMenu(int i) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: Text('保存第 ${i + 1} 张高清原图到相册'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _savePreviewToAlbum(i);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.download_outlined),
+              title: Text('下载第 ${i + 1} 张到离线'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _downloadPreviewOffline(i);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 点预览图进阅读对应页（全屏浮出，左右滑翻本章）。
+  void _openPreviewImage(int i) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ComicImageViewerPage(
+          images: _previewImages,
+          initialIndex: i,
+          title: '$_title · ${_chapters[_previewIndex].name}',
+          onSaveToAlbum: _savePreviewToAlbum,
+          onDownloadOffline: _downloadPreviewOffline,
+        ),
+      ),
+    );
   }
 
   Future<void> _toggleFav() async {
@@ -1739,9 +1920,15 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                         style: const TextStyle(color: Colors.orangeAccent)),
                   ),
                 )
-              : ListView(
-                  padding: const EdgeInsets.all(16),
-                  children: [
+              : CustomScrollView(
+                  controller: _detailScrollCtl,
+                  // 预览图三列网格走 sliver 懒加载，滚到哪加载到哪；
+                  // cacheExtent 收小，避免提前拉下面好几行。
+                  cacheExtent: 240,
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                      sliver: SliverList.list(children: [
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -1835,19 +2022,171 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                       runSpacing: 8,
                       children: [
                         for (var i = 0; i < _chapters.length; i++)
-                          ActionChip(
-                            avatar: _downloadedIds.contains(Offline.comicId(
-                                    _title,
-                                    _chapters[i].name,
-                                    widget.plugin.name))
-                                ? const Icon(Icons.check_circle,
-                                    size: 16, color: Colors.green)
-                                : null,
-                            label: Text(_chapters[i].name),
-                            onPressed: () => _openChapter(i),
-                          ),
+                          if (widget.kind == MediaKind.comic)
+                            ChoiceChip(
+                              avatar: _downloadedIds.contains(Offline.comicId(
+                                      _title,
+                                      _chapters[i].name,
+                                      widget.plugin.name))
+                                  ? const Icon(Icons.check_circle,
+                                      size: 16, color: Colors.green)
+                                  : null,
+                              label: Text(_chapters[i].name),
+                              selected: i == _previewIndex,
+                              onSelected: (_) => _loadPreview(i),
+                            )
+                          else
+                            ActionChip(
+                              label: Text(_chapters[i].name),
+                              onPressed: () => _openChapter(i),
+                            ),
                       ],
                     ),
+                    if (widget.kind == MediaKind.comic &&
+                        _chapters.isNotEmpty) ...[
+                      const SizedBox(height: 20),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                                '预览图 · ${_chapters[_previewIndex].name}'
+                                '${_previewImages.isEmpty ? '' : '（${_previewImages.length} 张）'}',
+                                style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w600)),
+                          ),
+                          TextButton.icon(
+                            onPressed: () => _openChapter(_previewIndex),
+                            icon: const Icon(Icons.menu_book_outlined,
+                                size: 18),
+                            label: const Text('阅读本章'),
+                          ),
+                        ],
+                      ),
+                      Text(
+                          _previewImages.length > _previewVisible
+                              ? '先显示首图预览 · 下滑继续加载（已显示 $_previewVisible/${_previewImages.length}）· 点图进对应页 · 长按保存高清原图'
+                              : '点图进对应页 · 长按保存高清原图',
+                          style: TextStyle(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
+                              fontSize: 12)),
+                      const SizedBox(height: 10),
+                      if (_previewLoading)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 32),
+                          child: Center(
+                              child: CircularProgressIndicator()),
+                        )
+                      else if (_previewError != null)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 16),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                  child: Text('预览图加载失败：$_previewError',
+                                      style: const TextStyle(
+                                          color: Colors.orangeAccent))),
+                              TextButton(
+                                  onPressed: () =>
+                                      _loadPreview(_previewIndex),
+                                  child: const Text('重试')),
+                            ],
+                          ),
+                        ),
+                    ],
+                      ]),
+                    ),
+                    if (widget.kind == MediaKind.comic &&
+                        _previewImages.isNotEmpty)
+                      SliverPadding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        sliver: SliverGrid.builder(
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: 3,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 8,
+                            childAspectRatio: 0.75,
+                          ),
+                          itemCount: _previewVisible,
+                          itemBuilder: (ctx, i) {
+                            final img = _previewImages[i];
+                            final placeholder = Container(
+                              color: Theme.of(ctx)
+                                  .colorScheme
+                                  .surfaceContainerHighest,
+                              child: const Center(
+                                  child: Icon(
+                                      Icons.broken_image_outlined,
+                                      color: Colors.white38)),
+                            );
+                            return GestureDetector(
+                              onTap: () => _openPreviewImage(i),
+                              onLongPress: () => _previewMenu(i),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    img.url.startsWith('file://')
+                                        ? Image.file(
+                                            File(TvBox.filePath(img.url)),
+                                            fit: BoxFit.cover,
+                                            cacheWidth: 360,
+                                            errorBuilder: (_, __, ___) =>
+                                                placeholder,
+                                          )
+                                        : CoverImage(
+                                            url: img.url,
+                                            headers: img.headers,
+                                            fit: BoxFit.cover,
+                                            cacheDirName: 'comic_cache',
+                                            maxBytes: 25 * 1024 * 1024,
+                                            maxFiles: 2000,
+                                            cacheWidth: 360,
+                                            placeholder: placeholder,
+                                          ),
+                                    Positioned(
+                                      left: 6,
+                                      bottom: 6,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black54,
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                        ),
+                                        child: Text('${i + 1}',
+                                            style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11)),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    if (widget.kind == MediaKind.comic &&
+                        _previewVisible < _previewImages.length)
+                      SliverToBoxAdapter(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                          child: OutlinedButton.icon(
+                            onPressed: _revealMorePreview,
+                            icon: const Icon(Icons.expand_more),
+                            label: Text(
+                                '继续加载预览图（已显示 $_previewVisible/${_previewImages.length}）'),
+                          ),
+                        ),
+                      ),
+                    const SliverToBoxAdapter(
+                        child: SizedBox(height: 24)),
                   ],
                 ),
     );
@@ -1986,8 +2325,11 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           name: 'sorce_${widget.title}_${i + 1}');
       if (mounted && toast) {
         final size = hd.width > 0 ? '（${hd.width}×${hd.height}）' : '';
+        final small = HdImage.isSmall(hd.width, hd.height)
+            ? '，源图本身较小，未找到更大原图'
+            : '';
         ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已保存高清原图到相册$size')));
+            SnackBar(content: Text('已保存高清原图到相册$size$small')));
       }
       return true;
     } catch (e) {
@@ -2017,7 +2359,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     messenger.showSnackBar(
         SnackBar(content: Text('正在下载第 ${i + 1} 张到离线…')));
     try {
-      await Offline.downloadComicImage(
+      final entry = await Offline.downloadComicImage(
         title: widget.title,
         episode: widget.chapters[_index].name,
         pageIndex: i,
@@ -2025,8 +2367,15 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         sourceName: widget.plugin.name,
         image: _images[i],
       );
-      messenger.showSnackBar(
-          SnackBar(content: Text('第 ${i + 1} 张已下载到离线')));
+      final size = entry.imageWidth > 0
+          ? '（${entry.imageWidth}×${entry.imageHeight}）'
+          : '';
+      final small =
+          HdImage.isSmall(entry.imageWidth, entry.imageHeight)
+              ? '，源图本身较小，未找到更大原图'
+              : '';
+      messenger.showSnackBar(SnackBar(
+          content: Text('第 ${i + 1} 张已下载到离线$size$small')));
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('下载失败：$e')));
     }
