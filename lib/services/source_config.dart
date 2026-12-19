@@ -27,6 +27,9 @@ class SourceConfig {
   /// 调试开关：开时记录该源请求/响应日志（见 [SourceDebugLog]）。
   final bool debug;
 
+  /// Emby/Jellyfin 备用线路（主线路连不上时自动切换）。
+  final List<String> backupServers;
+
   const SourceConfig({
     this.cookie = '',
     this.workerUrl = '',
@@ -35,6 +38,7 @@ class SourceConfig {
     this.token = '',
     this.userId = '',
     this.debug = false,
+    this.backupServers = const [],
   });
 
   bool get isEmpty =>
@@ -43,6 +47,7 @@ class SourceConfig {
       username.isEmpty &&
       password.isEmpty &&
       token.isEmpty &&
+      backupServers.isEmpty &&
       !debug;
 
   SourceConfig copyWith({
@@ -53,6 +58,7 @@ class SourceConfig {
     String? token,
     String? userId,
     bool? debug,
+    List<String>? backupServers,
   }) =>
       SourceConfig(
         cookie: cookie ?? this.cookie,
@@ -62,6 +68,7 @@ class SourceConfig {
         token: token ?? this.token,
         userId: userId ?? this.userId,
         debug: debug ?? this.debug,
+        backupServers: backupServers ?? this.backupServers,
       );
 
   Map<String, dynamic> toJson() => {
@@ -72,6 +79,7 @@ class SourceConfig {
         'token': token,
         'userId': userId,
         'debug': debug,
+        'backupServers': backupServers,
       };
 
   factory SourceConfig.fromJson(Map<String, dynamic> j) => SourceConfig(
@@ -82,6 +90,9 @@ class SourceConfig {
         token: '${j['token'] ?? ''}',
         userId: '${j['userId'] ?? ''}',
         debug: j['debug'] == true,
+        backupServers: [
+          for (final e in (j['backupServers'] as List?) ?? []) '$e'
+        ],
       );
 
   /// 把原 URL 改走 Worker 中转；未配置时原样返回。

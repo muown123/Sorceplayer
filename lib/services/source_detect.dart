@@ -40,6 +40,7 @@ class DetectedSource {
         'cat' => '猫源',
         'rex' => 'Rex JS 模块',
         'rexenc' => 'Rex 加密模块',
+        'html' => 'HTML 网页',
         _ => '未知格式',
       };
 
@@ -61,6 +62,14 @@ class SourceDetect {
         lowerName.endsWith('.sqlite') ||
         lowerName.endsWith('.sqlite3')) {
       return const DetectedSource('sqlite', 'video');
+    }
+
+    // HTML 网页（本地 .html / 网页链接）：浏览+提取媒体，不是源协议
+    if (lowerName.endsWith('.html') ||
+        lowerName.endsWith('.htm') ||
+        t.toLowerCase().startsWith('<!doctype html') ||
+        t.toLowerCase().startsWith('<html')) {
+      return const DetectedSource('html', 'video');
     }
 
     // 媒体格式先走既有识别（venera/legado/lx/musicfree/idj）

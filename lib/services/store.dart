@@ -470,4 +470,94 @@ class Store {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(key, list.map(jsonEncode).toList());
   }
+  // ---- 每剧跳过记忆（键=剧名）：手动标记的片头结束/片尾开始位置、
+  // 本剧片头/片尾秒数（覆盖全局设置）、本剧自动跳开关 ----
+  static const _skipProfilesKey = 'skip_profiles_v1';
+  static const _skipProfilesCap = 200;
+
+  static Future<SkipProfile> loadSkipProfile(String title) async {
+    final all = await _loadSkipProfiles();
+    return all[title.trim()] ?? SkipProfile();
+  }
+
+  static Future<Map<String, SkipProfile>> _loadSkipProfiles() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_skipProfilesKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final j = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      return j.map((k, v) => MapEntry(
+          k, SkipProfile.fromJson((v as Map).cast<String, dynamic>())));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  /// 保存某剧的跳过记忆；全空则删除该剧条目。超上限删最旧的。
+  static Future<void> saveSkipProfile(String title, SkipProfile profile) async {
+    final key = title.trim();
+    if (key.isEmpty) return;
+    final all = await _loadSkipProfiles();
+    if (profile.isEmpty) {
+      all.remove(key);
+    } else {
+      profile.updatedAtMs = DateTime.now().millisecondsSinceEpoch;
+      all[key] = profile;
+      if (all.length > _skipProfilesCap) {
+        final sorted = all.entries.toList()
+          ..sort((a, b) => a.value.updatedAtMs.compareTo(b.value.updatedAtMs));
+        for (final e in sorted.take(all.length - _skipProfilesCap)) {
+          all.remove(e.key);
+        }
+      }
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_skipProfilesKey,
+        jsonEncode(all.map((k, v) => MapEntry(k, v.toJson()))));
+  }
+}
+
+/// 一部剧的跳过记忆（同剧各集共用；位置为秒）。
+class SkipProfile {
+  int? introEndSec; // 手动标记：片头到此结束
+  int? outroStartSec; // 手动标记：片尾从此开始
+  int? introSec; // 本剧片头秒数（null=跟随全局设置）
+  int? outroSec; // 本剧片尾秒数（null=跟随全局设置）
+  bool? autoSkip; // 本剧自动跳（null=跟随全局模式，false=只出胶囊）
+  int updatedAtMs;
+
+  SkipProfile({
+    this.introEndSec,
+    this.outroStartSec,
+    this.introSec,
+    this.outroSec,
+    this.autoSkip,
+    this.updatedAtMs = 0,
+  });
+
+  bool get isEmpty =>
+      introEndSec == null &&
+      outroStartSec == null &&
+      introSec == null &&
+      outroSec == null &&
+      autoSkip == null;
+
+  Map<String, dynamic> toJson() => {
+        if (introEndSec != null) 'introEndSec': introEndSec,
+        if (outroStartSec != null) 'outroStartSec': outroStartSec,
+        if (introSec != null) 'introSec': introSec,
+        if (outroSec != null) 'outroSec': outroSec,
+        if (autoSkip != null) 'autoSkip': autoSkip,
+        'updatedAtMs': updatedAtMs,
+      };
+
+  factory SkipProfile.fromJson(Map<String, dynamic> j) => SkipProfile(
+        introEndSec: (j['introEndSec'] as num?)?.toInt(),
+        outroStartSec: (j['outroStartSec'] as num?)?.toInt(),
+        introSec: (j['introSec'] as num?)?.toInt(),
+        outroSec: (j['outroSec'] as num?)?.toInt(),
+        autoSkip: j['autoSkip'] is bool ? j['autoSkip'] as bool : null,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+      );
+
 }

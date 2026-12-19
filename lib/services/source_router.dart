@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import '../models/models.dart';
 import 'drpy_spider.dart';
 import 'hg_spider.dart';
@@ -9,6 +11,7 @@ import 'sqlite_spider.dart';
 import 'py_spider.dart';
 import 'rex_spider.dart';
 import 'spider.dart';
+import 'tvbox.dart';
 import 'webox_spider.dart';
 
 /// 按 Site.type / api 返回对应 Spider：
@@ -58,3 +61,27 @@ Spider? spiderFor(Site site) {
       return null;
   }
 }
+
+/// 统一站点类型判定（打开/详情/健康检测共用）：
+/// 旧缓存/收藏快照里本地单插件文件可能仍是 type=3、api=file://，
+/// 读文件内容用 TvBox.siteFromText 重新识别为 HG(5)/WeBox(6)/
+/// iDuanju(7)/Rex(8) 等；识别不出原样返回（py/drpy/jar 照旧）。
+Future<Site> resolveSite(Site site) async {
+  final api = site.api.trim();
+  if (site.type == 3 &&
+      api.startsWith('file://') &&
+      !api.toLowerCase().endsWith('.py')) {
+    try {
+      final text = await File(TvBox.filePath(api)).readAsString();
+      return TvBox.siteFromText(api, text) ?? site;
+    } catch (_) {
+      return site;
+    }
+  }
+  return site;
+}
+
+/// spiderFor 的异步版：先 resolveSite 自愈本地插件类型再分发。
+/// 健康检测与打开路径都走这里，避免两套判定不一致。
+Future<Spider?> spiderForAsync(Site site) async =>
+    spiderFor(await resolveSite(site));

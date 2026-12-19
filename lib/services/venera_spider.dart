@@ -134,12 +134,35 @@ class VeneraSpider {
         .firstMatch(code);
     if (m == null) throw Exception('漫画源里找不到 ComicSource 子类');
     final pluginCode = '$code\nvar __veneraSource = new ${m.group(1)}();\n';
-    return _bridge.call(
-        bootstrap: _bootstrap,
-        pluginCode: pluginCode,
-        method: method,
-        args: args,
-        guard: PluginGuardContext(key: id, name: name));
+    // 进入偶发失败自动重试：403/429/5xx/超时/断连多为上游 WAF 或
+    // 代理缓存中毒，重试 2 次退避；域名授权/真人验证类不重试。
+    Object? lastErr;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        await Future.delayed(Duration(milliseconds: 700 * attempt));
+      }
+      try {
+        return await _bridge.call(
+            bootstrap: _bootstrap,
+            pluginCode: pluginCode,
+            method: method,
+            args: args,
+            guard: PluginGuardContext(key: id, name: name));
+      } catch (e) {
+        lastErr = e;
+        final msg = '$e';
+        final transient = msg.contains('403') ||
+            msg.contains('429') ||
+            msg.contains('502') ||
+            msg.contains('503') ||
+            msg.contains('504') ||
+            msg.contains('Timeout') ||
+            msg.contains('SocketException') ||
+            msg.contains('Connection closed');
+        if (!transient || attempt == 2) rethrow;
+      }
+    }
+    throw lastErr ?? Exception('漫画源加载失败');
   }
 
   // 宿主 bootstrap。保持无插值的 raw 字符串，Node 测试可直接抽取复用

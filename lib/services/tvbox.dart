@@ -314,6 +314,21 @@ class TvBox {
           // 按订阅链接解析自愈，不必等后台刷新才可用。
           .map((s) => _resolveSite(s, url))
           .toList();
+      // 旧缓存自愈：修复前本地单插件文件被存成 type=3 py 站
+      // （api=file://…json），打开/检测都报爬虫类型不支持。
+      // 读文件内容按 siteFromText 重新判定（与打开路径一致）。
+      for (var i = 0; i < sites.length; i++) {
+        final s = sites[i];
+        if (s.type == 3 &&
+            s.api.startsWith('file://') &&
+            !s.api.toLowerCase().endsWith('.py')) {
+          try {
+            final text = await File(filePath(s.api)).readAsString();
+            final healed = siteFromText(s.api, text);
+            if (healed != null) sites[i] = healed;
+          } catch (_) {}
+        }
+      }
       if (sites.isEmpty) return null;
       _sitesCache[url] = (sites: sites, at: at);
       return sites;
@@ -369,7 +384,9 @@ class TvBox {
 
   /// RSS / AList 配置原文 -> 单站点（type 11=RSS，10=AList）。
   /// 不是这两类返回 null，走原订阅解析。
-  static Site? _siteFromText(String origin, String rawText) {
+  /// 内容识别单站点（HG/iDuanju/WeBox/Rex/RSS/AList），
+  /// 打开与健康检测共用同一判定，勿在别处另写一套。
+  static Site? siteFromText(String origin, String rawText) {
     final t = rawText.trim();
     if ((t.startsWith('<?xml') || t.startsWith('<rss') ||
             t.startsWith('<feed')) &&
@@ -524,6 +541,17 @@ class TvBox {
         Site(key: 'sqlite:$subscriptionUrl', name: name, type: 12, api: subscriptionUrl)
       ];
     }
+    // 本地/远程 HTML：一个 type=13 网页站，WebView 打开。
+    if (subPath.endsWith('.html') || subPath.endsWith('.htm')) {
+      final seg = Uri.tryParse(subscriptionUrl)?.pathSegments.last ?? 'HTML';
+      return [
+        Site(
+            key: 'html:$subscriptionUrl',
+            name: safeDecode(seg),
+            type: 13,
+            api: subscriptionUrl)
+      ];
+    }
     // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
     if (subscriptionUrl.startsWith('file://') &&
         subPath.endsWith('.js')) {
@@ -557,7 +585,7 @@ class TvBox {
       // 不能一律当 py 源（导入文件分流存的就是 file:// 条目）。
       try {
         final text = await File(filePath(subscriptionUrl)).readAsString();
-        final site = _siteFromText(subscriptionUrl, text);
+        final site = siteFromText(subscriptionUrl, text);
         if (site != null) return [site];
       } catch (e) {
         if (e is Exception && '$e'.contains('REXENC')) rethrow;
@@ -591,7 +619,7 @@ class TvBox {
       throw Exception('HTTP ${rawResp.statusCode}');
     }
     final rawText = utf8.decode(rawResp.bodyBytes).trim();
-    final textSite = _siteFromText(subscriptionUrl, rawText);
+    final textSite = siteFromText(subscriptionUrl, rawText);
     if (textSite != null) return [textSite];
     if (rawText.startsWith('WBXJS1.')) {
       throw Exception('这是 WeBox 加密源（WBXJS1），解密方式未知，暂不支持，请用明文版');
@@ -635,7 +663,15 @@ class TvBox {
       var t = rawText;
       if (t.startsWith('\uFEFF')) t = t.substring(1);
       if (t.startsWith('<')) {
-        throw Exception('链接返回的是网页不是 JSON，检查链接是否完整');
+        // 订阅/源返回 HTML：不白屏，转成 HTML 网页站（type=13）
+        // 在 App 内 WebView 打开，可提取视频/图片。
+        return [
+          Site(
+              key: 'html',
+              name: 'HTML 网页',
+              type: 13,
+              api: subscriptionUrl)
+        ];
       }
       t = t
           .split('\n')
