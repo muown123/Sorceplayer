@@ -81,7 +81,7 @@ class EmbyServer {
   final String server; // http(s)://host[:port][/path]，无尾斜杠
   final String remark;
 
-  /// 卡片右上图标：emoji/单字，空=默认播放图标。
+  /// 图标：图片链接（图标库选的）/emoji/单字，空=默认 Emby 绿标。
   final String icon;
 
   /// 卡片色调 ARGB，0=按服务器地址自动配色。
