@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
+import '../widgets/glass.dart';
 import '../widgets/confirm_delete.dart';
 
 import '../models/models.dart';
@@ -473,8 +474,22 @@ class _HomePageState extends State<_HomePage> {
   /// 站点分区数据：sectionId -> (站点, 影片列表)。
   /// 拉取失败/为空的分区不入表，渲染时整栏隐藏。
   Map<String, (Site, List<Vod>)> _siteData = {};
+
+  /// _siteData 每栏对应的分区签名（数据源|subUrl|categoryId）：
+  /// 编辑页改了分类/服务器后旧数据立刻失效，不串栏显示。
+  final Map<String, String> _siteDataSig = {};
   bool _loaded = false;
   bool _siteLoading = false;
+
+  // 首页三栏开关（编辑页设置，默认全开；关了整栏不显示）。
+  bool _showContinueWatching = true;
+  bool _showFavorites = true;
+  bool _showWatchlist = true;
+
+  // 渐进加载代次：新一轮 _loadSiteSections / 首页源切换后，
+  // 旧一轮迟到的结果直接丢弃，不覆盖新数据。
+  int _siteLoadGen = 0;
+  int _homeLoadGen = 0;
 
   // ---- 首页源（左上角胶囊切换订阅/站点，截图式首页）----
   List<Subscription> _subs = [];
@@ -545,6 +560,17 @@ class _HomePageState extends State<_HomePage> {
     final h = await Store.loadHistory();
     final f = await Favorites.loadAll();
     final w = await Store.loadWatchlist();
+    var showContinue = true;
+    var showFavorites = true;
+    var showWatchlist = true;
+    try {
+      final toggles = await DiscoverLayout.loadHomeToggles();
+      showContinue = toggles.continueWatching;
+      showFavorites = toggles.favorites;
+      showWatchlist = toggles.watchlist;
+    } catch (_) {
+      // 开关读不到按默认全开，不拖垮首页。
+    }
     if (!mounted) return;
     setState(() {
       _sections = sections;
@@ -553,9 +579,14 @@ class _HomePageState extends State<_HomePage> {
       _history = h;
       _favs = f;
       _watchlist = w;
+      _showContinueWatching = showContinue;
+      _showFavorites = showFavorites;
+      _showWatchlist = showWatchlist;
       _loaded = true;
       _siteLoading = sections.any((s) =>
-          s.visible && s.source == DiscoverSource.siteCategory);
+          s.visible &&
+          (s.source == DiscoverSource.siteCategory ||
+              s.source == DiscoverSource.embyLibrary));
     });
     if (widget.active) _ensureHomeLoaded();
     await _loadSiteSections(sections, force: forceSite);
@@ -574,11 +605,18 @@ class _HomePageState extends State<_HomePage> {
       final siteJson = m['site'];
       if (siteJson is! Map) return;
       var site = Site.fromJson(siteJson.cast<String, dynamic>());
-      // 快照大 ext 被剥过：凭订阅缓存找回完整站点。
-      final hit = _matchSite(await TvBox.cachedSites(subUrl), site);
-      if (hit != null) site = hit;
+      // Emby 服务器（type9）没有订阅、subUrl 为空：快照本身
+      // 就是完整站点（key/api 都是服务器地址），直接恢复，
+      // 别拿空 subUrl 去查订阅缓存把 site 弄丢。
+      if (subUrl.isNotEmpty && site.type != 9) {
+        // 快照大 ext 被剥过：凭订阅缓存找回完整站点。
+        final hit = _matchSite(await TvBox.cachedSites(subUrl), site);
+        if (hit != null) site = hit;
+      }
       _homeSite = site;
-      _homeSub = subs.where((e) => e.url == subUrl).firstOrNull;
+      _homeSub = subUrl.isEmpty
+          ? null
+          : subs.where((e) => e.url == subUrl).firstOrNull;
     } catch (_) {}
   }
 
@@ -599,9 +637,15 @@ class _HomePageState extends State<_HomePage> {
     } catch (_) {}
   }
 
+  /// 拉首页源首页：spiderForAsync 已分发 type5/6/7 插件、
+  /// type8 Rex 模块、type9 Emby，其余走 TvBox CMS，
+  /// 选哪类源首页（轮播/分类胶囊/最新分区）就切到哪类。
+  /// force = 用户刚切换了源：旧源还在拉也立刻开拉新源，
+  /// 旧结果凭代次丢弃，不覆盖新源内容。
   Future<void> _loadHomeSource({bool force = false}) async {
     final site = _homeSite;
-    if (site == null || _homeLoading) return;
+    if (site == null || (_homeLoading && !force)) return;
+    final gen = ++_homeLoadGen;
     setState(() {
       _homeLoading = true;
       _homeError = null;
@@ -611,7 +655,7 @@ class _HomePageState extends State<_HomePage> {
       final (cats, vods) = spider != null
           ? await spider.home().timeout(const Duration(seconds: 25))
           : await TvBox.home(site).timeout(const Duration(seconds: 25));
-      if (!mounted) return;
+      if (!mounted || gen != _homeLoadGen) return;
       setState(() {
         _homeCats = cats;
         _homeVods = vods;
@@ -621,7 +665,7 @@ class _HomePageState extends State<_HomePage> {
       });
       if (_carousel.hasClients) _carousel.jumpToPage(0);
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || gen != _homeLoadGen) return;
       setState(() {
         _homeLoading = false;
         _homeError = '首页源加载失败，点左上角换一个源试试';
@@ -663,14 +707,71 @@ class _HomePageState extends State<_HomePage> {
   List<Vod> get _homeList =>
       _homeCatId == null ? _homeVods : (_catVods[_homeCatId] ?? const []);
 
-  /// 左上角源选择：订阅列表 -> 展开站点 -> 选中设为首页源。
+  /// 左上角源选择（Rex 式分组）：顶部 chips 分「源 / Rex模块 /
+  /// 插件 / Emby」四组。源/Rex/插件都从订阅展开站点后按
+  /// type 过滤（源=非 5/6/7/8，Rex=8，插件=5/6/7），
+  /// Emby 直接选已添加的服务器。展开订阅只 fetchSites 拉
+  /// 站点列表，不执行插件/Rex 首页；选中后才拉该源首页。
   Future<void> _pickHomeSource() async {
     final subs = _subs;
-    if (subs.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('还没有订阅，先去点播源添加')));
-      return;
+    // Emby 服务器列表是本地存储，打开选择器时读一次即可，
+    // 不联网、不执行任何插件。
+    var embyServers = <EmbyServer>[];
+    try {
+      embyServers = await Store.loadEmbyServers();
+    } catch (_) {}
+    if (!mounted) return;
+
+    const groups = ['源', 'Rex模块', '插件', 'Emby'];
+    bool inGroup(Site s, int g) => switch (g) {
+          1 => s.type == 8,
+          2 => const [5, 6, 7].contains(s.type),
+          _ => !const [5, 6, 7, 8].contains(s.type),
+        };
+    String groupEmptyHint(int g) => switch (g) {
+          1 => '还没有 Rex 模块，先去点播源添加带 Rex 模块的订阅',
+          2 => '还没有插件，先去点播源添加带插件的订阅',
+          3 => '还没添加 Emby 服务器，去资源库添加',
+          _ => '还没有订阅，先去点播源添加订阅',
+        };
+    String expandedEmptyHint(int g) => switch (g) {
+          1 => '这个订阅里没有 Rex 模块',
+          2 => '这个订阅里没有插件',
+          _ => '这个订阅里没有可用站点',
+        };
+    String typeLabel(Site s) => switch (s.type) {
+          5 => 'HG 插件',
+          6 => 'WeBox 插件',
+          7 => 'iDuanju 插件',
+          8 => 'Rex 模块',
+          _ => '',
+        };
+
+    // 选中即切换首页源：清旧内容、存选择、拉新源首页
+    // （轮播/分类胶囊/最新分区随之切换）。
+    void applyPick(Subscription? sub, Site site) {
+      setState(() {
+        _homeSub = sub;
+        _homeSite = site;
+        _homeTried = true;
+        _homeVods = [];
+        _homeCats = [];
+        _catVods.clear();
+        _homeCatId = null;
+        _homeError = null;
+      });
+      _saveHomeSource();
+      _loadHomeSource(force: true);
     }
+
+    // 默认落在当前首页源所属分组，打开就能看到打勾项。
+    var group = switch (_homeSite?.type) {
+      9 => 3,
+      8 => 1,
+      5 || 6 || 7 => 2,
+      _ => 0,
+    };
+
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -690,6 +791,7 @@ class _HomePageState extends State<_HomePage> {
               });
               List<Site> list;
               try {
+                // 只展开站点列表（缓存优先），不执行插件首页。
                 list = await TvBox.cachedSites(sub.url) ??
                     await TvBox.fetchSites(sub.url)
                         .timeout(const Duration(seconds: 30));
@@ -711,8 +813,25 @@ class _HomePageState extends State<_HomePage> {
                     .toList();
             final shownSites = (sites ?? const <Site>[])
                 .where((e) =>
-                    query.isEmpty || e.name.toLowerCase().contains(query))
+                    inGroup(e, group) &&
+                    (query.isEmpty || e.name.toLowerCase().contains(query)))
                 .toList();
+            final shownEmby = embyServers
+                .where((e) =>
+                    query.isEmpty ||
+                    e.name.toLowerCase().contains(query) ||
+                    e.server.toLowerCase().contains(query) ||
+                    e.remark.toLowerCase().contains(query))
+                .toList();
+            final checkIcon = Icon(Icons.check_circle,
+                color: Theme.of(ctx).colorScheme.primary);
+            Widget emptyHint(String text) => Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(text,
+                      style: TextStyle(
+                          color:
+                              Theme.of(ctx).colorScheme.onSurfaceVariant)),
+                );
             return SafeArea(
               child: SizedBox(
                 height: MediaQuery.sizeOf(ctx).height * 0.78,
@@ -727,11 +846,28 @@ class _HomePageState extends State<_HomePage> {
                                 fontSize: 18, fontWeight: FontWeight.w700)),
                       ),
                     ),
+                    // Rex 式分组 chips：切组不重新拉订阅，
+                    // 已展开的站点列表按 type 重新过滤。
+                    SizedBox(
+                      height: 44,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        itemCount: groups.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 8),
+                        itemBuilder: (_, i) => ChoiceChip(
+                          label: Text(groups[i]),
+                          selected: group == i,
+                          onSelected: (_) => setSheet(() => group = i),
+                        ),
+                      ),
+                    ),
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                       child: TextField(
                         decoration: InputDecoration(
-                          hintText: '搜索订阅 / 站点',
+                          hintText:
+                              group == 3 ? '搜索 Emby 服务器' : '搜索订阅 / 站点',
                           prefixIcon: const Icon(Icons.search),
                           filled: true,
                           border: OutlineInputBorder(
@@ -747,70 +883,104 @@ class _HomePageState extends State<_HomePage> {
                     Expanded(
                       child: ListView(
                         children: [
-                          for (final sub in shownSubs) ...[
-                            ListTile(
-                              leading: Icon(sub.pinned
-                                  ? Icons.push_pin
-                                  : Icons.subscriptions_outlined),
-                              title: Text(sub.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
-                              subtitle: sub.remark.isEmpty
-                                  ? null
-                                  : Text(sub.remark,
+                          if (group == 3) ...[
+                            if (embyServers.isEmpty)
+                              emptyHint(groupEmptyHint(3))
+                            else if (shownEmby.isEmpty)
+                              emptyHint('没有匹配的 Emby 服务器')
+                            else
+                              for (final server in shownEmby)
+                                ListTile(
+                                  leading: const Icon(Icons.dns_outlined),
+                                  title: Text(server.name,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis),
-                              trailing: Icon(expanded == sub
-                                  ? Icons.expand_less
-                                  : Icons.expand_more),
-                              onTap: () => expanded == sub
-                                  ? setSheet(() => expanded = null)
-                                  : expand(sub),
-                            ),
-                            if (expanded == sub) ...[
-                              if (loading)
-                                const Padding(
-                                  padding: EdgeInsets.all(20),
-                                  child: Center(
-                                      child: CircularProgressIndicator()),
-                                )
-                              else if (shownSites.isEmpty)
-                                const Padding(
-                                  padding: EdgeInsets.all(20),
-                                  child: Text('这个订阅里没有可用站点'),
-                                )
-                              else
-                                for (final site in shownSites)
-                                  ListTile(
-                                    contentPadding: const EdgeInsets.only(
-                                        left: 56, right: 16),
-                                    leading: const Icon(
-                                        Icons.play_circle_outline),
-                                    title: Text(site.name,
+                                  subtitle: Text(
+                                      server.remark.isEmpty
+                                          ? server.server
+                                          : '${server.server} · ${server.remark}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis),
+                                  trailing: _homeSite?.type == 9 &&
+                                          _homeSite?.api == server.server
+                                      ? checkIcon
+                                      : null,
+                                  onTap: () {
+                                    Navigator.pop(sheetCtx);
+                                    // Emby 无订阅：type9 快照即完整站点，
+                                    // _homeSub=null、保存时 subUrl 为空。
+                                    applyPick(
+                                      null,
+                                      Site(
+                                        key: server.server,
+                                        name: server.name,
+                                        type: 9,
+                                        api: server.server,
+                                      ),
+                                    );
+                                  },
+                                ),
+                          ] else if (subs.isEmpty)
+                            emptyHint(groupEmptyHint(group))
+                          else if (shownSubs.isEmpty)
+                            emptyHint('没有匹配的订阅')
+                          else
+                            for (final sub in shownSubs) ...[
+                              ListTile(
+                                leading: Icon(sub.pinned
+                                    ? Icons.push_pin
+                                    : Icons.subscriptions_outlined),
+                                title: Text(sub.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis),
+                                subtitle: sub.remark.isEmpty
+                                    ? null
+                                    : Text(sub.remark,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis),
-                                    trailing: _homeSite?.key == site.key &&
-                                            _homeSite?.api == site.api
-                                        ? const Icon(Icons.check_circle,
-                                            color: Colors.tealAccent)
-                                        : null,
-                                    onTap: () {
-                                      Navigator.pop(sheetCtx);
-                                      setState(() {
-                                        _homeSub = sub;
-                                        _homeSite = site;
-                                        _homeTried = true;
-                                        _homeVods = [];
-                                        _homeCats = [];
-                                        _catVods.clear();
-                                        _homeCatId = null;
-                                      });
-                                      _saveHomeSource();
-                                      _loadHomeSource(force: true);
-                                    },
-                                  ),
+                                trailing: Icon(expanded == sub
+                                    ? Icons.expand_less
+                                    : Icons.expand_more),
+                                onTap: () => expanded == sub
+                                    ? setSheet(() => expanded = null)
+                                    : expand(sub),
+                              ),
+                              if (expanded == sub) ...[
+                                if (loading)
+                                  const Padding(
+                                    padding: EdgeInsets.all(20),
+                                    child: Center(
+                                        child: CircularProgressIndicator()),
+                                  )
+                                else if (shownSites.isEmpty)
+                                  emptyHint(expandedEmptyHint(group))
+                                else
+                                  for (final site in shownSites)
+                                    ListTile(
+                                      contentPadding: const EdgeInsets.only(
+                                          left: 56, right: 16),
+                                      leading: Icon(switch (group) {
+                                        1 => Icons.widgets_outlined,
+                                        2 => Icons.extension_outlined,
+                                        _ => Icons.play_circle_outline,
+                                      }),
+                                      title: Text(site.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis),
+                                      subtitle: typeLabel(site).isEmpty
+                                          ? null
+                                          : Text(typeLabel(site)),
+                                      trailing: _homeSite?.key == site.key &&
+                                              _homeSite?.api == site.api
+                                          ? checkIcon
+                                          : null,
+                                      onTap: () {
+                                        Navigator.pop(sheetCtx);
+                                        applyPick(sub, site);
+                                      },
+                                    ),
+                              ],
                             ],
-                          ],
                         ],
                       ),
                     ),
@@ -862,29 +1032,74 @@ class _HomePageState extends State<_HomePage> {
     return local;
   }
 
+  /// 站点类区块（siteCategory + embyLibrary）懒加载/渐进显示：
+  /// 并发上限 2，逐个完成逐个 setState 上屏，不等全部拉完；
+  /// 单区块失败/为空只隐藏自己那栏。结果内存缓存 5 分钟
+  /// （force 下拉刷新绕过）。embyLibrary 与 siteCategory
+  /// 同路径：site 快照是 type9 服务器，categoryId 空走
+  /// home 最新、非空走 category 进对应媒体库。
   Future<void> _loadSiteSections(List<DiscoverSection> sections,
       {bool force = false}) async {
     final targets = sections
-        .where((s) => s.visible && s.source == DiscoverSource.siteCategory)
+        .where((s) =>
+            s.visible &&
+            (s.source == DiscoverSource.siteCategory ||
+                s.source == DiscoverSource.embyLibrary))
         .toList();
+    final gen = ++_siteLoadGen;
     if (targets.isEmpty) {
-      if (mounted) setState(() => _siteLoading = false);
+      if (mounted) {
+        setState(() {
+          _siteData = {};
+          _siteDataSig.clear();
+          _siteLoading = false;
+        });
+      }
       return;
     }
-    final results = <String, (Site, List<Vod>)>{};
-    // 各站点分区并发拉，互不拖累；单站失败只隐藏自己那栏。
-    await Future.wait(targets.map((sec) async {
+    String sigOf(DiscoverSection sec) =>
+        '${sec.source.name}|${sec.subUrl}|${sec.categoryId}';
+    // 先清掉签名已变（编辑页改了分类/服务器）或已删分区的旧数据，
+    // 其余旧数据保留到新结果回来，避免刷新时整页闪空。
+    if (mounted) {
+      setState(() {
+        final keep = {for (final sec in targets) sec.id: sigOf(sec)};
+        _siteData.removeWhere((id, _) => _siteDataSig[id] != keep[id]);
+        _siteDataSig.removeWhere((id, _) => _siteDataSig[id] != keep[id]);
+        _siteLoading = true;
+      });
+    }
+
+    // 一栏完成就上屏一栏；失败/为空只摘掉自己那栏。
+    void publish(DiscoverSection sec, (Site, List<Vod>)? data) {
+      if (!mounted || gen != _siteLoadGen) return;
+      setState(() {
+        if (data == null || data.$2.isEmpty) {
+          _siteData.remove(sec.id);
+          _siteDataSig.remove(sec.id);
+        } else {
+          _siteData[sec.id] = data;
+          _siteDataSig[sec.id] = sigOf(sec);
+        }
+      });
+    }
+
+    Future<void> loadOne(DiscoverSection sec) async {
       try {
-        final cacheKey = '${sec.id}|${sec.categoryId}';
+        final cacheKey =
+            '${sec.source.name}|${sec.id}|${sec.subUrl}|${sec.categoryId}';
         final hit = _siteCache[cacheKey];
         if (!force &&
             hit != null &&
             DateTime.now().difference(hit.at) < _siteCacheTtl) {
-          if (hit.vods.isNotEmpty) results[sec.id] = (hit.site, hit.vods);
+          publish(sec, (hit.site, hit.vods));
           return;
         }
         final site = await _resolveSectionSite(sec);
-        if (site == null) return;
+        if (site == null) {
+          publish(sec, null);
+          return;
+        }
         final spider = await spiderForAsync(site);
         final List<Vod> vods;
         if (sec.categoryId.isEmpty) {
@@ -901,25 +1116,42 @@ class _HomePageState extends State<_HomePage> {
                   .timeout(const Duration(seconds: 25));
         }
         _siteCache[cacheKey] = (site: site, vods: vods, at: DateTime.now());
-        if (vods.isNotEmpty) results[sec.id] = (site, vods);
+        publish(sec, (site, vods));
       } catch (_) {
         // 站点挂了/超时/类型不支持：该分区隐藏，首页其余照常。
+        publish(sec, null);
       }
-    }));
-    if (!mounted) return;
-    setState(() {
-      _siteData = results;
-      _siteLoading = false;
-    });
+    }
+
+    // 并发上限 2 的 worker 池：慢站/插件不占满、互不拖累，
+    // 快的先显示。
+    var next = 0;
+    Future<void> worker() async {
+      while (next < targets.length) {
+        if (gen != _siteLoadGen) return; // 新一轮已启动，旧池停工
+        await loadOne(targets[next++]);
+      }
+    }
+
+    await Future.wait([
+      for (var i = 0; i < 2 && i < targets.length; i++) worker(),
+    ]);
+    if (!mounted || gen != _siteLoadGen) return;
+    setState(() => _siteLoading = false);
   }
 
   /// 分区里存的是站点快照（大 ext 被剥掉，见 discover_layout）：
   /// 先凭订阅链接在缓存里找回完整站点（也顺带吃订阅更新），
   /// 找不回且快照缺 ext 的爬虫/插件站再拉一次订阅展开，
   /// 还找不回就用快照硬上，拉不到数据分区自动隐藏。
+  /// embyLibrary 例外：subUrl 存的是服务器地址、快照 type9
+  /// 本身完整，直接用快照，不拿服务器地址去查订阅缓存。
   Future<Site?> _resolveSectionSite(DiscoverSection sec) async {
     final snap = sec.site;
     if (snap == null) return null;
+    if (sec.source == DiscoverSource.embyLibrary || snap.type == 9) {
+      return snap;
+    }
     if (sec.subUrl.isEmpty) return snap;
     try {
       final hit = _matchSite(await TvBox.cachedSites(sec.subUrl), snap);
@@ -1004,6 +1236,9 @@ class _HomePageState extends State<_HomePage> {
                 ))
             .toList();
       case DiscoverSource.siteCategory:
+      case DiscoverSource.embyLibrary:
+        // 两者同路径：_loadSiteSections 拉好的 (站点, 影片) 直接渲染，
+        // Emby 条目点开走 DetailPage（type9 站点快照）。
         final data = _siteData[sec.id];
         if (data == null) return const [];
         final (site, vods) = data;
@@ -1362,9 +1597,66 @@ class _HomePageState extends State<_HomePage> {
     }
   }
 
+  /// 继续观看/收藏/待看专用：一行横滑小图（宽 84、海报高 118、
+  /// 标题 1-2 行小字），不管分区 style 如何都这样渲染，
+  /// 不占大版面。副标题（集数/类型）一行小字跟在标题下。
+  Widget _smallHScroll(List<_DiscoverItem> items) {
+    final list = items.take(20).toList();
+    return SizedBox(
+      height: 176,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        itemCount: list.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (ctx, i) {
+          final item = list[i];
+          return GestureDetector(
+            onTap: item.onTap,
+            child: SizedBox(
+              width: 84,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                      height: 118, child: _itemPoster(item, badge: false)),
+                  const SizedBox(height: 5),
+                  Text(item.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          fontSize: 12.5,
+                          height: 1.15,
+                          fontWeight: FontWeight.w600)),
+                  if (item.subtitle.isNotEmpty)
+                    Text(item.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 11,
+                            color: Theme.of(context)
+                                .colorScheme
+                                .onSurfaceVariant)),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   /// 一个分区；隐藏/空/站点拉取失败返回 null 不占位。
+  /// 继续观看/收藏/待看还受首页开关控制，关了整栏不显示。
   Widget? _sectionWidget(DiscoverSection sec) {
     if (!sec.visible) return null;
+    final smallRow = switch (sec.source) {
+      DiscoverSource.continueWatching => _showContinueWatching,
+      DiscoverSource.favorites => _showFavorites,
+      DiscoverSource.watchlist => _showWatchlist,
+      _ => null,
+    };
+    if (smallRow == false) return null;
     if (sec.source == DiscoverSource.mediaEntries) {
       // 媒体入口默认不带标题（旧观感），用户改过标题才显示。
       return Column(
@@ -1381,7 +1673,10 @@ class _HomePageState extends State<_HomePage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _title(sec.displayTitle, onMore: _edit),
-        _sectionBody(sec, items),
+        if (smallRow != null)
+          _smallHScroll(items)
+        else
+          _sectionBody(sec, items),
       ],
     );
   }
@@ -1392,10 +1687,13 @@ class _HomePageState extends State<_HomePage> {
     final cs = Theme.of(context).colorScheme;
     final name = _homeSite?.name ?? '选择源';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      padding: EdgeInsets.zero,
       child: Row(
         children: [
-          Flexible(
+          // 胶囊占满可用空间（编辑/搜索按钮固定宽），
+          // 源名完整显示：禁止省略号截断，长名靠 FittedBox
+          // 自动缩字号（曾只显示「选…」）。
+          Expanded(
             child: Material(
               color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
               borderRadius: BorderRadius.circular(28),
@@ -1405,17 +1703,21 @@ class _HomePageState extends State<_HomePage> {
                 child: Padding(
                   padding:
                       const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  child: Row(children: [
                     Icon(Icons.play_circle_fill, size: 20, color: cs.primary),
                     const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                              color: cs.primary)),
+                    Expanded(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(name,
+                            softWrap: false,
+                            maxLines: 1,
+                            style: TextStyle(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                                color: cs.primary)),
+                      ),
                     ),
                     const SizedBox(width: 2),
                     Icon(Icons.keyboard_arrow_down, color: cs.primary),
@@ -1424,21 +1726,31 @@ class _HomePageState extends State<_HomePage> {
               ),
             ),
           ),
-          const Spacer(),
-          IconButton(
-            tooltip: '编辑分区',
-            icon: const Icon(Icons.tune),
-            onPressed: _edit,
-          ),
-          Material(
-            color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
-            shape: const CircleBorder(),
+          const SizedBox(width: 4),
+          SizedBox(
+            width: 44,
+            height: 44,
             child: IconButton(
-              tooltip: '搜索',
-              icon: Icon(Icons.search, color: cs.primary),
-              onPressed: () => Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const SearchPage()),
+              tooltip: '编辑分区',
+              padding: EdgeInsets.zero,
+              icon: const Icon(Icons.tune),
+              onPressed: _edit,
+            ),
+          ),
+          SizedBox(
+            width: 44,
+            height: 44,
+            child: Material(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
+              shape: const CircleBorder(),
+              child: IconButton(
+                tooltip: '搜索',
+                padding: EdgeInsets.zero,
+                icon: Icon(Icons.search, color: cs.primary),
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const SearchPage()),
+                ),
               ),
             ),
           ),
@@ -1706,9 +2018,8 @@ class _HomePageState extends State<_HomePage> {
             ],
           ),
         ),
-        child: SafeArea(
-          bottom: false,
-          child: RefreshIndicator(
+        child: Stack(children: [
+          RefreshIndicator(
             onRefresh: () async {
               _homeTried = true;
               await Future.wait([
@@ -1718,8 +2029,9 @@ class _HomePageState extends State<_HomePage> {
             },
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
+              // 顶部留出固定顶栏高度，轮播在其下、滚动时透过毛玻璃。
+              padding: const EdgeInsets.only(top: 60),
               children: [
-                _homeTopBar(),
                 if (_homeLoading && _homeVods.isEmpty)
                   const Padding(
                     padding: EdgeInsets.all(36),
@@ -1738,7 +2050,7 @@ class _HomePageState extends State<_HomePage> {
                         if (_siteLoading) ...[
                           const CircularProgressIndicator(),
                           const SizedBox(height: 16),
-                          Text('正在加载站点分区…',
+                          Text('正在加载分区…',
                               style: TextStyle(color: cs.onSurfaceVariant)),
                         ] else ...[
                           Text(
@@ -1760,7 +2072,14 @@ class _HomePageState extends State<_HomePage> {
               ],
             ),
           ),
-        ),
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: StickyGlassTopBar(
+                includeTopInset: false, child: _homeTopBar()),
+          ),
+        ]),
       ),
     );
   }

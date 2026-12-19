@@ -18,9 +18,12 @@ import '../services/media_sources.dart';
 import '../services/source_detect.dart';
 import '../services/zip_import.dart';
 import '../services/tvbox.dart';
+import '../services/local_files.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
 import 'emby_page.dart';
+import 'cloud_drive_page.dart';
+import '../services/cloud_drives.dart';
 import 'guangya_page.dart';
 import 'group_picker.dart';
 import 'html_page.dart';
@@ -155,8 +158,8 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  String _normKey(String url) => url.startsWith('file://')
-      ? url.trim().toLowerCase()
+  String _normKey(String url) => LocalFiles.isLocalRef(url)
+      ? LocalFiles.storedRef(url).trim().toLowerCase()
       : TvBox.normalizeUrl(url).trim().toLowerCase();
 
   /// 重复导入提示：只问是否覆盖（覆盖 / 取消），不重复导入。
@@ -230,7 +233,7 @@ class _HomePageState extends State<HomePage> {
               ? asked.name
               : fileName.replaceAll(
                   RegExp(r'\.(db|sqlite)$', caseSensitive: false), ''),
-          url: Uri.file(dest.path).toString(),
+          url: 'imported_files/$fileName',
           group: asked.group,
           userNamed: asked.userNamed,
         ));
@@ -286,7 +289,7 @@ class _HomePageState extends State<HomePage> {
       if (detected.format == 'rexenc') {
         // REXENC：AES-256-GCM，内容密钥被 Rex 主密钥包裹，
         // Sorce 无主密钥无法解密，添加时就说清，不存进去点开才报错。
-        _toast('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，请添加明文版 .js 链接');
+        _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
         return;
       }
       if (detected.format == 'rex' && !asked.userNamed) {
@@ -613,7 +616,7 @@ class _HomePageState extends State<HomePage> {
         await _saveSub(Subscription(
           name: f.name.replaceAll(
               RegExp(r'\.(db|sqlite3?)$', caseSensitive: false), ''),
-          url: Uri.file(dest.path).toString(),
+          url: 'imported_files/${f.name}',
           group: group,
         ));
         await _load();
@@ -630,7 +633,7 @@ class _HomePageState extends State<HomePage> {
         if (zip.format == 'sqlite') {
           await _saveSub(Subscription(
             name: zip.name,
-            url: Uri.directory(zip.dir).toString(),
+            url: '${LocalFiles.storedRef(zip.dir)}/',
             group: group,
           ));
           await _load();
@@ -641,7 +644,7 @@ class _HomePageState extends State<HomePage> {
           final entry = MediaSourceEntry(
             kind: MediaKind.audiobook,
             name: zip.name,
-            origin: Uri.directory(zip.dir).toString(),
+            origin: '${LocalFiles.storedRef(zip.dir)}/',
             format: 'ctts',
             addedAtMs: DateTime.now().millisecondsSinceEpoch,
             version: zip.version,
@@ -673,7 +676,7 @@ class _HomePageState extends State<HomePage> {
               orElse: () => 'index.js');
           final sub = Subscription(
             name: '${zip.name}（猫源·引擎待接入）',
-            url: Uri.file('${zip.dir}/$indexRel').toString(),
+            url: '${LocalFiles.storedRef(zip.dir)}/$indexRel',
             group: group,
           );
           await _saveSub(sub);
@@ -708,6 +711,10 @@ class _HomePageState extends State<HomePage> {
       String fileName, List<int> bytes, String group) async {
     final text = utf8.decode(bytes, allowMalformed: true);
     final detected = SourceDetect.detect(text, fileName: fileName);
+    if (detected.format == 'rexenc') {
+      _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
+      return;
+    }
     if (detected.format == 'unknown') {
       _toast('识别不了「$fileName」的格式，检查文件是否完整');
       return;
@@ -733,8 +740,10 @@ class _HomePageState extends State<HomePage> {
       final entry = MediaSourceEntry(
         kind: mediaKind,
         name: MediaSources.suggestName(
-            Uri.file(dest.path).toString(), text, detected.format),
-        origin: Uri.file(dest.path).toString(),
+            'media_sources/${mediaKind.name}/$fileName',
+            text,
+            detected.format),
+        origin: 'media_sources/${mediaKind.name}/$fileName',
         format: detected.format,
         addedAtMs: DateTime.now().millisecondsSinceEpoch,
         version: version,
@@ -777,7 +786,7 @@ class _HomePageState extends State<HomePage> {
     }
     final sub = Subscription(
       name: displayName,
-      url: Uri.file(dest.path).toString(),
+      url: 'imported_files/$fileName',
       version: version,
       group: group,
     );
@@ -833,9 +842,10 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _openSubscription(Subscription sub,
       {bool forceFresh = false}) async {
-    if (sub.url.startsWith('file://') &&
+    if (LocalFiles.isLocalRef(sub.url) &&
         sub.url.toLowerCase().endsWith('/index.js')) {
-      final dir = TvBox.filePath(sub.url).replaceAll(RegExp(r'/[^/]+$'), '');
+      final dir = (await LocalFiles.resolvePath(sub.url))
+          .replaceAll(RegExp(r'/[^/]+$'), '');
       if (await File('$dir/index.config.js').exists()) {
         _toast('猫源是 Node 服务端 bundle（Fastify 本地服务），'
             '当前版本引擎待接入，暂不能直接播放');
@@ -887,8 +897,13 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       if (!mounted) return;
       Navigator.pop(context);
+      final msg = '$e'.replaceFirst('Exception: ', '');
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('订阅加载失败：$e')),
+        SnackBar(
+            content: Text(msg.contains('PathNotFoundException') ||
+                    msg.contains('No such file')
+                ? LocalFiles.missingMessage(sub.url)
+                : '订阅加载失败：$msg')),
       );
     }
   }
@@ -1326,7 +1341,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   String _hostOf(String url) {
-    if (url.startsWith('file://')) return '从文件添加';
+    if (LocalFiles.isLocalRef(url)) return '从文件添加';
     return Uri.tryParse(url)?.host ?? url;
   }
 
@@ -1673,14 +1688,26 @@ class _HomePageState extends State<HomePage> {
                   if (show('网盘')) ...[
                     _sectionHead('网盘'),
                     _grid([
+                      for (final (kind, icon, color, sub) in [
+                        (CloudKind.quark, Icons.cloud, Colors.lightBlue,
+                            '扫码/Cookie'),
+                        (CloudKind.uc, Icons.cloud, Colors.orange, 'Cookie'),
+                        (CloudKind.pan115, Icons.storage, Colors.teal,
+                            '扫码/Cookie'),
+                        (CloudKind.tianyi, Icons.cloud, Colors.redAccent,
+                            'Cookie'),
+                        (CloudKind.baidu, Icons.cloud, Colors.indigoAccent,
+                            'Cookie'),
+                      ])
+                        _gridCard(icon, color, kind.label, sub,
+                            () => Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                    builder: (_) =>
+                                        CloudDrivePage(kind: kind)))),
                       for (final (name, icon, color) in [
-                        ('夸克', Icons.cloud, Colors.lightBlue),
-                        ('UC', Icons.cloud, Colors.orange),
-                        ('115 网盘', Icons.storage, Colors.teal),
-                        ('天翼云盘', Icons.cloud, Colors.redAccent),
                         ('123 云盘', Icons.storage, Colors.green),
                         ('移动云盘', Icons.cloud, Colors.blue),
-                        ('百度网盘', Icons.cloud, Colors.indigoAccent),
                         ('阿里云盘', Icons.cloud, Colors.deepPurpleAccent),
                         ('迅雷', Icons.bolt, Colors.blueAccent),
                       ])
@@ -1700,7 +1727,7 @@ class _HomePageState extends State<HomePage> {
                     ]),
                     Padding(
                       padding: const EdgeInsets.only(top: 10),
-                      child: Text('光鸭已接入；其余网盘登录后续版本加上。',
+                      child: Text('光鸭/115/夸克可扫码；UC/百度/天翼粘贴 Cookie。凭据只存本机。',
                           style: TextStyle(color: cs.onSurfaceVariant)),
                     ),
                   ],

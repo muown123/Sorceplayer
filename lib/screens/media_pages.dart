@@ -16,6 +16,7 @@ import '../services/hd_image.dart';
 import '../services/favorites.dart';
 import '../services/plugin_registry.dart';
 import '../services/file_pick.dart';
+import '../services/local_files.dart';
 import '../services/media_sources.dart';
 import '../services/music_player_service.dart';
 import '../services/tvbox.dart';
@@ -227,7 +228,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
         final entry = MediaSourceEntry(
           kind: MediaKind.audiobook,
           name: zip.name,
-          origin: Uri.directory(zip.dir).toString(),
+          origin: '${LocalFiles.storedRef(zip.dir)}/',
           format: 'ctts',
           addedAtMs: DateTime.now().millisecondsSinceEpoch,
           version: zip.version,
@@ -259,7 +260,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
               : 'zip 里没有可识别的${kind.label}源')));
       return false;
     }
-    origin = Uri.file(dest.path).toString();
+    origin = 'media_sources/${kind.name}/${f.name}';
     if (!context.mounted) return false;
     // 先识别/问覆盖再写文件，取消时不破坏旧文件。
     return _saveEntry(context, kind, origin,

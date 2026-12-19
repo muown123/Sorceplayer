@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -1020,6 +1021,19 @@ class _DetailPageState extends State<DetailPage> {
     final vod = _detail ?? widget.vod;
     return Scaffold(
       appBar: AppBar(
+        // 固定顶栏毛玻璃：滚动时内容在其下透出，不随内容滚走。
+        backgroundColor: Theme.of(context)
+            .colorScheme
+            .surface
+            .withValues(alpha: 0.55),
+        surfaceTintColor: Colors.transparent,
+        elevation: 0,
+        flexibleSpace: ClipRect(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+            child: const SizedBox.expand(),
+          ),
+        ),
         title: const SizedBox.shrink(),
         actions: [
           IconButton(

@@ -7,10 +7,39 @@ import '../services/store.dart';
 import '../services/tvbox.dart';
 import '../widgets/confirm_delete.dart';
 
-/// 发现页分区编辑（仿 Rex 首页编排编辑模式）：
+/// 添加分区弹层的选择：本地数据源，或站点/Emby 栏目入口。
+enum _AddKind { local, siteCategory, rexModule, plugin, embyLibrary }
+
+class _AddChoice {
+  final _AddKind kind;
+
+  /// kind == local 时的本地数据源，其余为 null。
+  final DiscoverSource? localSource;
+
+  const _AddChoice.local(DiscoverSource source)
+      : kind = _AddKind.local,
+        localSource = source;
+  const _AddChoice.siteCategory()
+      : kind = _AddKind.siteCategory,
+        localSource = null;
+  const _AddChoice.rexModule()
+      : kind = _AddKind.rexModule,
+        localSource = null;
+  const _AddChoice.plugin()
+      : kind = _AddKind.plugin,
+        localSource = null;
+  const _AddChoice.embyLibrary()
+      : kind = _AddKind.embyLibrary,
+        localSource = null;
+}
+
+/// 自定义首页分区编辑（仿 Rex 首页编排编辑模式）：
 /// 拖动排序 / 显隐 / 改标题 / 换样式 / 增删分区 / 恢复默认，
-/// 每步改动即存，发现页返回后按新编排渲染。
-/// 添加「订阅站点分类」时从已有订阅展开站点再选分类（可选首页）。
+/// 每步改动即存，返回首页后按新编排渲染。
+/// 添加分区可加本地区块（继续观看/收藏/待看/最近历史/媒体入口）、
+/// 源分类/首页栏目、Rex 模块栏目、插件栏目与 Emby 库：
+/// 前三类站点栏目从已有订阅展开站点再选分类（可选首页），
+/// Emby 库先选服务器再选媒体库（可选最新）。
 class DiscoverEditPage extends StatefulWidget {
   const DiscoverEditPage({super.key});
 
@@ -44,6 +73,7 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
         DiscoverSource.recentHistory => Icons.history,
         DiscoverSource.mediaEntries => Icons.apps,
         DiscoverSource.siteCategory => Icons.dns_outlined,
+        DiscoverSource.embyLibrary => Icons.video_library_outlined,
       };
 
   Future<void> _rename(DiscoverSection sec) async {
@@ -57,9 +87,11 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
           autofocus: true,
           maxLength: 20,
           decoration: InputDecoration(
-            hintText: sec.source == DiscoverSource.siteCategory
-                ? '留空用站点名'
-                : '留空用「${sec.source.label}」',
+            hintText: switch (sec.source) {
+              DiscoverSource.siteCategory => '留空用站点名',
+              DiscoverSource.embyLibrary => '留空用「服务器 · 库名/最新」',
+              _ => '留空用「${sec.source.label}」',
+            },
           ),
           onSubmitted: (v) => Navigator.pop(ctx, v),
         ),
@@ -124,7 +156,7 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
     final ok = await confirmDelete(
       context,
       title: '删除分区',
-      content: '删除发现页分区「${sec.displayTitle}」？数据本身（收藏/历史等）不受影响，之后可重新添加。',
+      content: '删除首页分区「${sec.displayTitle}」？数据本身（收藏/历史等）不受影响，之后可重新添加。',
     );
     if (!ok || !mounted) return;
     setState(() => _sections.removeWhere((s) => s.id == sec.id));
@@ -135,7 +167,7 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
     final ok = await confirmDelete(
       context,
       title: '恢复默认编排',
-      content: '发现页分区恢复为默认（媒体入口 / 继续观看 / 我的收藏 / 待看），当前编排和站点分区会被清掉。',
+      content: '首页分区恢复为默认（媒体入口 / 继续观看 / 我的收藏 / 待看），当前编排和站点/Emby 分区会被清掉。',
       confirmLabel: '恢复默认',
     );
     if (!ok || !mounted) return;
@@ -144,54 +176,115 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
   }
 
   Future<void> _addSection() async {
-    final picked = await showModalBottomSheet<DiscoverSource>(
+    final picked = await showModalBottomSheet<_AddChoice>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+      isScrollControlled: true,
+      builder: (ctx) {
+        Widget groupHeader(String text) => Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 2),
               child: Align(
                 alignment: Alignment.centerLeft,
-                child: Text('添加分区',
-                    style:
-                        TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+                child: Text(
+                  text,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                  ),
+                ),
               ),
+            );
+        Widget localTile(DiscoverSource source) {
+          // 本地数据源只允许一份（重复没意义）；站点/Emby 分区可加多份。
+          final exists = _sections.any((sec) => sec.source == source);
+          return ListTile(
+            leading: Icon(_sourceIcon(source)),
+            title: Text(source.label),
+            subtitle: Text(exists ? '已在首页' : source.hint),
+            trailing: exists ? const Icon(Icons.check) : null,
+            enabled: !exists,
+            onTap: () => Navigator.pop(ctx, _AddChoice.local(source)),
+          );
+        }
+
+        return SafeArea(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('添加分区',
+                        style: TextStyle(
+                            fontSize: 17, fontWeight: FontWeight.w600)),
+                  ),
+                ),
+                groupHeader('本地'),
+                localTile(DiscoverSource.continueWatching),
+                localTile(DiscoverSource.favorites),
+                localTile(DiscoverSource.watchlist),
+                localTile(DiscoverSource.recentHistory),
+                localTile(DiscoverSource.mediaEntries),
+                groupHeader('源与插件'),
+                ListTile(
+                  leading: const Icon(Icons.dns_outlined),
+                  title: const Text('源分类 / 首页栏目'),
+                  subtitle: const Text('从已有订阅里选一个站点，再选分类或站点首页最新'),
+                  onTap: () =>
+                      Navigator.pop(ctx, const _AddChoice.siteCategory()),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.extension_outlined),
+                  title: const Text('Rex 模块栏目'),
+                  subtitle: const Text('从已有订阅里选一个 Rex 模块，再选分类或首页最新'),
+                  onTap: () =>
+                      Navigator.pop(ctx, const _AddChoice.rexModule()),
+                ),
+                ListTile(
+                  leading: const Icon(Icons.widgets_outlined),
+                  title: const Text('插件栏目'),
+                  subtitle:
+                      const Text('从已有订阅里选一个 HG / WeBox / iDuanju 插件，再选分类'),
+                  onTap: () => Navigator.pop(ctx, const _AddChoice.plugin()),
+                ),
+                groupHeader('Emby'),
+                ListTile(
+                  leading: Icon(_sourceIcon(DiscoverSource.embyLibrary)),
+                  title: Text(DiscoverSource.embyLibrary.label),
+                  subtitle: Text(DiscoverSource.embyLibrary.hint),
+                  onTap: () =>
+                      Navigator.pop(ctx, const _AddChoice.embyLibrary()),
+                ),
+                const SizedBox(height: 8),
+              ],
             ),
-            for (final source in DiscoverSource.values)
-              Builder(builder: (ctx) {
-                // 本地数据源只允许一份（重复没意义）；站点分类可加多份。
-                final exists = source != DiscoverSource.siteCategory &&
-                    _sections.any((s) => s.source == source);
-                return ListTile(
-                  leading: Icon(_sourceIcon(source)),
-                  title: Text(source.label),
-                  subtitle: Text(exists ? '已在发现页' : source.hint),
-                  trailing: exists ? const Icon(Icons.check) : null,
-                  enabled: !exists,
-                  onTap: () => Navigator.pop(ctx, source),
-                );
-              }),
-              const SizedBox(height: 8),
-            ],
           ),
-        ),
-      ),
+        );
+      },
     );
     if (picked == null || !mounted) return;
-    if (picked != DiscoverSource.siteCategory) {
-      setState(() => _sections.add(DiscoverSection.local(picked)));
-      _persist();
-      return;
+    switch (picked.kind) {
+      case _AddKind.local:
+        setState(
+            () => _sections.add(DiscoverSection.local(picked.localSource!)));
+        _persist();
+      case _AddKind.siteCategory:
+        await _addSiteSection();
+      case _AddKind.rexModule:
+        await _addSiteSection(filterTypes: const {8});
+      case _AddKind.plugin:
+        await _addSiteSection(filterTypes: const {5, 6, 7});
+      case _AddKind.embyLibrary:
+        await _addEmbySection();
     }
-    await _addSiteSection();
   }
 
   /// 选订阅 -> 展开站点 -> 选分类（或站点首页）-> 落分区。
+  /// [filterTypes] 非空时站点列表只显示这些 type（Rex=8，插件=5/6/7）。
   /// 任一步取消/失败都不加分区、不白屏，错误给明确提示。
-  Future<void> _addSiteSection() async {
+  Future<void> _addSiteSection({Set<int>? filterTypes}) async {
     final sub = await Navigator.push<Subscription>(
       context,
       MaterialPageRoute(builder: (_) => const _PickSubscriptionPage()),
@@ -199,7 +292,10 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
     if (sub == null || !mounted) return;
     final site = await Navigator.push<Site>(
       context,
-      MaterialPageRoute(builder: (_) => _PickSitePage(subscription: sub)),
+      MaterialPageRoute(
+        builder: (_) =>
+            _PickSitePage(subscription: sub, filterTypes: filterTypes),
+      ),
     );
     if (site == null || !mounted) return;
     final cat = await Navigator.push<(String, String)>(
@@ -217,14 +313,65 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
     setState(() => _sections.add(sec));
     _persist();
     ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已添加分区「${sec.displayTitle}」，返回发现页查看')));
+        SnackBar(content: Text('已添加分区「${sec.displayTitle}」，返回首页查看')));
+  }
+
+  /// 选 Emby/Jellyfin 服务器 -> 选媒体库（或最新）-> 落分区。
+  /// 没有服务器时提示先去资源库添加，不加分区。
+  Future<void> _addEmbySection() async {
+    final servers = await Store.loadEmbyServers();
+    if (!mounted) return;
+    if (servers.isEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('还没有 Emby 服务器'),
+          content: const Text(
+              '先去「资源库」添加 Emby/Jellyfin 服务器，再回来把它的媒体库或最新加到首页。'),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('知道了'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    final server = await Navigator.push<EmbyServer>(
+      context,
+      MaterialPageRoute(
+          builder: (_) => _PickEmbyServerPage(servers: servers)),
+    );
+    if (server == null || !mounted) return;
+    // 用 type 9 站点复用选分类页：分类即媒体库，空 id 即最新。
+    final site = Site(
+      key: server.server,
+      name: server.name,
+      type: 9,
+      api: server.server,
+    );
+    final cat = await Navigator.push<(String, String)>(
+      context,
+      MaterialPageRoute(builder: (_) => _PickCategoryPage(site: site)),
+    );
+    if (cat == null || !mounted) return;
+    final sec = DiscoverSection.embyLibrary(
+      server: server,
+      categoryId: cat.$1,
+      categoryName: cat.$2,
+    );
+    setState(() => _sections.add(sec));
+    _persist();
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已添加分区「${sec.displayTitle}」，返回首页查看')));
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('编辑发现页'),
+        title: const Text('自定义首页'),
         actions: [
           IconButton(
             tooltip: '恢复默认编排',
@@ -245,7 +392,7 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
                   child: Padding(
                     padding: const EdgeInsets.all(32),
                     child: Text(
-                      '发现页现在是空的\n点右下角「添加分区」加回来，或右上角恢复默认',
+                      '首页现在是空的\n点右下角「添加分区」加回来，或右上角恢复默认',
                       textAlign: TextAlign.center,
                       style: TextStyle(
                           color: Theme.of(context)
@@ -415,7 +562,7 @@ class _PickSubscriptionPageState extends State<_PickSubscriptionPage> {
               ? const Center(
                   child: Padding(
                     padding: EdgeInsets.all(32),
-                    child: Text('还没有点播订阅\n先去点播源页添加订阅，再回来加站点分区',
+                    child: Text('还没有点播订阅\n先去点播源页添加订阅，再回来加首页分区',
                         textAlign: TextAlign.center),
                   ),
                 )
@@ -464,9 +611,12 @@ class _PickSubscriptionPageState extends State<_PickSubscriptionPage> {
 }
 
 /// 展开订阅选站点（站点可能很多，带搜索）。
+/// [filterTypes] 非空时只显示这些 type 的站点
+/// （Rex 模块栏目传 {8}，插件栏目传 {5, 6, 7}），无符合站点时给提示。
 class _PickSitePage extends StatefulWidget {
   final Subscription subscription;
-  const _PickSitePage({required this.subscription});
+  final Set<int>? filterTypes;
+  const _PickSitePage({required this.subscription, this.filterTypes});
 
   @override
   State<_PickSitePage> createState() => _PickSitePageState();
@@ -531,9 +681,29 @@ class _PickSitePageState extends State<_PickSitePage> {
         _ => '类型 ${s.type}',
       };
 
+  /// 按 filterTypes 过滤后的站点（未过滤时即全部）。
+  List<Site> get _filteredSites {
+    final types = widget.filterTypes;
+    if (types == null) return _sites;
+    return _sites.where((site) => types.contains(site.type)).toList();
+  }
+
+  /// 过滤后为空时的提示文案（按入口区分 Rex/插件/通用）。
+  String get _emptyFilterHint {
+    final types = widget.filterTypes;
+    if (types != null && types.length == 1 && types.contains(8)) {
+      return '这个订阅里没有 Rex 模块\n换一个含 Rex 模块的订阅再试';
+    }
+    if (types != null && types.contains(5)) {
+      return '这个订阅里没有插件（HG / WeBox / iDuanju）\n换一个含插件的订阅再试';
+    }
+    return '这个订阅里没有符合类型的站点\n换一个订阅再试';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final list = _sites
+    final filtered = _filteredSites;
+    final list = filtered
         .where((s) => s.name.toLowerCase().contains(_query.toLowerCase()))
         .toList();
     return Scaffold(
@@ -558,13 +728,21 @@ class _PickSitePageState extends State<_PickSitePage> {
                 )
               : _sites.isEmpty
                   ? const Center(child: Text('这个订阅里没有站点'))
-                  : Column(
+                  : filtered.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(32),
+                            child: Text(_emptyFilterHint,
+                                textAlign: TextAlign.center),
+                          ),
+                        )
+                      : Column(
                       children: [
                         Padding(
                           padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                           child: TextField(
                             decoration: InputDecoration(
-                              hintText: '搜索站点（共 ${_sites.length} 个）',
+                              hintText: '搜索站点（共 ${filtered.length} 个）',
                               prefixIcon: const Icon(Icons.search),
                               border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(28),
@@ -577,21 +755,26 @@ class _PickSitePageState extends State<_PickSitePage> {
                           ),
                         ),
                         Expanded(
-                          child: ListView.builder(
-                            padding: const EdgeInsets.only(bottom: 32),
-                            itemCount: list.length,
-                            itemBuilder: (ctx, i) {
-                              final site = list[i];
-                              return ListTile(
-                                leading: const Icon(Icons.dns_outlined),
-                                title: Text(site.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                                subtitle: Text(_typeLabel(site)),
-                                onTap: () => Navigator.pop(context, site),
-                              );
-                            },
-                          ),
+                          child: list.isEmpty
+                              ? const Center(child: Text('没有搜到站点'))
+                              : ListView.builder(
+                                  padding:
+                                      const EdgeInsets.only(bottom: 32),
+                                  itemCount: list.length,
+                                  itemBuilder: (ctx, i) {
+                                    final site = list[i];
+                                    return ListTile(
+                                      leading:
+                                          const Icon(Icons.dns_outlined),
+                                      title: Text(site.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis),
+                                      subtitle: Text(_typeLabel(site)),
+                                      onTap: () =>
+                                          Navigator.pop(context, site),
+                                    );
+                                  },
+                                ),
                         ),
                       ],
                     ),
@@ -600,7 +783,8 @@ class _PickSitePageState extends State<_PickSitePage> {
 }
 
 /// 选分类：站点首页（最新）或某个分类。
-/// 拉分类失败仍可添加「站点首页」分区（发现页拉不到会自动隐藏）。
+/// Emby 服务器（type 9）复用本页：分类即媒体库，空 id 即最新。
+/// 拉分类失败仍可添加「站点首页/最新」分区（首页拉不到会自动隐藏）。
 class _PickCategoryPage extends StatefulWidget {
   final Site site;
   const _PickCategoryPage({required this.site});
@@ -645,15 +829,18 @@ class _PickCategoryPageState extends State<_PickCategoryPage> {
 
   @override
   Widget build(BuildContext context) {
+    final isEmby = widget.site.type == 9;
     return Scaffold(
       appBar: AppBar(title: Text(widget.site.name)),
       body: ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
           ListTile(
-            leading: const Icon(Icons.home_outlined),
-            title: const Text('站点首页（最新）'),
-            subtitle: const Text('分区展示该站首页最新列表'),
+            leading: Icon(
+                isEmby ? Icons.new_releases_outlined : Icons.home_outlined),
+            title: Text(isEmby ? '最新' : '站点首页（最新）'),
+            subtitle: Text(
+                isEmby ? '分区展示该服务器最新入库' : '分区展示该站首页最新列表'),
             onTap: () => Navigator.pop(context, ('', '')),
           ),
           const Divider(height: 1),
@@ -666,25 +853,63 @@ class _PickCategoryPageState extends State<_PickCategoryPage> {
             Padding(
               padding: const EdgeInsets.all(20),
               child: Text(
-                '分类拉取失败：$_error\n仍可添加上面的「站点首页」分区；'
-                '发现页拉不到数据时该分区会自动隐藏，不会白屏。',
+                isEmby
+                    ? '媒体库拉取失败：$_error\n仍可添加上面的「最新」分区；'
+                        '首页拉不到数据时该分区会自动隐藏，不会白屏。'
+                    : '分类拉取失败：$_error\n仍可添加上面的「站点首页」分区；'
+                        '首页拉不到数据时该分区会自动隐藏，不会白屏。',
                 style: TextStyle(
                     color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),
             )
           else if (_cats.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(20),
-              child: Text('该站没有分类，只能用站点首页'),
+            Padding(
+              padding: const EdgeInsets.all(20),
+              child: Text(isEmby ? '该服务器没有媒体库，只能用最新' : '该站没有分类，只能用站点首页'),
             )
           else
             for (final cat in _cats)
               ListTile(
-                leading: const Icon(Icons.category_outlined),
+                leading: Icon(isEmby
+                    ? Icons.video_library_outlined
+                    : Icons.category_outlined),
                 title: Text(cat.name),
                 onTap: () => Navigator.pop(context, (cat.id, cat.name)),
               ),
         ],
+      ),
+    );
+  }
+}
+
+/// 选 Emby/Jellyfin 服务器（资源库里已添加的）。
+class _PickEmbyServerPage extends StatelessWidget {
+  final List<EmbyServer> servers;
+  const _PickEmbyServerPage({required this.servers});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('选 Emby 服务器')),
+      body: ListView.builder(
+        padding: const EdgeInsets.only(bottom: 32),
+        itemCount: servers.length,
+        itemBuilder: (ctx, i) {
+          final server = servers[i];
+          return ListTile(
+            leading: const Icon(Icons.video_library_outlined),
+            title: Text(server.name,
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              server.remark.isEmpty
+                  ? server.server
+                  : '${server.remark} · ${server.server}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            onTap: () => Navigator.pop(context, server),
+          );
+        },
       ),
     );
   }

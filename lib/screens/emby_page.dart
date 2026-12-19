@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -8,10 +9,68 @@ import '../services/cover_image.dart';
 import '../services/emby_spider.dart';
 import '../services/store.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/glass.dart';
 import '../widgets/responsive.dart';
 import 'emby_add_page.dart';
 import 'player_page.dart';
 import 'source_config_page.dart';
+
+/// 千分位：7561 -> 7,561（分类数量/底部统计共用）。
+String _fmtCount(int n) {
+  final str = '$n';
+  final buf = StringBuffer();
+  for (var i = 0; i < str.length; i++) {
+    if (i > 0 && (str.length - i) % 3 == 0) buf.write(',');
+    buf.write(str[i]);
+  }
+  return buf.toString();
+}
+
+/// 海报角标（参考图样式）：右上集数蓝色圆徽标、右下评分深色小签。
+class _PosterBadges extends StatelessWidget {
+  final EmbyItem item;
+  const _PosterBadges(this.item);
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(children: [
+      if (item.childCount > 0 && item.isSeries)
+        Positioned(
+          top: 6,
+          right: 6,
+          child: Container(
+            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: const Color(0xFF1E88E5),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text('${item.childCount}',
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    height: 1)),
+          ),
+        ),
+      if (item.rating > 0)
+        Positioned(
+          bottom: 6,
+          right: 6,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: 0.55),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Text(item.rating.toStringAsFixed(1),
+                style: const TextStyle(color: Colors.white, fontSize: 12)),
+          ),
+        ),
+    ]);
+  }
+}
 
 /// 资源库：Emby/Jellyfin 独立分类页（不进点播源）。
 /// 先列已创建的服务器，点某个服务器直接进入其首页（不用再点一次）；
@@ -39,6 +98,8 @@ class _EmbyPageState extends State<EmbyPage> {
   List<EmbyItem> _resume = [];
   List<EmbyItem> _latest = [];
   Map<String, List<EmbyItem>> _sections = {};
+  Map<String, int> _totals = {};
+  EmbyCounts? _counts;
   final _carousel = PageController();
   int _carouselPage = 0;
   Timer? _carouselTimer;
@@ -116,6 +177,8 @@ class _EmbyPageState extends State<EmbyPage> {
         _resume = cached.resume;
         _latest = cached.latest;
         _sections = Map.of(cached.sections);
+        _totals = Map.of(cached.totals);
+        _counts = cached.counts;
         _loading = false;
         _error = null;
       });
@@ -124,6 +187,9 @@ class _EmbyPageState extends State<EmbyPage> {
       setState(() {
         _loading = true;
         _error = null;
+        // 无缓存多半是刚切服：清掉上个服的数量/统计，别串服显示
+        _totals = {};
+        _counts = null;
       });
     }
     try {
@@ -134,22 +200,28 @@ class _EmbyPageState extends State<EmbyPage> {
         _libraries = core.libraries;
         _resume = core.resume;
         _latest = core.latest;
+        if (core.counts != null) _counts = core.counts;
         _loading = false;
         _error = null;
         _carouselPage = 0;
       });
       _armCarousel();
-      final sections = await spider.homeSections(core.libraries,
-          onSection: (libId, items) {
+      final sec = await spider.homeSections(core.libraries,
+          onSection: (libId, items, total) {
         if (!mounted || seq != _loadSeq) return;
-        setState(() => _sections = {..._sections, libId: items});
+        setState(() {
+          _sections = {..._sections, libId: items};
+          if (total > 0) _totals = {..._totals, libId: total};
+        });
       });
       if (!mounted || seq != _loadSeq) return;
       EmbySpider.cacheHome(spider.server, (
         libraries: core.libraries,
         resume: core.resume,
         latest: core.latest,
-        sections: sections,
+        sections: sec.sections,
+        totals: sec.totals,
+        counts: core.counts ?? _counts,
       ));
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
@@ -241,6 +313,11 @@ class _EmbyPageState extends State<EmbyPage> {
                   style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
             ),
           ),
+          ListTile(
+            leading: const Icon(Icons.arrow_back),
+            title: const Text('返回资源库列表'),
+            onTap: () => Navigator.pop(ctx, '__back__'),
+          ),
           for (final s in _servers)
             ListTile(
               leading: Icon(Icons.dns_outlined,
@@ -291,6 +368,10 @@ class _EmbyPageState extends State<EmbyPage> {
       ),
     );
     if (picked == null || !mounted) return;
+    if (picked == '__back__') {
+      setState(() => _entered = false);
+      return;
+    }
     if (picked == '__add__') {
       await _addServer();
       return;
@@ -313,6 +394,8 @@ class _EmbyPageState extends State<EmbyPage> {
           _resume = [];
           _latest = [];
           _sections = {};
+          _totals = {};
+          _counts = null;
         }
       });
       if (_current != null && _entered) {
@@ -411,40 +494,7 @@ class _EmbyPageState extends State<EmbyPage> {
                   child: _img(item.poster, cacheWidth: 360),
                 ),
               ),
-              if (item.childCount > 0 && item.isSeries)
-                Positioned(
-                  top: 6,
-                  right: 6,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1E88E5),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Text('${item.childCount}',
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700)),
-                  ),
-                ),
-              if (item.rating > 0)
-                Positioned(
-                  bottom: 6,
-                  right: 6,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.55),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(item.rating.toStringAsFixed(1),
-                        style:
-                            const TextStyle(color: Colors.white, fontSize: 11)),
-                  ),
-                ),
+              Positioned.fill(child: _PosterBadges(item)),
             ]),
           ),
           const SizedBox(height: 6),
@@ -480,14 +530,20 @@ class _EmbyPageState extends State<EmbyPage> {
         if (trailing != null)
           GestureDetector(
             onTap: onTap,
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Text(trailing,
-                  style: TextStyle(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant)),
-              Icon(Icons.chevron_right,
-                  size: 18,
-                  color: Theme.of(context).colorScheme.onSurfaceVariant),
-            ]),
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text(trailing,
+                    style: TextStyle(
+                        fontSize: 15,
+                        color:
+                            Theme.of(context).colorScheme.onSurfaceVariant)),
+                Icon(Icons.chevron_right,
+                    size: 18,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ]),
+            ),
           ),
       ]),
     );
@@ -597,6 +653,95 @@ class _EmbyPageState extends State<EmbyPage> {
         ],
       ),
     ]);
+  }
+
+  /// 底部统计三卡：电影/节目/集数，渐变数字深色圆角卡（参考图）。
+  /// 数据拉不到（_counts 为 null）或全零时整排不显示，不显示假数。
+  Widget _statsCards() {
+    final c = _counts;
+    if (c == null || c.isEmpty) return const SizedBox.shrink();
+    Widget card(int value, String label) => Expanded(
+          child: Container(
+            height: 92,
+            decoration: BoxDecoration(
+              color: const Color(0xFF1D1D24),
+              borderRadius: BorderRadius.circular(24),
+            ),
+            child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  ShaderMask(
+                    shaderCallback: (rect) => const LinearGradient(
+                      colors: [
+                        Color(0xFFFF5A76),
+                        Color(0xFFB388FF),
+                        Color(0xFF4FC3F7),
+                      ],
+                    ).createShader(rect),
+                    child: Text(_fmtCount(value),
+                        maxLines: 1,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 26,
+                            fontWeight: FontWeight.w800)),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(label,
+                      style: const TextStyle(
+                          color: Color(0xFFB9B9C4), fontSize: 13)),
+                ]),
+          ),
+        );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 28, 20, 8),
+      child: Row(children: [
+        card(c.movies, '电影'),
+        const SizedBox(width: 12),
+        card(c.series, '节目'),
+        const SizedBox(width: 12),
+        card(c.episodes, '集数'),
+      ]),
+    );
+  }
+
+  void _openFavorites() {
+    final spider = _spider;
+    if (spider == null || _current == null) return;
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            _EmbyFavoritesPage(spider: spider, server: _current!),
+      ),
+    );
+  }
+
+  /// 顶栏右侧圆形毛玻璃按钮：与服名胶囊同高 44、同行对齐。
+  Widget _topCircle(IconData icon, String tooltip, VoidCallback? onTap,
+      {Color? iconColor}) {
+    final cs = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        onTap: onTap,
+        child: ClipOval(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+            child: Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: cs.surface.withValues(alpha: 0.55),
+                border: Border.all(
+                    color: cs.outlineVariant.withValues(alpha: 0.45)),
+              ),
+              child: Icon(icon, size: 22, color: iconColor),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   Widget _libraryCards() {
@@ -853,9 +998,11 @@ class _EmbyPageState extends State<EmbyPage> {
                 for (final lib in _libraries)
                   if ((_sections[lib.id] ?? const []).isNotEmpty) ...[
                     _sectionHead(lib.name,
-                        trailing: lib.childCount > 0
-                            ? '${lib.childCount}'
-                            : null,
+                        trailing: (_totals[lib.id] ?? 0) > 0
+                            ? _fmtCount(_totals[lib.id]!)
+                            : (lib.childCount > 0
+                                ? _fmtCount(lib.childCount)
+                                : null),
                         onTap: () => Navigator.push(
                               context,
                               MaterialPageRoute(
@@ -867,6 +1014,7 @@ class _EmbyPageState extends State<EmbyPage> {
                             )),
                     _rail(_sections[lib.id]!),
                   ],
+                _statsCards(),
                 if (_libraries.isEmpty && _latest.isEmpty)
                   const Padding(
                     padding: EdgeInsets.all(32),
@@ -876,52 +1024,64 @@ class _EmbyPageState extends State<EmbyPage> {
               ],
             ),
           ),
-        // 左上角服务器切换胶囊 + 右上搜索（截图式）
-        SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Row(children: [
-              IconButton.filledTonal(
-                onPressed: () => setState(() => _entered = false),
-                icon: const Icon(Icons.arrow_back),
-                tooltip: '返回资源库',
-              ),
-              const SizedBox(width: 8),
-              GestureDetector(
-                onTap: _switchServer,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                  decoration: BoxDecoration(
-                    color: cs.surface.withValues(alpha: 0.82),
-                    borderRadius: BorderRadius.circular(24),
-                    border: Border.all(
-                        color: cs.outlineVariant.withValues(alpha: 0.6)),
-                  ),
-                  child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    Icon(Icons.play_circle_fill,
-                        color: cs.primary, size: 22),
-                    const SizedBox(width: 7),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 150),
-                      child: Text(_current?.name ?? '资源库',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              fontSize: 16, fontWeight: FontWeight.w700)),
+        // 顶栏参考图：服名胶囊左上（左距 16、高 44，紧贴状态栏
+        // 下方与时间行同高，不再下移），右侧搜索+收藏心圆形按钮
+        // 同高对齐。无整条底栏，海报从其下透出；返回走左滑或
+        // 服名菜单里的「返回资源库列表」。
+        Positioned(
+          top: 4,
+          left: 16,
+          right: 16,
+          child: Row(children: [
+            GestureDetector(
+              onTap: _switchServer,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(22),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                  child: Container(
+                    height: 44,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    decoration: BoxDecoration(
+                      color: cs.surface.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(22),
+                      border: Border.all(
+                          color: cs.outlineVariant.withValues(alpha: 0.45)),
                     ),
-                    const Icon(Icons.keyboard_arrow_down, size: 19),
-                  ]),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Container(
+                        width: 28,
+                        height: 28,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: cs.primary,
+                        ),
+                        child: const Icon(Icons.play_arrow,
+                            color: Colors.white, size: 18),
+                      ),
+                      const SizedBox(width: 8),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 150),
+                        child: Text(_current?.name ?? '资源库',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 16, fontWeight: FontWeight.w700)),
+                      ),
+                      const Icon(Icons.keyboard_arrow_down, size: 19),
+                    ]),
+                  ),
                 ),
               ),
-              const Spacer(),
-              IconButton.filledTonal(
-                onPressed: _current == null ? null : _search,
-                icon: const Icon(Icons.search),
-                tooltip: '搜索',
-              ),
-            ]),
-          ),
+            ),
+            const Spacer(),
+            _topCircle(Icons.search, '搜索',
+                _current == null ? null : _search),
+            const SizedBox(width: 10),
+            _topCircle(Icons.favorite, '收藏',
+                _current == null ? null : _openFavorites,
+                iconColor: const Color(0xFFFF3B5C)),
+          ]),
         ),
       ]),
       ),
@@ -1022,19 +1182,24 @@ class _EmbyLibraryPageState extends State<_EmbyLibraryPage> {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Expanded(
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(14),
-                            child: CoverImage(
-                              url: item.poster,
-                              cacheWidth: 360,
-                              placeholder: Container(
-                                color: const Color(0xFF2A2A2E),
-                                child: const Center(
-                                    child: Icon(Icons.movie_outlined,
-                                        color: Colors.white38)),
+                          child: Stack(children: [
+                            Positioned.fill(
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(14),
+                                child: CoverImage(
+                                  url: item.poster,
+                                  cacheWidth: 360,
+                                  placeholder: Container(
+                                    color: const Color(0xFF2A2A2E),
+                                    child: const Center(
+                                        child: Icon(Icons.movie_outlined,
+                                            color: Colors.white38)),
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
+                            Positioned.fill(child: _PosterBadges(item)),
+                          ]),
                         ),
                         const SizedBox(height: 6),
                         Text(item.name,
@@ -1052,6 +1217,112 @@ class _EmbyLibraryPageState extends State<_EmbyLibraryPage> {
                 );
               },
             ),
+    );
+  }
+}
+
+/// 服务器收藏（首页右上心形进入）。
+class _EmbyFavoritesPage extends StatefulWidget {
+  final EmbySpider spider;
+  final EmbyServer server;
+  const _EmbyFavoritesPage({required this.spider, required this.server});
+
+  @override
+  State<_EmbyFavoritesPage> createState() => _EmbyFavoritesPageState();
+}
+
+class _EmbyFavoritesPageState extends State<_EmbyFavoritesPage> {
+  List<EmbyItem>? _items;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.spider.favoriteItems().then((v) {
+      if (mounted) setState(() => _items = v);
+    }).catchError((Object e) {
+      if (mounted) {
+        setState(
+            () => _error = EmbySpider.friendlyError(e, widget.server.server));
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('收藏')),
+      body: _error != null
+          ? Center(child: Text(_error!))
+          : _items == null
+              ? const Center(child: CircularProgressIndicator())
+              : _items!.isEmpty
+                  ? const Center(child: Text('服务器上还没有收藏'))
+                  : GridView.builder(
+                      padding: centeredPadding(context, maxWidth: 1100)
+                          .add(const EdgeInsets.only(bottom: 110)),
+                      gridDelegate:
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: posterColumns(context),
+                        mainAxisSpacing: 14,
+                        crossAxisSpacing: 12,
+                        childAspectRatio: 0.52,
+                      ),
+                      itemCount: _items!.length,
+                      itemBuilder: (_, i) {
+                        final item = _items![i];
+                        return GestureDetector(
+                          onTap: () => Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => EmbyDetailPage(
+                                  spider: widget.spider,
+                                  server: widget.server,
+                                  item: item),
+                            ),
+                          ),
+                          child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Expanded(
+                                  child: Stack(children: [
+                                    Positioned.fill(
+                                      child: ClipRRect(
+                                        borderRadius:
+                                            BorderRadius.circular(14),
+                                        child: CoverImage(
+                                          url: item.poster,
+                                          cacheWidth: 360,
+                                          placeholder: Container(
+                                            color: const Color(0xFF2A2A2E),
+                                            child: const Center(
+                                                child: Icon(
+                                                    Icons.movie_outlined,
+                                                    color: Colors.white38)),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned.fill(
+                                        child: _PosterBadges(item)),
+                                  ]),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(item.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.w600)),
+                                Text(item.year?.toString() ?? '',
+                                    style: TextStyle(
+                                        fontSize: 12,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant)),
+                              ]),
+                        );
+                      },
+                    ),
     );
   }
 }
@@ -1338,10 +1609,17 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
         Icon(icon,
             size: 27, color: active ? cs.primary : cs.onSurfaceVariant),
         const SizedBox(height: 3),
-        Text(label,
-            style: TextStyle(
-                fontSize: 11,
-                color: active ? cs.primary : cs.onSurfaceVariant)),
+        // 来源按钮直接显示服务器名，长名限宽省略+缩小字号不撑破布局
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 84),
+          child: Text(label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                  fontSize: label.length > 6 ? 10 : 11,
+                  color: active ? cs.primary : cs.onSurfaceVariant)),
+        ),
       ]),
     );
   }
@@ -1563,6 +1841,39 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     ];
   }
 
+
+  Future<void> _searchDetail() async {
+    final ctl = TextEditingController();
+    final kw = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('搜索 Emby'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '片名'),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+              child: const Text('搜索')),
+        ],
+      ),
+    );
+    if (kw == null || kw.isEmpty || !mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => _EmbySearchPage(
+            spider: widget.spider, server: widget.server, keyword: kw),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -1572,10 +1883,11 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     final hasResume = _item.positionSec > 0 ||
         seasons.any((s) => s.episodes.any((e) => e.positionSec > 0));
     return Scaffold(
-      body: ListView(
+      body: Stack(children: [
+        ListView(
         padding: const EdgeInsets.only(bottom: 120),
         children: [
-          // 背景大图 + 返回/搜索
+          // 背景大图（返回/搜索在固定毛玻璃顶栏，见下）
           Stack(children: [
             AspectRatio(
               aspectRatio: 4 / 5,
@@ -1605,57 +1917,6 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                   ),
                 ),
               ]),
-            ),
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Row(children: [
-                  IconButton.filledTonal(
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.arrow_back_ios_new),
-                  ),
-                  const Spacer(),
-                  IconButton.filledTonal(
-                    onPressed: () async {
-                      final ctl = TextEditingController();
-                      final kw = await showDialog<String>(
-                        context: context,
-                        builder: (ctx) => AlertDialog(
-                          title: const Text('搜索 Emby'),
-                          content: TextField(
-                            controller: ctl,
-                            autofocus: true,
-                            decoration:
-                                const InputDecoration(hintText: '片名'),
-                            onSubmitted: (v) =>
-                                Navigator.pop(ctx, v.trim()),
-                          ),
-                          actions: [
-                            TextButton(
-                                onPressed: () => Navigator.pop(ctx),
-                                child: const Text('取消')),
-                            FilledButton(
-                                onPressed: () =>
-                                    Navigator.pop(ctx, ctl.text.trim()),
-                                child: const Text('搜索')),
-                          ],
-                        ),
-                      );
-                      if (kw == null || kw.isEmpty || !mounted) return;
-                      await Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => _EmbySearchPage(
-                              spider: widget.spider,
-                              server: widget.server,
-                              keyword: kw),
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.search),
-                  ),
-                ]),
-              ),
             ),
             Positioned(
               left: 24,
@@ -1737,7 +1998,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                   if (mounted) setState(() => _watch = v);
                   _toast(v ? '已加入待看' : '已移出待看');
                 }),
-                _iconAction(Icons.movie_outlined, '来源', false,
+                _iconAction(Icons.movie_outlined, widget.server.name, false,
                     () => _toast('${widget.server.name} · ${widget.server.server}')),
               ],
             ),
@@ -1911,7 +2172,28 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           ..._linkChips(),
           ..._mediaCards(),
         ],
-      ),
+        ),
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          child: StickyGlassTopBar(
+            child: Row(children: [
+              IconButton.filledTonal(
+                onPressed: () => Navigator.pop(context),
+                icon: const Icon(Icons.arrow_back_ios_new),
+                tooltip: '返回',
+              ),
+              const Spacer(),
+              IconButton.filledTonal(
+                onPressed: _searchDetail,
+                icon: const Icon(Icons.search),
+                tooltip: '搜索',
+              ),
+            ]),
+          ),
+        ),
+      ]),
     );
   }
 }

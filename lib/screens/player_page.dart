@@ -14,6 +14,7 @@ import 'package:video_player/video_player.dart';
 
 import '../models/models.dart';
 import '../services/hls_proxy.dart';
+import '../services/remux_proxy.dart';
 import '../services/dlna_cast.dart';
 import '../services/offline.dart';
 import '../services/player_controls.dart';
@@ -103,7 +104,18 @@ class _PlayerPageState extends State<PlayerPage>
   late String _url;
   late Map<String, String> _headers;
   List<({String url, Map<String, String> headers})> _fallbacks = const [];
-  bool _tryingFallback = false;
+  // 候选链诊断：当前序号/总数/每条失败原因（切集/切线路重置）。
+  // 初始总数 = 主地址 + widget.fallbacks；切集时 fallbackResolver
+  // 返回含主地址的全部候选，总数即其长度。
+  int _candidateIndex = 1;
+  int _candidateTotal = 1;
+  final List<String> _candidateFailures = [];
+  bool _candidateSwitching = false; // _onTick 触发的切换防重复
+  bool _playbackErrorShown = false; // hasError 无备用时只报一次
+  int _openDepth = 0; // _open 进行中（含递归切候选），旧播放器 tick 不抢切
+  // 卡死看门狗基线：位置最后一次推进的时刻/位置
+  Duration _lastProgressPos = Duration.zero;
+  DateTime? _lastProgressAt;
   late int _lineIdx;
   late int _epIdx;
   bool _switching = false;
@@ -209,8 +221,25 @@ class _PlayerPageState extends State<PlayerPage>
 
   bool? _lastMainPlaying; // 主播放器播放态变化时同步原生播放器
   String? _pipSourceUrl; // 已喂给原生播放器的原始地址，去重防重复 init
+  // Emby 流延迟 PiP：起播时只记地址、不 setup（第二原生播放器会
+  // 再拉一路转码/直放抢带宽、甚至顶掉主会话），真要进 PiP 时
+  // _startPip 再 setup。非 Emby 起播即 setup，行为不变。
+  String? _pipPlayUrl;
+  String? _pipRawUrl;
+  Map<String, String> _pipHeaders = const {};
+  // 当前集是否经本地重封装（mkv/ts/m2ts→HLS）：PiP 直接用重封装
+  // playlist 地址，不再套 HlsProxy；投屏仍用原始 _url 给电视。
+  bool _pipIsRemux = false;
 
-  bool get _hasContext => widget.lines.isNotEmpty && widget.resolver != null;
+  bool get _hasContext =>
+      widget.lines.isNotEmpty &&
+      (widget.resolver != null || widget.fallbackResolver != null);
+  bool get _pipReadyForCurrent => _pipReady && _pipSourceUrl == _url;
+  bool get _pipCanStart =>
+      _pipEnabled &&
+      (Platform.isIOS || Platform.isAndroid) &&
+      _pipRawUrl != null &&
+      _pipRawUrl == _url;
   bool get _hasNext =>
       _hasContext && _epIdx + 1 < widget.lines[_lineIdx].$2.length;
   String get _displayTitle =>
@@ -226,6 +255,7 @@ class _PlayerPageState extends State<PlayerPage>
     _url = widget.url;
     _headers = widget.headers;
     _fallbacks = widget.fallbacks;
+    _resetCandidateTracking(1 + widget.fallbacks.length);
     _lineIdx = widget.lineIndex;
     _epIdx = widget.episodeIndex;
     _init();
@@ -273,7 +303,7 @@ class _PlayerPageState extends State<PlayerPage>
         // 进 PiP 才出声）；只在漂移超 3 秒时 seek 对齐，
         // 每 5 秒硬 seek 会让原生播放器反复缓冲、自动 PiP 起不来。
         final v = _video;
-        if (_pipEnabled && _pipReady && !_pipActive && v != null) {
+        if (_pipEnabled && _pipReadyForCurrent && !_pipActive && v != null) {
           unawaited(_syncPipDrift(v));
         }
       });
@@ -299,9 +329,10 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 网速：走本地代理（去广告/PiP/投屏转发）时用代理真实下载字节
-  /// 实测；直连源站拿不到字节数，用缓冲终点推进速度 × 流码率估算，
-  /// 顶栏以「估算」小字标注，不冒充实测。
+  /// 网速：代理实测优先（直链计量代理/去广告分片/预取/重封装
+  /// 下载的真实字节；PiP 不计量、投屏转发不计入，不双倍）。
+  /// 无实测数据（HLS 直连/Emby/bypass 直连）时用缓冲终点推进
+  /// 速度 × 流码率估算兜底，顶栏以「估算」小字标注。
   void _sampleNetSpeed() {
     final measured = HlsProxy.bytesPerSecond();
     if (measured > 0) {
@@ -447,6 +478,23 @@ class _PlayerPageState extends State<PlayerPage>
       bool resume = false,
       bool applySkipIntro = false,
       bool bypassProxy = false}) async {
+    _openDepth++;
+    try {
+      await _openInternal(url, headers,
+          seekTo: seekTo,
+          resume: resume,
+          applySkipIntro: applySkipIntro,
+          bypassProxy: bypassProxy);
+    } finally {
+      _openDepth--;
+    }
+  }
+
+  Future<void> _openInternal(String url, Map<String, String> headers,
+      {Duration? seekTo,
+      bool resume = false,
+      bool applySkipIntro = false,
+      bool bypassProxy = false}) async {
     if (_castDevice != null && seekTo == null) {
       // 投屏中切集/切线路：新地址直接推电视，本地不播
       if (_openedOnce && _controls.switchOrientation != 'videoAspect') {
@@ -458,8 +506,14 @@ class _PlayerPageState extends State<PlayerPage>
       await _castCurrent(startAt: Duration.zero);
       return;
     }
+    // 新地址起播前先撤旧的延迟 PiP 地址，失败时 PiP 按钮不误启旧集
+    _pipPlayUrl = null;
+    _pipRawUrl = null;
+    _pipHeaders = const {};
+    _pipIsRemux = false;
     final old = _video;
     var playUrl = url;
+    var isRemux = false;
     VideoPlayerController? controller;
     // Emby/Jellyfin 章节/跳过片段与起播并行拉（非该类链接立即返回空）；
     // 切清晰度（seekTo）是同一内容，不重拉。
@@ -471,26 +525,64 @@ class _PlayerPageState extends State<PlayerPage>
       List<(String, String)> preparedQualities = const [];
       // Emby/Jellyfin 转码清单无前置广告，不走去广告探测
       // （旧版 master+variant 串行探测最长 14 秒，起播卡住主因）
-      final isEmbyStream = url.contains('/Videos/') &&
-          (url.contains('master.m3u8') || url.contains('/stream'));
-      if (!url.startsWith('file://') && !bypassProxy && !isEmbyStream) {
-        // m3u8 自动经本地代理去前置广告，失败回退直链；
-        // 档位顺带解析好，不再二次拉 master
-        final prepared = await HlsProxy.prepare(url, headers);
-        playUrl = prepared.url;
-        stripped = prepared.strippedSeconds;
-        preparedQualities = prepared.qualities;
+      final isEmbyStream = _isEmbyStream(url);
+      if (isEmbyStream) {
+        // 先探测再 initialize：m3u8 探测会预热转码，失败立刻拿
+        // 可读原因走 fallback 自动切换，不等 AVPlayer 超时干等。
+        if (mounted) {
+          _hint('正在连接服务器（候选 $_candidateIndex/$_candidateTotal'
+              ' · ${_candidateKind(url)}）…');
+        }
+        final probeReason = await EmbySpider.probePlayUrl(url, headers);
+        if (probeReason != null && probeReason.isNotEmpty) {
+          throw Exception(probeReason);
+        }
       }
-      controller = url.startsWith('file://')
+      if (!bypassProxy && !isEmbyStream) { // file:// 的 mkv/ts 也走重封装（RemuxProxy 支持本地文件）
+        if (RemuxProxy.needsRemux(url, _displayTitle)) {
+          // iOS AVPlayer 不认 mkv/ts/m2ts 容器：先本地重封装成
+          // HLS 再播。prepare 失败抛中文原因走下方候选/报错逻辑，
+          // 不回退原地址喂 AVPlayer（必失败且报错难懂）。
+          if (mounted) {
+            final ext = _mediaExt(url).toUpperCase();
+            _hint('正在重封装 ${ext.isEmpty ? 'MKV' : ext}…');
+          }
+          playUrl = await RemuxProxy.prepare(url, headers,
+              titleHint: _displayTitle);
+          isRemux = true;
+          if (mounted) _clearHint();
+        } else if (HlsProxy.isHls(url)) {
+          // m3u8 自动经本地代理去前置广告，失败回退直链；
+          // 档位顺带解析好，不再二次拉 master
+          final prepared = await HlsProxy.prepare(url, headers);
+          playUrl = prepared.url;
+          stripped = prepared.strippedSeconds;
+          preparedQualities = prepared.qualities;
+        } else if (url.startsWith('http://') ||
+            url.startsWith('https://')) {
+          // 非 HLS 直链（mp4/mov/flv 等，含光鸭无 headers 直链）
+          // 经本地计量代理转发，左上角网速有实测；代理起不来
+          // 就直连，不因计量挡播放。初始化失败时下方 catch 用
+          // bypassProxy 直连重试，代理挂了不回归 ikun 类直链。
+          try {
+            playUrl = await HlsProxy.wrapMetered(url, headers);
+          } catch (_) {
+            playUrl = url;
+          }
+        }
+      }
+      controller = (url.startsWith('file://') && !isRemux)
           ? VideoPlayerController.file(File(Uri.parse(url).toFilePath()))
           : VideoPlayerController.networkUrl(
               Uri.parse(playUrl),
               httpHeaders: headers,
             );
       final c = controller;
-      final initTimeout = _fallbacks.isNotEmpty && !_tryingFallback
-          ? const Duration(seconds: 15)
-          : const Duration(seconds: 30);
+      // 还有备用候选只等 12 秒就切下一条；最后一条给 25 秒
+      // （云盘转码冷启动慢），不再备用一律等满 30 秒。
+      final initTimeout = _fallbacks.isNotEmpty
+          ? const Duration(seconds: 12)
+          : const Duration(seconds: 25);
       await c.initialize().timeout(initTimeout,
           onTimeout: () =>
               throw Exception('播放器初始化超时（${initTimeout.inSeconds} 秒），检查网络或换线路重试'));
@@ -582,6 +674,13 @@ class _PlayerPageState extends State<PlayerPage>
         c.dispose();
         return;
       }
+      _resetStallWatchdog(pos: c.value.position);
+      _playbackErrorShown = false;
+      // PiP 地址先记下（Emby 延迟 setup，非 Emby 下面立刻 setup）
+      _pipPlayUrl = playUrl;
+      _pipRawUrl = url;
+      _pipHeaders = headers;
+      _pipIsRemux = isRemux;
       setState(() {
         _video = c;
         _url = url;
@@ -590,6 +689,7 @@ class _PlayerPageState extends State<PlayerPage>
         _error = null;
         _autoNextFired = false;
         _resumeHintSec = pendingResumeSec;
+        if (_isCandidateHint(_gestureHint)) _gestureHint = null;
       });
       if (pendingResumeSec != null) {
         _resumeHintTimer?.cancel();
@@ -606,6 +706,12 @@ class _PlayerPageState extends State<PlayerPage>
         });
       }
       _save();
+      if (isEmbyStream) {
+        // 向服务器报 Playing：部分服（并发/转码限额）不报会话
+        // 会回收转码或判多开。失败不影响播放。
+        unawaited(EmbySpider.reportPlayback(url, headers,
+            positionSec: c.value.position.inSeconds));
+      }
       // 时长复校：起播前拉的弹幕没时长校验，现在时长已知，
       // 大量弹幕落在片尾之后说明匹配错，撤下并提示手动选；
       // 还没拉到则带时长重拉（有缓存，不重复打接口）。
@@ -624,15 +730,27 @@ class _PlayerPageState extends State<PlayerPage>
           unawaited(_loadDanmaku());
         }
       }
-      // PiP 原生播放器提前备好（切后台自动 PiP 要求进后台前已 init）；
-      // 异步不挡播放，失败只隐藏按钮不打扰。
-      unawaited(_setupPip(playUrl, url, headers));
-      if (preparedQualities.isEmpty) _loadQualities(url, headers);
+      if (isEmbyStream) {
+        // Emby 流不起播即 setup PiP：第二原生播放器会再拉一路
+        // 转码/直放，抢带宽甚至顶掉主会话。地址已记下，
+        // _startPip/_exitWithPip/切后台需要时再 setup+start。
+      } else {
+        // 非 Emby 保持原行为：PiP 原生播放器提前备好（切后台自动
+        // PiP 要求进后台前已 init）；异步不挡播放，失败只隐藏按钮。
+        unawaited(_setupPip(playUrl, url, headers, isRemux: isRemux));
+      }
+      if (preparedQualities.isEmpty && !isEmbyStream) _loadQualities(url, headers);
     } catch (e) {
       controller?.dispose();
+      if (mounted && (_gestureHint?.startsWith('正在重封装') ?? false)) {
+        _clearHint();
+      }
       // 代理地址初始化失败（多为 iOS ATS 拦 127.0.0.1）：自动用
       // 原始地址直连重试一次，bypassProxy 防循环，🛡 提示随之去掉。
-      if (!bypassProxy && playUrl != url && mounted) {
+      // 计量代理同理（代理挂了直连，不回归 ikun 类直链）。
+      // 重封装除外：原地址是 mkv/ts/m2ts，喂 AVPlayer 必失败，
+      // 直接走候选/报错并保留重封装失败原因。
+      if (!bypassProxy && !isRemux && playUrl != url && mounted) {
         await _open(url, headers,
             seekTo: seekTo,
             resume: resume,
@@ -640,23 +758,22 @@ class _PlayerPageState extends State<PlayerPage>
             bypassProxy: true);
         return;
       }
-      // 备用地址（Emby 直放↔转码）：主地址失败自动切下一个
+      // 备用候选（Emby 直放↔转码）：当前候选失败自动切下一条，
+      // 失败原因记入诊断，切换提示带候选序号。
       if (_fallbacks.isNotEmpty && mounted) {
-        final next = _fallbacks.first;
-        _fallbacks = _fallbacks.sublist(1);
-        _tryingFallback = true;
-        _hint('当前线路播不了，正在切换备用线路…');
-        try {
-          await _open(next.url, next.headers,
-              seekTo: seekTo,
-              resume: resume,
-              applySkipIntro: applySkipIntro,
-              bypassProxy: true);
-        } finally {
-          _tryingFallback = false;
-          _clearHint();
+        final next = _takeNextCandidate(url, '$e');
+        if (next != null) {
+          try {
+            await _open(next.url, next.headers,
+                seekTo: seekTo,
+                resume: resume,
+                applySkipIntro: applySkipIntro,
+                bypassProxy: true);
+          } finally {
+            _clearCandidateHint();
+          }
+          return;
         }
-        return;
       }
       // 直播多线路：一条失败自动切下一条（flv 在 iOS AVPlayer
       // 不支持、线路失效都走这里），全失败才报错。
@@ -664,16 +781,213 @@ class _PlayerPageState extends State<PlayerPage>
           _hasContext &&
           _lineIdx + 1 < widget.lines.length &&
           mounted) {
+        _recordCandidateFailure(url, '$e');
         await _switchLine(_lineIdx + 1);
         return;
       }
       if (mounted) {
-        setState(() => _error = url.toLowerCase().contains('.flv')
-            ? 'FLV 直播流在 iOS 上不支持播放（AVPlayer 限制），已试完全部线路；'
-                '换带 m3u8 线路的直播源可播。\n$e'
-            : '$e');
+        _recordCandidateFailure(url, '$e');
+        final suggestion = _formatSuggestion(url, '$e');
+        setState(() => _error = (_candidateTotal > 1 || _isEmbyStream(url))
+            ? _buildCandidateError(suggestion: suggestion)
+            : suggestion != null
+                ? '$suggestion\n$e'
+                : '$e');
       }
     }
+  }
+
+
+  // ---- 候选链诊断 / 自动切换 ----
+
+  // 服务器返回的 TranscodingUrl/DirectStreamUrl 是小写
+  // /videos/{id}/master.m3u8（Emby/Jellyfin 规范），自拼的才是
+  // /Videos/。旧版大小写敏感判断让所有服务器转码流误入本地
+  // 去广告代理串行探测（master+variant 最长 14 秒），是所有
+  // Emby 服都加载长/播不了的共性根源。必须大小写不敏感。
+  bool _isEmbyStream(String url) {
+    final u = url.toLowerCase();
+    return u.contains('/videos/') &&
+        (u.contains('master.m3u8') || u.contains('/stream'));
+  }
+
+  /// 候选类型标签：master.m3u8 是转码清单，/stream 是直放直链。
+  String _candidateKind(String url) =>
+      url.contains('master.m3u8') ? '转码' : '直放';
+
+  /// 媒体扩展名（小写无点）：先看 URL 路径，签名直链常无扩展名
+  /// 再看标题文件名（如光鸭「xxx.mkv」）。取不到返回空。
+  String _mediaExt(String url) {
+    final path = Uri.tryParse(url)?.path ?? url.split('?').first;
+    final last = path.split('/').last;
+    final dot = last.lastIndexOf('.');
+    if (dot > 0 && dot < last.length - 1) {
+      final ext = last.substring(dot + 1).toLowerCase();
+      if (RegExp(r'^[a-z0-9]{2,5}$').hasMatch(ext)) return ext;
+    }
+    final m = RegExp(
+            r'\.(mkv|ts|m2ts|mts|mp4|mov|m4v|avi|flv|wmv|rmvb|rm|webm|asf|mpg|mpeg)\b',
+            caseSensitive: false)
+        .firstMatch(_displayTitle);
+    return m?.group(1)?.toLowerCase() ?? '';
+  }
+
+  /// 格式矩阵降级提示：按扩展名给明确原因，不假装支持。
+  /// iOS AVPlayer 只认 mp4/mov/m4v/HLS 等容器；mkv/ts/m2ts 已走
+  /// 本地重封装，失败时透传重封装原因。Android ExoPlayer 支持
+  /// mkv/ts/flv 等，不误报（返回 null 用通用建议）。
+  String? _formatSuggestion(String url, String reason) {
+    if (!Platform.isIOS) return null;
+    final ext = _mediaExt(url);
+    switch (ext) {
+      case 'flv':
+        return widget.record
+            ? '建议：FLV 容器 iOS AVPlayer 不支持播放，换 MP4/MKV（H.264/H.265+AAC）线路或转码后再播。'
+            : '建议：FLV 直播流在 iOS 上不支持播放（AVPlayer 限制），已试完全部线路；换带 m3u8 线路的直播源可播。';
+      case 'avi':
+      case 'wmv':
+      case 'rmvb':
+      case 'rm':
+      case 'webm':
+      case 'asf':
+        return '建议：${ext.toUpperCase()} 容器/编码 iOS AVPlayer 不支持播放，转 MP4/MKV（H.264/H.265+AAC）或换一条线路。';
+      case 'mkv':
+      case 'ts':
+      case 'm2ts':
+      case 'mts':
+        return reason.contains('重封装')
+            ? '建议：${ext.toUpperCase()} 已尝试本地重封装但失败（原因见上），可换线路，或转 MP4（H.264/H.265+AAC）后再播。'
+            : '建议：${ext.toUpperCase()} 容器 iOS AVPlayer 不能直接播放，已尝试本地重封装仍失败，可换线路，或转 MP4（H.264/H.265+AAC）后再播。';
+      default:
+        return null;
+    }
+  }
+
+  String _cleanReason(String reason) {
+    var r = reason.trim();
+    if (r.startsWith('Exception: ')) r = r.substring(11).trim();
+    if (r.isEmpty) r = '未知原因';
+    return r.length > 200 ? '${r.substring(0, 200)}…' : r;
+  }
+
+  /// 切集/切线路/初始时重置候选序号与失败记录。
+  void _resetCandidateTracking(int total) {
+    _candidateIndex = 1;
+    _candidateTotal = total < 1 ? 1 : total;
+    _candidateFailures.clear();
+    _candidateSwitching = false;
+    _playbackErrorShown = false;
+    _resetStallWatchdog();
+  }
+
+  void _resetStallWatchdog({Duration pos = Duration.zero}) {
+    _lastProgressPos = pos;
+    _lastProgressAt = DateTime.now();
+  }
+
+  /// 记录当前候选的失败原因（同序号重复失败只留最新一条）。
+  void _recordCandidateFailure(String failingUrl, String reason) {
+    final prefix = '候选$_candidateIndex ';
+    _candidateFailures.removeWhere((f) => f.startsWith(prefix));
+    _candidateFailures.add(
+        '$prefix${_candidateKind(failingUrl)}：${_cleanReason(reason)}');
+  }
+
+  /// 全部候选失败的诊断文案：已试 x/y + 逐条原因 + 一句建议。
+  String _buildCandidateError({String? suggestion}) {
+    final tried = _candidateFailures.length;
+    return '播放失败（已试 $tried/$_candidateTotal 条候选）\n'
+        '${_candidateFailures.join('\n')}\n'
+        '${suggestion ?? '建议：确认服务器在线、账号有播放权限且网络可达（代理规则放行服务器域名），仍失败可换一集重试，或在服务器端检查转码与云盘文件是否可读。'}';
+  }
+
+  bool _isCandidateHint(String? hint) =>
+      hint != null &&
+      (hint.startsWith('正在连接服务器') ||
+          hint.contains('正在切换候选') ||
+          hint.startsWith('缓冲太久') ||
+          hint.startsWith('播放卡死'));
+
+  void _clearCandidateHint() {
+    if (mounted && _isCandidateHint(_gestureHint)) _clearHint();
+  }
+
+  /// 取下一条备用候选：记当前失败、序号+1、提示带序号。
+  /// 无备用返回 null。[_open] 内部递归切换与 _onTick 共用。
+  ({String url, Map<String, String> headers})? _takeNextCandidate(
+      String failingUrl, String reason,
+      {String hintPrefix = '当前线路播不了'}) {
+    if (_fallbacks.isEmpty) return null;
+    _recordCandidateFailure(failingUrl, reason);
+    final next = _fallbacks.first;
+    _fallbacks = _fallbacks.sublist(1);
+    _candidateIndex++;
+    _bufferingSince = null;
+    _resetStallWatchdog();
+    if (mounted) {
+      _hint('$hintPrefix，正在切换候选 $_candidateIndex/$_candidateTotal'
+          '（${_candidateKind(next.url)}）…');
+    }
+    return next;
+  }
+
+  /// 播放中失败/卡死时切备用候选（保进度）；防重复触发，
+  /// _open 进行中不抢切（旧播放器的 tick 不消费新集候选）。
+  bool _switchCandidateAfterPlaybackFailure(
+      String reason, Duration pos, String hintPrefix) {
+    if (_fallbacks.isEmpty ||
+        _candidateSwitching ||
+        _openDepth > 0 ||
+        !mounted) {
+      return false;
+    }
+    final next =
+        _takeNextCandidate(_url, reason, hintPrefix: hintPrefix);
+    if (next == null) return false;
+    _candidateSwitching = true;
+    unawaited(_open(next.url, next.headers, seekTo: pos, bypassProxy: true)
+        .whenComplete(() {
+      _candidateSwitching = false;
+      _clearCandidateHint();
+    }));
+    return true;
+  }
+
+  /// 卡死看门狗：已初始化、正在播放、位置约 12 秒不推进
+  /// （不只看 isBuffering，直放卡住不报错也切）且有备用则
+  /// 切换保进度。暂停/seek/拖进度/PiP 中只重置基线不误切。
+  bool _checkStallWatchdog(
+      VideoPlayerController v, Duration pos, Duration dur) {
+    final now = DateTime.now();
+    final canWatch = v.value.isInitialized &&
+        v.value.isPlaying &&
+        !v.value.hasError &&
+        _fallbacks.isNotEmpty &&
+        !_candidateSwitching &&
+        _openDepth == 0 &&
+        !_seeking &&
+        _seekPreview == null &&
+        !_pipActive &&
+        _castDevice == null;
+    if (!canWatch) {
+      _lastProgressPos = pos;
+      _lastProgressAt = now;
+      return false;
+    }
+    final lastAt = _lastProgressAt;
+    if (lastAt == null ||
+        (pos - _lastProgressPos).abs() > const Duration(milliseconds: 300)) {
+      _lastProgressPos = pos;
+      _lastProgressAt = now;
+      return false;
+    }
+    // 临近片尾位置不动交给自动下一集，不切候选
+    if (dur > Duration.zero && dur - pos <= const Duration(seconds: 2)) {
+      return false;
+    }
+    if (now.difference(lastAt) < const Duration(seconds: 12)) return false;
+    return _switchCandidateAfterPlaybackFailure(
+        '播放卡死（位置 12 秒未推进）', pos, '播放卡死');
   }
 
   /// 点续播胶囊：seek 到记忆位置（不跳片头），胶囊随即消失。
@@ -1029,6 +1343,25 @@ class _PlayerPageState extends State<PlayerPage>
     _syncPipPlayState(v);
     final pos = v.value.position;
     final dur = v.value.duration;
+    // 播放中报错：有备用候选自动切换保进度（防重复触发），
+    // 无备用才报错并带 errorDescription 与逐条诊断。
+    if (v.value.hasError) {
+      if (_openDepth > 0 || _candidateSwitching) return;
+      final reason = v.value.errorDescription ?? '播放器报错';
+      if (_switchCandidateAfterPlaybackFailure(
+          reason, pos, '当前线路播放出错')) {
+        return;
+      }
+      if (!_playbackErrorShown) {
+        _playbackErrorShown = true;
+        _recordCandidateFailure(_url, reason);
+        setState(() => _error = _buildCandidateError(
+            suggestion: _formatSuggestion(_url, reason)));
+      }
+      return;
+    }
+    // 卡死看门狗：位置长时间不推进自动切备用（保进度）
+    if (_checkStallWatchdog(v, pos, dur)) return;
     // 片段跳过：进片头/片尾区间出胶囊（自动模式倒计时可取消）。
     // 旧版「片尾秒数到点直接下一集」并入此逻辑（合成片尾片段），
     // 胶囊/关闭模式下不自动切集，只在真正播完时切。
@@ -1056,19 +1389,8 @@ class _PlayerPageState extends State<PlayerPage>
         _hint('缓冲较久，可能被限速或网络较慢，可换线路/清晰度试试');
         Future.delayed(const Duration(seconds: 3), _clearHint);
       }
-      // 缓冲看门狗：持续缓冲超 20 秒且有备用线路，自动切换
-      // （直放卡住不报错时旧版只能干等）
-      if (_fallbacks.isNotEmpty &&
-          !_tryingFallback &&
-          DateTime.now().difference(since) > const Duration(seconds: 20)) {
-        final next = _fallbacks.first;
-        _fallbacks = _fallbacks.sublist(1);
-        _bufferingSince = null;
-        _hint('缓冲太久，正在切换备用线路…');
-        unawaited(_open(next.url, next.headers,
-            seekTo: pos, bypassProxy: true));
-        return;
-      }
+      // 缓冲卡死由 _checkStallWatchdog 按位置不推进约 12 秒
+      // 切换备用候选（不只看 isBuffering），这里只做限速提示。
     } else {
       _bufferingSince = null;
     }
@@ -1084,7 +1406,8 @@ class _PlayerPageState extends State<PlayerPage>
   /// 备好 PiP 原生播放器：地址经本地代理带 headers（原生播放器
   /// 带不了 Referer 等头），本地文件直接给 file://。
   Future<void> _setupPip(
-      String playUrl, String rawUrl, Map<String, String> headers) async {
+      String playUrl, String rawUrl, Map<String, String> headers,
+      {bool isRemux = false}) async {
     if (!_pipEnabled) return;
     if (!Platform.isIOS && !Platform.isAndroid) return;
     if (_pipSourceUrl == rawUrl && _pipReady) return;
@@ -1099,11 +1422,15 @@ class _PlayerPageState extends State<PlayerPage>
       // 原生 AVPlayer 拉不到流、PiP 永远起不来（Build #27 实测
       // 退出无 PiP 的主因之一）。只有带 headers 或主播放器已在
       // 走去广告代理时才经代理。
+      // 重封装 playlist 直接给 PiP；计量代理地址经
+      // wrapForExternalPlayer 改写 meter=0，第二路不计网速。
       final pipUrl = rawUrl.startsWith('file://')
           ? rawUrl
-          : (headers.isEmpty && !playUrl.startsWith('http://127.0.0.1:'))
+          : isRemux
               ? playUrl
-              : await HlsProxy.wrapForExternalPlayer(playUrl, headers);
+              : (headers.isEmpty && !playUrl.startsWith('http://127.0.0.1:'))
+                  ? playUrl
+                  : await HlsProxy.wrapForExternalPlayer(playUrl, headers);
       await _pip.initialize(pipUrl);
       // 显式开/关自动 PiP（不靠插件默认值）：iOS 按设置开关，
       // Android 自动 PiP 显示 Activity 界面而非视频，只手动进。
@@ -1123,6 +1450,10 @@ class _PlayerPageState extends State<PlayerPage>
       }
       _lastMainPlaying = v?.value.isPlaying;
       _pipSourceUrl = rawUrl;
+      _pipPlayUrl = playUrl;
+      _pipRawUrl = rawUrl;
+      _pipHeaders = headers;
+      _pipIsRemux = isRemux;
       _pipReady = true;
       if (mounted) setState(() {});
     } catch (_) {
@@ -1142,7 +1473,9 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 主播放器播放/暂停切换时同步原生播放器（插件文档的同步模型）。
   void _syncPipPlayState(VideoPlayerController v) {
-    if (!_pipEnabled || !_pipReady || _pipActive || _pipStarting) return;
+    if (!_pipEnabled || !_pipReadyForCurrent || _pipActive || _pipStarting) {
+      return;
+    }
     final playing = v.value.isPlaying;
     if (_lastMainPlaying == playing) return;
     _lastMainPlaying = playing;
@@ -1169,8 +1502,8 @@ class _PlayerPageState extends State<PlayerPage>
       return;
     }
     final v = _video;
-    if (!_pipEnabled ||
-        !_pipReady ||
+    // Emby 延迟 PiP 未 ready 也能触发：_startPip 会先 setup 再 start
+    if (!_pipCanStart ||
         _pipActive ||
         _pipStarting ||
         v == null ||
@@ -1180,15 +1513,14 @@ class _PlayerPageState extends State<PlayerPage>
     unawaited(_startPip());
   }
 
-  /// 返回退出：正在播且 PiP 就绪时先进 PiP 再退出页面，
-  /// 小窗继续播；否则正常返回。开关关/暂停/未就绪不拦截。
+  /// 返回退出：正在播且 PiP 可用（已就绪或 Emby 延迟待 setup）
+  /// 时先进 PiP 再退出页面，小窗继续播；否则正常返回。
+  /// 开关关/暂停/无 PiP 地址不拦截。
   Future<void> _exitWithPip() async {
     final v = _video;
-    final canPip = _pipEnabled &&
-        _pipReady &&
-        !_pipActive &&
-        v != null &&
-        v.value.isPlaying;
+    // Emby 延迟 PiP 未 ready 也走 _startPip（内部先 setup 再 start）
+    final canPip =
+        _pipCanStart && !_pipActive && v != null && v.value.isPlaying;
     if (canPip) {
       await _startPip();
       // 等 PiP 窗口起来再退页面，立刻 pop 会取消 PiP 启动
@@ -1234,12 +1566,22 @@ class _PlayerPageState extends State<PlayerPage>
 
   Future<void> _startPip() async {
     final v = _video;
-    if (!_pipEnabled || v == null || !_pipReady || _pipActive || _pipStarting) {
+    if (!_pipCanStart || v == null || _pipActive || _pipStarting) {
       return;
     }
     _pipStarting = true;
     _wasPlayingBeforePip = v.value.isPlaying;
     try {
+      // Emby 延迟 PiP（或切集后源已变）：需要时才 setup，
+      // setup 内部会按主播放器位置/播放态对齐原生播放器。
+      if (!_pipReadyForCurrent) {
+        await _setupPip(_pipPlayUrl ?? _url, _pipRawUrl!, _pipHeaders,
+                isRemux: _pipIsRemux)
+            .timeout(const Duration(seconds: 8));
+        if (!_pipReadyForCurrent) {
+          throw Exception('PiP 原生播放器初始化失败');
+        }
+      }
       await _pip.seekTo(v.value.position);
       await _pip.play(); // 暂停态的原生播放器 iOS 不给进 PiP
       await _pip.startPiP();
@@ -1261,11 +1603,39 @@ class _PlayerPageState extends State<PlayerPage>
     final (epName, rawUrl) = eps[epIdx];
     setState(() => _switching = true);
     _save();
-    final r = await widget.resolver!(line, epName, rawUrl);
+    // 有 fallbackResolver 时只调它一次：返回含主地址的全部候选
+    // （第一条为主、其余备用），不再调 resolver 重复拉
+    // PlaybackInfo。无 fallbackResolver 时走原 resolver 逻辑。
+    ({String url, Map<String, String> headers}) main;
+    var fallbacks = const <({String url, Map<String, String> headers})>[];
+    if (widget.fallbackResolver != null) {
+      try {
+        final cands = await widget.fallbackResolver!(line, epName, rawUrl);
+        if (cands.isEmpty) throw Exception('服务器没有返回可播放地址');
+        main = cands.first;
+        fallbacks = cands.skip(1).toList();
+      } catch (e) {
+        if (!mounted) return;
+        setState(() => _switching = false);
+        final hint = '播放地址解析失败：${_cleanReason('$e')}';
+        _hint(hint);
+        Future.delayed(const Duration(seconds: 3), () {
+          if (mounted && _gestureHint == hint) _clearHint();
+        });
+        return;
+      }
+    } else {
+      final r = await widget.resolver!(line, epName, rawUrl);
+      if (!mounted) return;
+      if (r == null) {
+        setState(() => _switching = false);
+        return; // resolver 已 toast 原因
+      }
+      main = r;
+    }
     if (!mounted) return;
-    setState(() => _switching = false);
-    if (r == null) return; // resolver 已 toast 原因
     setState(() {
+      _switching = false;
       _lineIdx = lineIdx;
       _epIdx = epIdx;
       _episode = epName;
@@ -1280,15 +1650,11 @@ class _PlayerPageState extends State<PlayerPage>
       _embySegments = const [];
       _resetSkipState();
     });
+    // 切集/切线路重置候选序号与失败记录
+    _fallbacks = fallbacks;
+    _resetCandidateTracking(1 + fallbacks.length);
     unawaited(_loadDanmaku());
-    _fallbacks = const [];
-    if (widget.fallbackResolver != null) {
-      try {
-        final fbs = await widget.fallbackResolver!(line, epName, rawUrl);
-        _fallbacks = [for (final f in fbs) if (f.url != r.url) f];
-      } catch (_) {}
-    }
-    await _open(r.url, r.headers, applySkipIntro: true);
+    await _open(main.url, main.headers, applySkipIntro: true);
   }
 
   /// 切线路：同集序号（超出新线路集数则取最后一集）。
@@ -1382,6 +1748,7 @@ class _PlayerPageState extends State<PlayerPage>
   void _seekTo(Duration target) {
     final v = _video;
     if (v == null) return;
+    _resetStallWatchdog(pos: target); // seek 中不误判卡死
     setState(() => _seeking = true);
     v.seekTo(target);
   }
@@ -1452,6 +1819,13 @@ class _PlayerPageState extends State<PlayerPage>
         !_pipActive &&
         !_pipStarting) {
       unawaited(_pip.dispose().catchError((_) {}));
+    }
+    if (!_pipActive && !_pipStarting && _isEmbyStream(_url)) {
+      // 报 Stopped 并删转码会话，释放服务器转码名额，
+      // 否则下一集可能被残留 ffmpeg 占位顶掉。
+      unawaited(EmbySpider.reportPlayback(_url, _headers,
+          positionSec: _video?.value.position.inSeconds ?? 0,
+          stopped: true));
     }
     _video?.removeListener(_onTick);
     _video?.dispose();
@@ -1862,7 +2236,9 @@ class _PlayerPageState extends State<PlayerPage>
         return IconButton(
           tooltip: '画中画',
           icon: const Icon(Icons.picture_in_picture_alt, color: Colors.white),
-          onPressed: (_pipEnabled && _pipSupported && _pipReady)
+          // Emby 延迟 PiP 未 setup 时也可点，_startPip 内先 setup
+          onPressed: _pipCanStart &&
+                  (_pipReadyForCurrent || _isEmbyStream(_url))
               ? _startPip
               : null,
         );
@@ -2299,7 +2675,25 @@ class _PlayerPageState extends State<PlayerPage>
                           onPressed: () => Navigator.pop(context),
                         ),
                       ),
-                      const Center(child: CircularProgressIndicator()),
+                      Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(),
+                          if (_gestureHint != null) ...[
+                            const SizedBox(height: 16),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 32),
+                              child: Text(_gestureHint!,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                      color: Colors.white70, fontSize: 13)),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                     ],
                   )
                 : LayoutBuilder(

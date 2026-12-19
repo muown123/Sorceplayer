@@ -7,8 +7,10 @@ import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/app_settings.dart';
+import '../services/discover_layout.dart';
 import '../services/store.dart';
 import 'backup_page.dart';
+import 'discover_edit_page.dart';
 import 'data_resources_page.dart';
 import 'deep_link_page.dart';
 import 'player_controls_page.dart';
@@ -29,6 +31,9 @@ class _SettingsPageState extends State<SettingsPage> {
   int _skipIntro = 0;
   int _skipOutro = 0;
   bool _pipEnabled = true;
+  bool _homeContinueWatching = true;
+  bool _homeFavorites = true;
+  bool _homeWatchlist = true;
   bool _checking = false;
   bool _autoLandscape = true;
 
@@ -49,6 +54,15 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     PlayerControls.load().then((c) {
       if (mounted) setState(() => _autoLandscape = c.autoLandscape);
+    });
+    DiscoverLayout.loadHomeToggles().then((t) {
+      if (mounted) {
+        setState(() {
+          _homeContinueWatching = t.continueWatching;
+          _homeFavorites = t.favorites;
+          _homeWatchlist = t.watchlist;
+        });
+      }
     });
   }
 
@@ -279,6 +293,61 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
               selected: {mode},
               onSelectionChanged: (s) => AppSettings.setThemeMode(s.first),
+            ),
+          ),
+          const SizedBox(height: 24),
+          Text('首页', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 8),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.play_circle_outline),
+                  title: const Text('首页显示继续观看'),
+                  subtitle: const Text('没看完的影片在首页一行展示，点开接着看'),
+                  value: _homeContinueWatching,
+                  onChanged: (v) async {
+                    setState(() => _homeContinueWatching = v);
+                    await DiscoverLayout.saveHomeToggle(
+                        continueWatching: v);
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.favorite_border),
+                  title: const Text('首页显示收藏'),
+                  subtitle: const Text('我的收藏在首页一行展示'),
+                  value: _homeFavorites,
+                  onChanged: (v) async {
+                    setState(() => _homeFavorites = v);
+                    await DiscoverLayout.saveHomeToggle(favorites: v);
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.bookmark_border),
+                  title: const Text('首页显示待看'),
+                  subtitle: const Text('待看清单在首页一行展示'),
+                  value: _homeWatchlist,
+                  onChanged: (v) async {
+                    setState(() => _homeWatchlist = v);
+                    await DiscoverLayout.saveHomeToggle(watchlist: v);
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.dashboard_customize_outlined),
+                  title: const Text('自定义首页'),
+                  subtitle: const Text(
+                      '增删、排序、显隐首页区块：源栏目 / Rex / 插件 / Emby 库 / 继续观看 / 收藏 / 待看'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const DiscoverEditPage()),
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 24),
