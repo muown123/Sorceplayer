@@ -1,4 +1,5 @@
 import 'dart:io';
+import '../services/cover_image.dart';
 
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
@@ -34,12 +35,13 @@ Widget _bookCover(String url, {double width = 54, double height = 72}) {
       child: const Icon(Icons.book, color: Colors.white38),
     );
   }
-  return Image.network(
-    url,
+  return CoverImage(
+    url: url,
     width: width,
     height: height,
     fit: BoxFit.cover,
-    errorBuilder: (_, __, ___) => Container(
+    cacheWidth: 216,
+    placeholder: Container(
       width: width,
       height: height,
       color: const Color(0xFF2A2A2E),

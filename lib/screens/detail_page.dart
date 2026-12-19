@@ -11,6 +11,7 @@ import '../models/models.dart';
 import '../services/cover_image.dart';
 import '../services/emby_spider.dart';
 import '../services/hls_proxy.dart';
+import '../services/media_probe.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tmdb.dart';
@@ -280,10 +281,10 @@ class _DetailPageState extends State<DetailPage> {
 
   /// 解析一集的播放地址（爬虫源先经 spider.play，直链直接用）。
   /// 失败返回 null 并 toast 原因（quiet 预取时静默）；
-  /// 播放页切集/切线路也走这里。
+  /// throwError 时抛异常给播放页（页内提示+自动换线）。
   Future<({String url, Map<String, String> headers})?> _resolve(
       String line, String epName, String url,
-      {bool quiet = false}) async {
+      {bool quiet = false, bool throwError = false}) async {
     final cacheKey = '$line|$epName|$url';
     final hit = _resolveCache[cacheKey];
     if (hit != null &&
@@ -298,6 +299,7 @@ class _DetailPageState extends State<DetailPage> {
         url = r.url;
         headers = r.headers;
         if (r.parse && !_isDirect(url)) {
+          if (throwError) throw Exception('该地址需要网页嗅探，嗅探功能尚未支持');
           if (!quiet && mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
@@ -306,6 +308,7 @@ class _DetailPageState extends State<DetailPage> {
           return null;
         }
       } catch (e) {
+        if (throwError) rethrow;
         if (!quiet && mounted) {
           ScaffoldMessenger.of(context)
               .showSnackBar(SnackBar(content: Text('获取播放地址失败：$e')));
@@ -314,6 +317,7 @@ class _DetailPageState extends State<DetailPage> {
       }
     }
     if (spider == null && !_isDirect(url)) {
+      if (throwError) throw Exception('该地址需要网页嗅探，嗅探功能尚未支持');
       if (!quiet && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('该地址需要网页嗅探，嗅探功能尚未支持')),
@@ -321,7 +325,10 @@ class _DetailPageState extends State<DetailPage> {
       }
       return null;
     }
-    if (!url.startsWith('http')) return null;
+    if (!url.startsWith('http')) {
+      if (throwError) throw Exception('播放页无直链（源可能失效）');
+      return null;
+    }
     _resolveCache[cacheKey] =
         (url: url, headers: headers, at: DateTime.now());
     return (url: url, headers: headers);
@@ -517,7 +524,7 @@ class _DetailPageState extends State<DetailPage> {
   // ---------- 媒体信息 ----------
 
   static String _fmtBytes(int bytes) {
-    if (bytes <= 0) return '未知';
+    if (bytes <= 0) return '';
     const units = ['B', 'KB', 'MB', 'GB', 'TB'];
     var v = bytes.toDouble();
     var i = 0;
@@ -529,13 +536,13 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   static String _fmtBitrate(int bps) {
-    if (bps <= 0) return '未知';
+    if (bps <= 0) return '';
     if (bps >= 1000000) return '${(bps / 1000000).toStringAsFixed(1)} Mbps';
     return '${(bps / 1000).round()} kbps';
   }
 
   static String _fmtRuntime(int sec) {
-    if (sec <= 0) return '未知';
+    if (sec <= 0) return '';
     final h = sec ~/ 3600;
     final m = (sec % 3600) ~/ 60;
     final s = sec % 60;
@@ -545,7 +552,7 @@ class _DetailPageState extends State<DetailPage> {
   /// 展开「媒体信息」时才探测：Emby 查 MediaSources 全量；
   /// 普通源解析第一集，HLS 看 master variant，文件直链看
   /// 响应头大小/类型，链接里的 1080p/H265 等标注作推断显示。
-  /// 拿不到的字段一律「未知」，不编造。
+  /// 拿不到的字段直接不显示，不编造。
   Future<void> _loadMediaInfo() async {
     if (_mediaLoading || _mediaSections != null) return;
     setState(() => _mediaLoading = true);
@@ -567,13 +574,7 @@ class _DetailPageState extends State<DetailPage> {
             for (var i = 0; i < infos.length; i++)
               _embySection(infos[i], i, infos.length),
           ];
-          _mediaNote = infos.isEmpty
-              ? '服务器未返回 MediaSources（可能未登录或该集无媒体文件），信息未知'
-              : (vod.episodes.length > 1 ||
-                      (vod.episodes.isNotEmpty &&
-                          vod.episodes.first.$2.length > 1)
-                  ? '以下为第一集的媒体信息'
-                  : null);
+          _mediaNote = null;
         });
         return;
       }
@@ -589,7 +590,7 @@ class _DetailPageState extends State<DetailPage> {
       setState(() {
         _mediaLoading = false;
         _mediaSections = const [];
-        _mediaNote = '媒体信息探测失败：$e';
+        _mediaNote = null;
       });
     }
   }
@@ -597,77 +598,70 @@ class _DetailPageState extends State<DetailPage> {
   ({String title, List<(String, String)> rows}) _embySection(
       EmbyMediaInfo info, int index, int total) {
     final rows = <(String, String)>[];
-    String orUnknown(String v) => v.trim().isEmpty ? '未知' : v.trim();
+    void add(String k, String v) {
+      if (v.trim().isNotEmpty) rows.add((k, v.trim()));
+    }
+
     final videos = info.streams.where((s) => s.type == 'Video').toList();
     final audios = info.streams.where((s) => s.type == 'Audio').toList();
     final subs = info.streams.where((s) => s.type == 'Subtitle').toList();
     final v = videos.isEmpty ? null : videos.first;
-    rows.add((
-      '分辨率',
-      v != null && v.width > 0 && v.height > 0
-          ? '${v.width} × ${v.height}'
-          : '未知'
-    ));
-    rows.add((
-      '视频编码',
-      v == null
-          ? '未知'
-          : orUnknown([
-              v.codec.toUpperCase(),
-              if (v.profile.isNotEmpty) v.profile,
-            ].join(' '))
-    ));
-    rows.add(('总码率', _fmtBitrate(info.bitrate)));
+    if (v != null && v.width > 0 && v.height > 0) {
+      add('分辨率', '${v.width} × ${v.height}');
+    }
+    if (v != null) {
+      add(
+          '视频编码',
+          [
+            v.codec.toUpperCase(),
+            if (v.profile.isNotEmpty) v.profile,
+          ].join(' '));
+    }
+    add('总码率', _fmtBitrate(info.bitrate));
     if (v != null && v.bitrate > 0) {
-      rows.add(('视频码率', _fmtBitrate(v.bitrate)));
+      add('视频码率', _fmtBitrate(v.bitrate));
     }
-    rows.add((
-      '帧率',
-      v != null && v.frameRate > 0
-          ? '${v.frameRate.toStringAsFixed(v.frameRate % 1 == 0 ? 0 : 3)} fps'
-          : '未知'
-    ));
-    rows.add(('位深', v != null && v.bitDepth > 0 ? '${v.bitDepth} bit' : '未知'));
-    rows.add((
-      '色彩',
-      v == null
-          ? '未知'
-          : orUnknown([
-              if (v.videoRange.isNotEmpty) v.videoRange,
-              if (v.colorSpace.isNotEmpty) v.colorSpace,
-              if (v.colorTransfer.isNotEmpty) v.colorTransfer,
-            ].join(' / '))
-    ));
+    if (v != null && v.frameRate >= 1 && v.frameRate <= 240) {
+      add('帧率',
+          '${v.frameRate.toStringAsFixed(v.frameRate % 1 == 0 ? 0 : 3)} fps');
+    }
+    if (v != null && v.bitDepth > 0) add('位深', '${v.bitDepth} bit');
+    if (v != null) {
+      add(
+          '色彩',
+          [
+            if (v.videoRange.isNotEmpty) v.videoRange,
+            if (v.colorSpace.isNotEmpty) v.colorSpace,
+            if (v.colorTransfer.isNotEmpty) v.colorTransfer,
+          ].join(' / '));
+    }
     for (final a in audios) {
-      rows.add((
-        '音频${a.isDefault ? '（默认）' : ''}',
-        orUnknown([
-          if (a.codec.isNotEmpty) a.codec.toUpperCase(),
-          if (a.channelLayout.isNotEmpty)
-            a.channelLayout
-          else if (a.channels > 0)
-            '${a.channels} 声道',
-          if (a.bitrate > 0) _fmtBitrate(a.bitrate),
-          if (a.sampleRate > 0) '${a.sampleRate} Hz',
-          if (a.language.isNotEmpty) a.language,
-        ].join(' · '))
-      ));
+      add(
+          '音频${a.isDefault ? '（默认）' : ''}',
+          [
+            if (a.codec.isNotEmpty) a.codec.toUpperCase(),
+            if (a.channelLayout.isNotEmpty)
+              a.channelLayout
+            else if (a.channels > 0)
+              '${a.channels} 声道',
+            if (a.bitrate > 0) _fmtBitrate(a.bitrate),
+            if (a.sampleRate > 0) '${a.sampleRate} Hz',
+            if (a.language.isNotEmpty) a.language,
+          ].join(' · '));
     }
-    if (audios.isEmpty) rows.add(('声道', '未知'));
-    for (final s in subs) {
-      rows.add((
-        '字幕${s.isDefault ? '（默认）' : ''}',
-        orUnknown([
-          if (s.codec.isNotEmpty) s.codec,
-          if (s.language.isNotEmpty) s.language,
-          if (s.displayTitle.isNotEmpty) s.displayTitle,
-        ].join(' · '))
-      ));
+    for (final sub in subs) {
+      add(
+          '字幕${sub.isDefault ? '（默认）' : ''}',
+          [
+            if (sub.codec.isNotEmpty) sub.codec,
+            if (sub.language.isNotEmpty) sub.language,
+            if (sub.displayTitle.isNotEmpty) sub.displayTitle,
+          ].join(' · '));
     }
-    rows.add(('时长', _fmtRuntime(info.runtimeSec)));
-    rows.add(('文件大小', _fmtBytes(info.sizeBytes)));
-    rows.add(('容器', orUnknown(info.container.toUpperCase())));
-    rows.add(('路径', orUnknown(info.path)));
+    add('时长', _fmtRuntime(info.runtimeSec));
+    add('文件大小', _fmtBytes(info.sizeBytes));
+    add('容器', info.container.toUpperCase());
+    add('路径', info.path);
     return (
       title: total > 1
           ? '版本 ${index + 1}${info.name.isNotEmpty ? '：${info.name}' : ''}'
@@ -676,40 +670,30 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  /// 普通源探测：返回（区块，备注）。只解析第一集地址并读
-  /// HLS 清单/响应头，不下载媒体本体。
+  /// 普通源探测：解析第一集地址，HLS 看 variant 并深探首分片
+  /// （TS/fMP4），mp4/mov 解析 moov box，其余直链看响应头。
+  /// 拿不到的字段不显示。
   Future<(({String title, List<(String, String)> rows}), String?)>
       _probeGenericMedia(Vod vod) async {
     final rows = <(String, String)>[];
+    void add(String k, String v) {
+      if (v.trim().isNotEmpty) rows.add((k, v.trim()));
+    }
+
     if (vod.episodes.isEmpty || vod.episodes.first.$2.isEmpty) {
-      return (
-        (
-          title: '媒体信息',
-          rows: [('分辨率', '未知'), ('编码', '未知'), ('码率', '未知')]
-        ),
-        '暂无选集，无法探测播放链接'
-      );
+      return ((title: '媒体信息', rows: rows), null);
     }
     final (line, eps) = vod.episodes.first;
     final (epName, rawUrl) = eps.first;
     final r = await _resolve(line, epName, rawUrl, quiet: true);
     if (r == null) {
-      return (
-        (
-          title: '媒体信息',
-          rows: [('分辨率', '未知'), ('编码', '未知'), ('码率', '未知')]
-        ),
-        '第一集播放地址解析失败（可能需嗅探），媒体信息未知'
-      );
+      return ((title: '第一集 · $line', rows: rows), null);
     }
     final url = r.url;
     final uri = Uri.tryParse(url);
-    // 路径不带查询串：签名参数不展示、不外泄。
-    final displayPath = uri == null
-        ? '未知'
-        : '${uri.scheme}://${uri.host}${uri.path}';
+    final displayPath =
+        uri == null ? '' : '${uri.scheme}://${uri.host}${uri.path}';
     final lower = url.toLowerCase();
-    // 链接标注推断（文件名里的 1080p/H265/HDR 等），明确标推断。
     final inferred = <String>[];
     final resToken =
         RegExp(r'(2160|1440|1080|720|480|360)p').firstMatch(lower);
@@ -722,91 +706,139 @@ class _DetailPageState extends State<DetailPage> {
       inferred.add('杜比视界');
     }
 
-    String? note;
-    var gotVariant = false;
+    void addProbe(MediaProbe probe, {bool skipResolution = false}) {
+      if (!skipResolution && probe.width > 0 && probe.height > 0) {
+        add('分辨率', '${probe.width} × ${probe.height}');
+      }
+      add(
+          '编码',
+          [
+            if (probe.videoCodec.isNotEmpty) probe.videoCodec,
+            if (probe.profile.isNotEmpty) probe.profile,
+          ].join(' '));
+      add('码率', _fmtBitrate(probe.bitrateBps));
+      if (probe.frameRate >= 1 && probe.frameRate <= 240) {
+        add('帧率',
+            '${probe.frameRate.toStringAsFixed(probe.frameRate % 1 == 0 ? 0 : 3)} fps');
+      }
+      if (probe.bitDepth > 0) add('位深', '${probe.bitDepth} bit');
+      add('色彩', probe.range);
+      add(
+          '音频',
+          [
+            if (probe.audioCodec.isNotEmpty) probe.audioCodec,
+            if (probe.channels > 0) '${probe.channels} 声道',
+            if (probe.sampleRate > 0) '${probe.sampleRate} Hz',
+          ].join(' · '));
+      add('时长', _fmtRuntime(probe.durationSec));
+      add('文件大小', _fmtBytes(probe.sizeBytes));
+    }
+
     if (lower.contains('.m3u8')) {
-      rows.add(('容器', 'HLS（m3u8）'));
+      add('容器', 'HLS（m3u8）');
       try {
         final text = await _fetchTextCapped(url, r.headers);
         final variants = _parseHlsVariants(text);
+        MediaProbe? probe;
+        try {
+          probe = await MediaProbeService.probeHls(url, text, r.headers);
+        } catch (_) {}
         if (variants.isNotEmpty) {
-          gotVariant = true;
           variants.sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
           for (var i = 0; i < variants.length; i++) {
             final v = variants[i];
-            rows.add((
-              variants.length > 1 ? '档位 ${i + 1}' : '分辨率',
-              [
-                if (v.resolution.isNotEmpty) v.resolution else '分辨率未知',
-                if (v.bandwidth > 0) _fmtBitrate(v.bandwidth),
-                if (v.codecs.isNotEmpty) v.codecs,
-                if (v.frameRate > 0)
-                  '${v.frameRate.toStringAsFixed(v.frameRate % 1 == 0 ? 0 : 3)} fps',
-                if (v.videoRange.isNotEmpty) v.videoRange,
-              ].join(' · ')
-            ));
+            add(
+                variants.length > 1 ? '档位 ${i + 1}' : '分辨率',
+                [
+                  if (v.resolution.isNotEmpty)
+                    v.resolution
+                  else if (i == 0 &&
+                      probe != null &&
+                      probe.width > 0 &&
+                      probe.height > 0)
+                    '${probe.width} × ${probe.height}',
+                  if (v.bandwidth > 0)
+                    _fmtBitrate(v.bandwidth)
+                  else if (i == 0 && probe != null)
+                    _fmtBitrate(probe.bitrateBps),
+                  if (v.codecs.isNotEmpty)
+                    v.codecs
+                  else if (i == 0 && probe != null)
+                    [
+                      if (probe.videoCodec.isNotEmpty) probe.videoCodec,
+                      if (probe.audioCodec.isNotEmpty) probe.audioCodec,
+                    ].join(' + '),
+                  if (v.frameRate >= 1 && v.frameRate <= 240)
+                    '${v.frameRate.toStringAsFixed(v.frameRate % 1 == 0 ? 0 : 3)} fps'
+                  else if (i == 0 &&
+                      probe != null &&
+                      probe.frameRate >= 1 &&
+                      probe.frameRate <= 240)
+                    '${probe.frameRate.toStringAsFixed(probe.frameRate % 1 == 0 ? 0 : 3)} fps',
+                  if (v.videoRange.isNotEmpty) v.videoRange,
+                ].where((e) => e.isNotEmpty).join(' · '));
           }
           final audio = _parseHlsAudio(text);
-          rows.add(('声道', audio.isEmpty ? '未知' : audio));
-        } else {
-          // 单档 media playlist：清单里没有分辨率/码率，别编。
-          final segSec = RegExp(r'#EXTINF:([0-9.]+)')
-              .allMatches(text)
-              .fold<double>(
-                  0, (sum, m) => sum + (double.tryParse(m.group(1)!) ?? 0));
-          if (segSec > 0) rows.add(('时长', _fmtRuntime(segSec.round())));
-          note = '单档 HLS 清单未声明分辨率/码率，以下为未知';
+          if (audio.isNotEmpty) {
+            add('声道', audio);
+          } else if (probe != null) {
+            add(
+                '音频',
+                [
+                  if (probe.audioCodec.isNotEmpty) probe.audioCodec,
+                  if (probe.channels > 0) '${probe.channels} 声道',
+                  if (probe.sampleRate > 0) '${probe.sampleRate} Hz',
+                ].join(' · '));
+          }
+          if (probe != null) {
+            if (probe.bitDepth > 0) add('位深', '${probe.bitDepth} bit');
+            add('色彩', probe.range);
+            add('时长', _fmtRuntime(probe.durationSec));
+          }
+        } else if (probe != null) {
+          addProbe(probe);
         }
-      } catch (e) {
-        note = 'HLS 清单读取失败（$e），分辨率/码率未知';
-      }
+      } catch (_) {}
     } else {
       final ext = uri != null && uri.path.contains('.')
           ? uri.path.split('.').last.toUpperCase()
           : '';
-      rows.add(('容器', ext.isEmpty ? '未知' : ext));
-      // 文件直链：Range 探 1 字节拿总大小/类型，不下本体。
-      // 流式请求只读响应头就断开：服务器忽略 Range 时
-      // 也不会把整个文件下下来。
-      final client = http.Client();
-      try {
-        final req = http.Request('GET', Uri.parse(url))
-          ..headers.addAll({...r.headers, 'Range': 'bytes=0-0'});
-        final resp =
-            await client.send(req).timeout(const Duration(seconds: 10));
-        final range = resp.headers['content-range'] ?? '';
-        final total = RegExp(r'/(\d+)\s*$').firstMatch(range);
-        final len = total != null
-            ? int.tryParse(total.group(1)!) ?? 0
-            : (resp.statusCode == 200
-                ? int.tryParse(resp.headers['content-length'] ?? '') ?? 0
-                : 0);
-        rows.add(('文件大小', _fmtBytes(len)));
-        final ctype = resp.headers['content-type'] ?? '';
-        if (ctype.isNotEmpty) rows.add(('类型', ctype.split(';').first));
-        await resp.stream.listen((_) {}).cancel();
-      } catch (_) {
-        rows.add(('文件大小', '未知'));
-      } finally {
-        client.close();
+      add('容器', ext);
+      if (ext == 'MP4' || ext == 'MOV' || ext == 'M4V') {
+        try {
+          addProbe(await MediaProbeService.probeMp4(url, r.headers));
+        } catch (_) {}
+      }
+      if (!rows.any((e) => e.$1 == '文件大小')) {
+        final client = http.Client();
+        try {
+          final req = http.Request('GET', Uri.parse(url))
+            ..headers.addAll({...r.headers, 'Range': 'bytes=0-0'});
+          final resp =
+              await client.send(req).timeout(const Duration(seconds: 10));
+          final range = resp.headers['content-range'] ?? '';
+          final total = RegExp(r'/(\d+)\s*$').firstMatch(range);
+          final len = total != null
+              ? int.tryParse(total.group(1)!) ?? 0
+              : (resp.statusCode == 200
+                  ? int.tryParse(resp.headers['content-length'] ?? '') ?? 0
+                  : 0);
+          add('文件大小', _fmtBytes(len));
+          final ctype = resp.headers['content-type'] ?? '';
+          if (ctype.isNotEmpty) add('类型', ctype.split(';').first);
+          await resp.stream.listen((_) {}).cancel();
+        } catch (_) {
+        } finally {
+          client.close();
+        }
       }
     }
-    if (!gotVariant) {
-      rows.add(('分辨率', '未知'));
-      rows.add(('编码', '未知'));
-      rows.add(('码率', '未知'));
-      rows.add(('帧率', '未知'));
-      rows.add(('位深 / 色彩', '未知'));
-      if (!rows.any((e) => e.$1 == '声道')) rows.add(('声道', '未知'));
-    } else {
-      rows.add(('位深', '未知（HLS 清单未声明）'));
+    if (inferred.isNotEmpty &&
+        !rows.any((e) => e.$1.contains('分辨率') || e.$1 == '编码')) {
+      add('链接标注', inferred.join(' · '));
     }
-    if (inferred.isNotEmpty) {
-      rows.add(('链接标注（推断）', inferred.join(' · ')));
-    }
-    rows.add(('路径', displayPath));
-    note ??= '普通源仅能从播放链接/HLS 清单推断，实际画质以播放为准';
-    return ((title: '第一集 · $line', rows: rows), note);
+    add('路径', displayPath);
+    return ((title: '第一集 · $line', rows: rows), null);
   }
 
   /// 读文本并截断（HLS 清单一般几 KB，上限 512KB 防异常大响应）。
@@ -940,27 +972,30 @@ class _DetailPageState extends State<DetailPage> {
     }
   }
 
-  Future<void> _play(int lineIdx, int epIdx) async {
+  /// 点播放/选集立刻进播放页：解析在播放页内进行（转圈+
+  /// 「正在解析」提示，12 秒超时自动试下一线路），不在
+  /// 详情页等解析完才跳转/提示失败。
+  void _play(int lineIdx, int epIdx) {
     final lines = (_detail ?? widget.vod).episodes;
-    final (line, eps) = lines[lineIdx];
-    final (epName, rawUrl) = eps[epIdx];
-    final r = await _resolve(line, epName, rawUrl);
-    if (r == null || !mounted) return;
+    if (lineIdx < 0 || lineIdx >= lines.length) return;
+    final eps = lines[lineIdx].$2;
+    if (epIdx < 0 || epIdx >= eps.length) return;
     Navigator.push(
       context,
       MaterialPageRoute(
         builder: (_) => PlayerPage(
           title: widget.vod.name,
-          episode: epName,
-          url: r.url,
+          episode: eps[epIdx].$1,
+          url: '',
           pic: widget.vod.pic,
-          headers: r.headers,
           sourceName: widget.site.name,
           // 播放上下文：选集抽屉/下一集/切线路靠它
           lines: lines,
           lineIndex: lineIdx,
           episodeIndex: epIdx,
-          resolver: _resolve,
+          resolver: (line, epName, rawUrl) =>
+              _resolve(line, epName, rawUrl, quiet: true, throwError: true),
+          resolveOnOpen: true,
         ),
       ),
     );
@@ -1236,18 +1271,17 @@ class _DetailPageState extends State<DetailPage> {
                             ? null
                             : () => _play(contLine, contEp),
                         style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 15),
+                          minimumSize: const Size(0, 48),
+                          padding: const EdgeInsets.symmetric(vertical: 0),
                           shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(28)),
+                              borderRadius: BorderRadius.circular(24)),
                           textStyle: const TextStyle(
-                              fontSize: 16, fontWeight: FontWeight.w700),
+                              fontSize: 15, fontWeight: FontWeight.w700),
                         ),
-                        icon: const Icon(Icons.play_arrow),
+                        icon: const Icon(Icons.play_arrow, size: 20),
                         label: Text(contPos > 0
-                            ? '继续播放 · ${_fmtPos(contPos)}'
-                            : (vod.episodes.isEmpty
-                                ? '暂无选集'
-                                : '播放 ${vod.episodes[contLine].$2[contEp].$1}')),
+                            ? '继续播放'
+                            : (vod.episodes.isEmpty ? '暂无选集' : '播放')),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -1262,14 +1296,16 @@ class _DetailPageState extends State<DetailPage> {
                                     Text(now ? '已收藏' : '已取消收藏')));
                       },
                       style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 48),
                         padding: const EdgeInsets.symmetric(
-                            horizontal: 20, vertical: 15),
+                            horizontal: 16, vertical: 0),
                         shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(28)),
+                            borderRadius: BorderRadius.circular(24)),
+                        textStyle: const TextStyle(fontSize: 15),
                       ),
-                      icon: Icon(_fav
-                          ? Icons.favorite
-                          : Icons.favorite_border),
+                      icon: Icon(
+                          _fav ? Icons.favorite : Icons.favorite_border,
+                          size: 20),
                       label: const Text('收藏'),
                     ),
                   ],
@@ -1408,7 +1444,7 @@ class _DetailPageState extends State<DetailPage> {
                   title: const Text('媒体信息'),
                   subtitle: Text(widget.site.type == 9
                       ? '分辨率 / 编码 / 码率 / 声道 / 大小 / 路径'
-                      : '从播放链接 / HLS 清单推断，拿不到显示未知'),
+                      : '分辨率 / 编码 / 码率 / 声道 / 大小'),
                   onExpansionChanged: (open) {
                     if (open) _loadMediaInfo();
                   },

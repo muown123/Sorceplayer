@@ -20,6 +20,7 @@ import '../services/offline.dart';
 import '../services/player_controls.dart';
 import '../services/danmaku.dart';
 import '../services/emby_spider.dart';
+import '../services/music_player_service.dart';
 import '../services/store.dart';
 import '../widgets/danmaku_overlay.dart';
 import '../widgets/glass.dart';
@@ -69,6 +70,11 @@ class PlayerPage extends StatefulWidget {
   final List<({String url, Map<String, String> headers})> fallbacks;
   final FallbackResolver? fallbackResolver;
 
+  /// 点播放立刻进页：url 传空，地址解析在播放页内进行
+  /// （转圈+「正在解析」提示），不在详情页等解析完才跳转；
+  /// 解析超时/失败自动试下一线路，全失败在播放页报错可重试。
+  final bool resolveOnOpen;
+
   const PlayerPage({
     super.key,
     required this.title,
@@ -85,6 +91,7 @@ class PlayerPage extends StatefulWidget {
     this.resolver,
     this.fallbacks = const [],
     this.fallbackResolver,
+    this.resolveOnOpen = false,
   });
 
   @override
@@ -116,6 +123,12 @@ class _PlayerPageState extends State<PlayerPage>
   // 卡死看门狗基线：位置最后一次推进的时刻/位置
   Duration _lastProgressPos = Duration.zero;
   DateTime? _lastProgressAt;
+  // 黑屏看门狗：位置在走但视频尺寸为 0（无画面轨/解码黑屏）
+  DateTime? _blackSince;
+  bool _blackHintShown = false;
+  // seek 生效校验：目标/发出时刻，长时间没到位切候选
+  Duration? _seekTargetCheck;
+  DateTime? _seekCheckAt;
   late int _lineIdx;
   late int _epIdx;
   bool _switching = false;
@@ -141,6 +154,10 @@ class _PlayerPageState extends State<PlayerPage>
   bool _longPressLocked = false; // 上滑锁定倍速，松手保持
   Offset _longPressStart = Offset.zero;
   DateTime? _lastDirectSeek;
+  bool _seekInFlight = false; // 上一次 seek 未完成时合并后续目标
+  Duration? _pendingSeek;
+  DateTime? _lastSeekPrefetchAt;
+  int _lastSeekPrefetchSec = -1;
   final GlobalKey _shotKey = GlobalKey();
 
   // 跳片头/片尾（设置页可改，秒）+ 每剧记忆 + 章节片段
@@ -174,6 +191,7 @@ class _PlayerPageState extends State<PlayerPage>
   // 清晰度档位：[(标签, 地址)]，空表示单档/非 m3u8
   List<(String, String)> _qualities = [];
   String? _qualityLabel;
+  final Map<String, int> _qualitySortKey = {};
 
   // 画中画：video_player 是纹理渲染拿不到 AVPlayerLayer，PiP 用
   // native_picture_in_picture 的第二原生播放器（iOS AVKit /
@@ -214,6 +232,8 @@ class _PlayerPageState extends State<PlayerPage>
   double _netBps = 0; // 显示网速（字节/秒）
   bool _netMeasured = false; // true=代理实测，false=缓冲估算
   bool _openedOnce = false; // 首开用进入方向，之后切集用切换方向
+  Size _lastVideoSize = Size.zero; // 横竖屏实时判定基线
+  bool _manualOrientation = false; // 用户手动转屏后本集不再自动转
   DateTime? _bufferingSince; // 网盘限速提示：缓冲开始时刻
   DateTime? _lastNetLimitHintAt;
   Duration _lastBufferedEnd = Duration.zero;
@@ -258,6 +278,7 @@ class _PlayerPageState extends State<PlayerPage>
     _resetCandidateTracking(1 + widget.fallbacks.length);
     _lineIdx = widget.lineIndex;
     _epIdx = widget.episodeIndex;
+    if (widget.resolveOnOpen) _gestureHint = '正在解析播放地址…';
     _init();
   }
 
@@ -282,10 +303,15 @@ class _PlayerPageState extends State<PlayerPage>
     // 独立播放亮度/音量：沿用上次（遮罩模拟，不改系统亮度）
     _brightness = _controls.playbackBrightness;
     _volume = _controls.playbackVolume;
+    // 视频与音乐互斥：进播放页先停音乐，防双路声音
+    if (MusicPlayerService.instance.isPlaying) {
+      unawaited(MusicPlayerService.instance.pause());
+    }
     if (_controls.autoLandscape) {
-      // 自动横屏：非「按视频方向」的模式先转，不等首帧；按视频方向
-      // 等 _open 拿到尺寸再定。
-      if (_controls.enterOrientation != 'videoAspect') {
+      // 不预转横屏：等 _open 拿到视频尺寸再判横/竖，竖屏视频
+      // 即使开了自动横屏也保持竖屏。显式竖屏/跟随设备先行。
+      if (_controls.enterOrientation == 'portrait' ||
+          _controls.enterOrientation == 'followDevice') {
         unawaited(_applyOrientationMode(_controls.enterOrientation));
       }
     } else if (!_controls.followRotation) {
@@ -295,7 +321,12 @@ class _PlayerPageState extends State<PlayerPage>
     }
     // 弹幕后台拉，与起播并行，不挡首帧；直播跳过
     unawaited(_loadDanmaku());
-    await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
+    if (widget.resolveOnOpen && _hasContext) {
+      // 点播放立刻进页：解析在页内做，转圈+提示，失败自动换线
+      await _resolveAndOpen(_lineIdx, _epIdx, initial: true);
+    } else {
+      await _open(_url, _headers, resume: widget.record, applySkipIntro: true);
+    }
     if (widget.record) {
       _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
         _save();
@@ -440,6 +471,20 @@ class _PlayerPageState extends State<PlayerPage>
     if (mounted) setState(() {});
   }
 
+  /// 按视频实际尺寸实时判横/竖：竖屏保持竖屏，横屏才横屏。
+  /// 自动横屏开时覆盖 forceLandscape/unchanged 的进入/切换模式；
+  /// 用户显式选竖屏/跟随设备、或本集手动转过屏则不抢。
+  Future<void> _applyVideoAspect(Size size) async {
+    if (size.width <= 0 || size.height <= 0) return;
+    _lastVideoSize = size;
+    if (!_controls.autoLandscape || _manualOrientation) return;
+    if (size.height > size.width) {
+      await _applyOrientationMode('portrait');
+    } else if (size.width > size.height) {
+      await _applyOrientationMode('forceLandscape');
+    }
+  }
+
   bool get _osdAnyEnabled =>
       _controls.osdTime ||
       _controls.osdFps ||
@@ -497,9 +542,7 @@ class _PlayerPageState extends State<PlayerPage>
       bool bypassProxy = false}) async {
     if (_castDevice != null && seekTo == null) {
       // 投屏中切集/切线路：新地址直接推电视，本地不播
-      if (_openedOnce && _controls.switchOrientation != 'videoAspect') {
-        unawaited(_applyOrientationMode(_controls.switchOrientation));
-      }
+      // 投屏本地不播，无视频尺寸可判，方向不动
       _openedOnce = true;
       _url = url;
       _headers = headers;
@@ -536,6 +579,15 @@ class _PlayerPageState extends State<PlayerPage>
         final probeReason = await EmbySpider.probePlayUrl(url, headers);
         if (probeReason != null && probeReason.isNotEmpty) {
           throw Exception(probeReason);
+        }
+        // Emby 流纳入计量代理：转码 HLS 清单/分片透传计量，
+        // 直放走 /media 计量，左上角网速有实测（此前直连
+        // 源站代理无字节、估算又无码率，恒 -- KB/s）。
+        // 代理初始化失败由下方 catch bypass 直连重试。
+        if (!bypassProxy) {
+          playUrl = HlsProxy.isHls(url)
+              ? await HlsProxy.wrapMeteredHls(url, headers)
+              : await HlsProxy.wrapMetered(url, headers);
         }
       }
       if (!bypassProxy && !isEmbyStream) { // file:// 的 mkv/ts 也走重封装（RemuxProxy 支持本地文件）
@@ -598,21 +650,36 @@ class _PlayerPageState extends State<PlayerPage>
           _adsStrippedSec = stripped;
           _error = null;
           _autoNextFired = false;
-          if (preparedQualities.isNotEmpty) _qualities = preparedQualities;
+          if (preparedQualities.isNotEmpty) {
+            _qualities = preparedQualities;
+            // 默认播最高画质（prepare 已选首档 variant）
+            if (seekTo == null) _qualityLabel = preparedQualities.first.$1;
+          } else if (isEmbyStream) {
+            _qualities = _embyQualityOptions(url);
+            if (seekTo == null) _qualityLabel = '最高画质';
+          }
         });
       }
       // 屏幕方向：首开按进入模式，切集/切线路按切换模式
       // （切清晰度/刷新 seekTo 非空不转）。自动横屏关时首开不动，
       // 切换模式仍按用户显式选择执行。
       if (seekTo == null) {
+        _manualOrientation = false;
         final mode = !_openedOnce
             ? (_controls.autoLandscape ? _controls.enterOrientation : 'unchanged')
             : _controls.switchOrientation;
-        if (mode != 'unchanged') {
+        if (_controls.autoLandscape &&
+            mode != 'portrait' &&
+            mode != 'followDevice') {
+          // 自动横屏开：以视频实际横竖为准（竖屏不横）
+          unawaited(_applyVideoAspect(c.value.size));
+        } else if (mode != 'unchanged') {
           unawaited(
               _applyOrientationMode(mode, videoSize: c.value.size));
         }
         _openedOnce = true;
+      } else {
+        _lastVideoSize = c.value.size;
       }
       // 切集/切清晰度先撤掉上一集的续播胶囊
       _resumeHintTimer?.cancel();
@@ -767,8 +834,7 @@ class _PlayerPageState extends State<PlayerPage>
             await _open(next.url, next.headers,
                 seekTo: seekTo,
                 resume: resume,
-                applySkipIntro: applySkipIntro,
-                bypassProxy: true);
+                applySkipIntro: applySkipIntro);
           } finally {
             _clearCandidateHint();
           }
@@ -945,7 +1011,7 @@ class _PlayerPageState extends State<PlayerPage>
         _takeNextCandidate(_url, reason, hintPrefix: hintPrefix);
     if (next == null) return false;
     _candidateSwitching = true;
-    unawaited(_open(next.url, next.headers, seekTo: pos, bypassProxy: true)
+    unawaited(_open(next.url, next.headers, seekTo: pos)
         .whenComplete(() {
       _candidateSwitching = false;
       _clearCandidateHint();
@@ -1341,6 +1407,17 @@ class _PlayerPageState extends State<PlayerPage>
     final v = _video;
     if (v == null || !mounted) return;
     _syncPipPlayState(v);
+    // 尺寸实时变化（竖屏短剧切横屏正片/旋转元数据晚到）跟随转屏
+    final vs = v.value.size;
+    if (vs.width > 0 &&
+        vs.height > 0 &&
+        (vs.width - _lastVideoSize.width).abs() > 2 &&
+        (vs.height - _lastVideoSize.height).abs() > 2) {
+      final wasPortrait = _lastVideoSize.height > _lastVideoSize.width;
+      final isPortrait = vs.height > vs.width;
+      _lastVideoSize = vs;
+      if (wasPortrait != isPortrait) unawaited(_applyVideoAspect(vs));
+    }
     final pos = v.value.position;
     final dur = v.value.duration;
     // 播放中报错：有备用候选自动切换保进度（防重复触发），
@@ -1360,6 +1437,49 @@ class _PlayerPageState extends State<PlayerPage>
       }
       return;
     }
+    // 黑屏看门狗：进度在走、时长正常，但视频尺寸为 0
+    // （HEVC/10bit 直放解不出画面、只有音频轨）持续 4 秒，
+    // 自动切转码候选保进度；无备用只提示一次不假装在播。
+    final noPicture = v.value.isInitialized &&
+        v.value.isPlaying &&
+        dur > Duration.zero &&
+        (v.value.size.width <= 0 || v.value.size.height <= 0);
+    if (noPicture && _openDepth == 0 && !_candidateSwitching) {
+      _blackSince ??= DateTime.now();
+      if (DateTime.now().difference(_blackSince!) >=
+          const Duration(seconds: 4)) {
+        _blackSince = null;
+        if (_switchCandidateAfterPlaybackFailure(
+            '黑屏（进度在走但无画面）', pos, '画面未出图')) {
+          return;
+        }
+        if (!_blackHintShown) {
+          _blackHintShown = true;
+          _hint('画面未出图（编码不兼容），可换线路或转码播放');
+        }
+      }
+    } else {
+      _blackSince = null;
+    }
+    // seek 生效校验：拖动后 12 秒位置仍远离目标且在播放
+    // （转码 seek 落点失效/直放不支持 seek），切候选到目标处。
+    final seekTarget = _seekTargetCheck;
+    if (seekTarget != null && _seekCheckAt != null) {
+      if ((pos - seekTarget).abs() <= const Duration(seconds: 3)) {
+        _seekTargetCheck = null;
+        _seekCheckAt = null;
+      } else if (v.value.isPlaying &&
+          !v.value.isBuffering &&
+          DateTime.now().difference(_seekCheckAt!) >=
+              const Duration(seconds: 12)) {
+        _seekTargetCheck = null;
+        _seekCheckAt = null;
+        if (_switchCandidateAfterPlaybackFailure(
+            'seek 未生效（位置未到达目标）', seekTarget, '拖动进度无效')) {
+          return;
+        }
+      }
+    }
     // 卡死看门狗：位置长时间不推进自动切备用（保进度）
     if (_checkStallWatchdog(v, pos, dur)) return;
     // 片段跳过：进片头/片尾区间出胶囊（自动模式倒计时可取消）。
@@ -1374,7 +1494,18 @@ class _PlayerPageState extends State<PlayerPage>
         return;
       }
     }
-    if (_seeking && !v.value.isBuffering) _seeking = false;
+    // seek 指示：缓冲结束且位置已到目标附近才撤，避免刚发出
+    // seek（isBuffering 还没翻真）指示一闪就没、画面没动像卡死
+    if (_seeking &&
+        !v.value.isBuffering &&
+        (_seekTargetCheck == null ||
+            (pos - _seekTargetCheck!).abs() <=
+                const Duration(seconds: 5) ||
+            (_seekCheckAt != null &&
+                DateTime.now().difference(_seekCheckAt!) >
+                    const Duration(seconds: 12)))) {
+      _seeking = false;
+    }
     // 网盘限速提示：持续缓冲超 8 秒提示一次，60 秒内不重复
     if (v.value.isBuffering && v.value.isPlaying) {
       _bufferingSince ??= DateTime.now();
@@ -1432,22 +1563,19 @@ class _PlayerPageState extends State<PlayerPage>
                   ? playUrl
                   : await HlsProxy.wrapForExternalPlayer(playUrl, headers);
       await _pip.initialize(pipUrl);
+      // 立刻暂停待命：原生播放器 initialize 可能自动出声，
+      // 与主播放器叠成双路声音。真进 PiP 时 _startPip 再 play。
+      await _pip.pause();
       // 显式开/关自动 PiP（不靠插件默认值）：iOS 按设置开关，
       // Android 自动 PiP 显示 Activity 界面而非视频，只手动进。
       await _pip.setAutoPipEnabled(Platform.isIOS && _pipEnabled);
       final v = _video;
       final pos = v?.value.position;
       if (pos != null && pos > Duration.zero) await _pip.seekTo(pos);
-      // 原生播放器必须跟主播放器一样处于播放态，iOS 自动 PiP
-      // （canStartPictureInPictureAutomaticallyFromInline /
-      // willResignActive 触发）对暂停的播放器不生效——之前
-      // initialize 后立刻 pause() 是退出无 PiP 的另一主因。
-      // 插件负责待命静默、进 PiP 才出声，不会双路出声。
-      if (v != null && v.value.isPlaying) {
-        await _pip.play();
-      } else {
-        await _pip.pause();
-      }
+      // 待命必须暂停：插件并不会静默待命，play 待命会与主
+      // 播放器双路出声（实测重复声音主因）。自动 PiP 改由
+      // 切后台/退出时 _startPip 先 play 再 start 触发。
+      await _pip.pause();
       _lastMainPlaying = v?.value.isPlaying;
       _pipSourceUrl = rawUrl;
       _pipPlayUrl = playUrl;
@@ -1473,22 +1601,9 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 主播放器播放/暂停切换时同步原生播放器（插件文档的同步模型）。
   void _syncPipPlayState(VideoPlayerController v) {
-    if (!_pipEnabled || !_pipReadyForCurrent || _pipActive || _pipStarting) {
-      return;
-    }
-    final playing = v.value.isPlaying;
-    if (_lastMainPlaying == playing) return;
-    _lastMainPlaying = playing;
-    unawaited(() async {
-      try {
-        await _pip.seekTo(v.value.position);
-        if (playing) {
-          await _pip.play();
-        } else {
-          await _pip.pause();
-        }
-      } catch (_) {}
-    }());
+    // 待命期不同步播放态：同步 play 会让原生播放器与主播放器
+    // 双路出声。PiP 激活时主播放器已暂停，也无需同步。
+    _lastMainPlaying = v.value.isPlaying;
   }
 
   /// 切后台（上滑回桌面/切 App）时主动进 PiP，不只靠插件的
@@ -1535,17 +1650,21 @@ class _PlayerPageState extends State<PlayerPage>
     final v = _video;
     if (event == PipEvent.willStart) {
       _pipActive = true;
+      // _startPip 已记录播放态并停主播放器，别被暂停态覆盖
+      if (!_pipStarting) {
+        _wasPlayingBeforePip = v?.value.isPlaying ?? false;
+      }
       _pipStarting = false;
-      _wasPlayingBeforePip = v?.value.isPlaying ?? false;
-      // 原生播放器接管：先对齐位置再暂停主播放器，避免双路出声
+      // 原生播放器接管：先停主播放器再对齐出声，只一路声音
       if (v != null) {
+        final pos = v.value.position;
+        v.pause();
         unawaited(() async {
           try {
-            await _pip.seekTo(v.value.position);
+            await _pip.seekTo(pos);
             await _pip.play();
           } catch (_) {}
         }());
-        v.pause();
       }
     } else if (event == PipEvent.restoreUI || event == PipEvent.didStop) {
       _pipActive = false;
@@ -1583,6 +1702,8 @@ class _PlayerPageState extends State<PlayerPage>
         }
       }
       await _pip.seekTo(v.value.position);
+      // 先停主播放器再让原生播放器出声，全程只一路声音
+      await v.pause();
       await _pip.play(); // 暂停态的原生播放器 iOS 不给进 PiP
       await _pip.startPiP();
       // willStart 到达后清 _pipStarting；迟迟不到（启动被系统
@@ -1592,69 +1713,163 @@ class _PlayerPageState extends State<PlayerPage>
       });
     } catch (e) {
       _pipStarting = false;
+      // PiP 没起来：停原生、恢复主播放器，不留双路/无声
+      unawaited(_pip.pause().catchError((_) {}));
+      if (_wasPlayingBeforePip && mounted) unawaited(v.play());
       if (mounted) _hint('画中画启动失败');
     }
   }
 
+  /// 解析超时：单线路 12 秒判死自动试下一线路，不再在
+  /// 详情页干等源站 30 秒+ 才提示失败。
+  static const _resolveTimeout = Duration(seconds: 12);
+
   Future<void> _playEpisode(int lineIdx, int epIdx) async {
     if (!_hasContext || _switching) return;
-    final (line, eps) = widget.lines[lineIdx];
+    final eps = widget.lines[lineIdx].$2;
     if (epIdx < 0 || epIdx >= eps.length) return;
-    final (epName, rawUrl) = eps[epIdx];
-    setState(() => _switching = true);
     _save();
-    // 有 fallbackResolver 时只调它一次：返回含主地址的全部候选
-    // （第一条为主、其余备用），不再调 resolver 重复拉
-    // PlaybackInfo。无 fallbackResolver 时走原 resolver 逻辑。
-    ({String url, Map<String, String> headers}) main;
-    var fallbacks = const <({String url, Map<String, String> headers})>[];
-    if (widget.fallbackResolver != null) {
+    await _resolveAndOpen(lineIdx, epIdx);
+  }
+
+  /// 解析并起播：当前线路优先，解析超时/失败（或起播失败）
+  /// 自动试其余线路的同集（按集名对齐，找不到按序号钳制）；
+  /// 全失败在播放页报错并可重试。fallbackResolver（Emby，
+  /// lines 是季不是线路）只试当前季，候选链内部自动切换。
+  Future<void> _resolveAndOpen(int lineIdx, int epIdx,
+      {bool initial = false}) async {
+    if (!_hasContext) return;
+    final targetEps = widget.lines[lineIdx].$2;
+    if (targetEps.isEmpty) return;
+    final targetEpName =
+        targetEps[epIdx.clamp(0, targetEps.length - 1)].$1;
+    final order = widget.fallbackResolver != null
+        ? [lineIdx]
+        : [
+            lineIdx,
+            for (var i = 0; i < widget.lines.length; i++)
+              if (i != lineIdx) i,
+          ];
+    if (mounted) {
+      setState(() {
+        _switching = true;
+        _error = null;
+      });
+    }
+    final failures = <String>[];
+    for (var oi = 0; oi < order.length; oi++) {
+      final li = order[oi];
+      final (line, eps) = widget.lines[li];
+      if (eps.isEmpty) continue;
+      var ei = eps.indexWhere((e) => e.$1 == targetEpName);
+      if (ei < 0) ei = epIdx.clamp(0, eps.length - 1);
+      final (epName, rawUrl) = eps[ei];
+      if (mounted) {
+        _hint(oi == 0
+            ? '正在解析「$line」$epName…'
+            : '正在试下一线路「$line」…');
+      }
+      ({String url, Map<String, String> headers}) main;
+      var fallbacks = const <({String url, Map<String, String> headers})>[];
       try {
-        final cands = await widget.fallbackResolver!(line, epName, rawUrl);
-        if (cands.isEmpty) throw Exception('服务器没有返回可播放地址');
-        main = cands.first;
-        fallbacks = cands.skip(1).toList();
+        if (widget.fallbackResolver != null) {
+          // 只调一次：返回含主地址的全部候选（第一条为主、
+          // 其余备用），不再调 resolver 重复拉 PlaybackInfo。
+          final cands = await widget
+              .fallbackResolver!(line, epName, rawUrl)
+              .timeout(const Duration(seconds: 15),
+                  onTimeout: () =>
+                      throw Exception('解析超时（15 秒），服务器响应太慢'));
+          if (cands.isEmpty) throw Exception('服务器没有返回可播放地址');
+          main = cands.first;
+          fallbacks = cands.skip(1).toList();
+        } else {
+          final r = await widget.resolver!(line, epName, rawUrl).timeout(
+              _resolveTimeout,
+              onTimeout: () => throw Exception(
+                  '解析超时（${_resolveTimeout.inSeconds} 秒），源站响应太慢'));
+          if (r == null) throw Exception('播放页无直链（源可能失效）');
+          main = r;
+        }
       } catch (e) {
+        failures.add('「$line」${_cleanReason('$e')}');
         if (!mounted) return;
+        if (oi + 1 < order.length) {
+          _hint('「$line」解析失败，正在试下一线路…');
+        }
+        continue;
+      }
+      if (!mounted) return;
+      setState(() {
+        _lineIdx = li;
+        _epIdx = ei;
+        _episode = epName;
+        _qualities = [];
+        _qualityLabel = null;
+        if (!initial) {
+          _danmakuItems = const [];
+          _danmakuCandidates = const [];
+          _danmakuMatched = '';
+          _danmakuReason = '';
+        }
+        // 上一集章节/跳过状态先清，免得切换间隙胶囊串集
+        _chapters = const [];
+        _embySegments = const [];
+        _resetSkipState();
+      });
+      // 切集/切线路重置候选序号与失败记录
+      _fallbacks = fallbacks;
+      _resetCandidateTracking(1 + fallbacks.length);
+      if (!initial) unawaited(_loadDanmaku());
+      await _open(main.url, main.headers,
+          resume: initial && widget.record, applySkipIntro: true);
+      if (!mounted) return;
+      if (_error == null) {
         setState(() => _switching = false);
-        final hint = '播放地址解析失败：${_cleanReason('$e')}';
-        _hint(hint);
-        Future.delayed(const Duration(seconds: 3), () {
-          if (mounted && _gestureHint == hint) _clearHint();
-        });
+        if (oi > 0) {
+          _hint('已切换到线路「$line」');
+          Future.delayed(const Duration(seconds: 2), () {
+            if (mounted && _gestureHint == '已切换到线路「$line」') {
+              _clearHint();
+            }
+          });
+        } else if (_gestureHint?.startsWith('正在解析') ?? false) {
+          _clearHint();
+        }
         return;
       }
-    } else {
-      final r = await widget.resolver!(line, epName, rawUrl);
-      if (!mounted) return;
-      if (r == null) {
-        setState(() => _switching = false);
-        return; // resolver 已 toast 原因
+      // 起播失败：还有其他线路就继续试（Emby 不跨季）
+      failures.add('「$line」${_cleanReason(_error!)}');
+      if (oi + 1 < order.length) {
+        setState(() => _error = null);
+        _hint('「$line」播放失败，正在试下一线路…');
+        continue;
       }
-      main = r;
     }
     if (!mounted) return;
+    final summary = failures.isEmpty
+        ? '播放地址解析失败'
+        : '解析失败（已试 ${failures.length} 条线路）\n${failures.join('\n')}'
+            '\n建议：换一集重试，或检查代理规则是否放行源站域名。';
+    if (_video != null && !initial) {
+      // 切集/切线全失败：保留当前播放，只快速提示原因
+      setState(() {
+        _switching = false;
+        _error = null;
+      });
+      _hint(summary.split('\n').first);
+      Future.delayed(const Duration(seconds: 4), () {
+        if (mounted && _gestureHint == summary.split('\n').first) {
+          _clearHint();
+        }
+      });
+      return;
+    }
     setState(() {
       _switching = false;
-      _lineIdx = lineIdx;
-      _epIdx = epIdx;
-      _episode = epName;
-      _qualities = [];
-      _qualityLabel = null;
-      _danmakuItems = const [];
-      _danmakuCandidates = const [];
-      _danmakuMatched = '';
-      _danmakuReason = '';
-      // 上一集章节/跳过状态先清，免得切换间隙胶囊串集
-      _chapters = const [];
-      _embySegments = const [];
-      _resetSkipState();
+      _error = summary;
     });
-    // 切集/切线路重置候选序号与失败记录
-    _fallbacks = fallbacks;
-    _resetCandidateTracking(1 + fallbacks.length);
-    unawaited(_loadDanmaku());
-    await _open(main.url, main.headers, applySkipIntro: true);
+    _clearHint();
   }
 
   /// 切线路：同集序号（超出新线路集数则取最后一集）。
@@ -1680,11 +1895,15 @@ class _PlayerPageState extends State<PlayerPage>
         if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
         final res = RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(line);
         final bw = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
-        final label = res != null
-            ? '${res.group(1)}p'
-            : bw != null
-                ? '${(int.parse(bw.group(1)!) / 1000000).toStringAsFixed(1)}Mbps'
+        final height = int.tryParse(res?.group(1) ?? '') ?? 0;
+        final bwVal = int.tryParse(bw?.group(1) ?? '') ?? 0;
+        final label = height > 0
+            ? '${height}p'
+            : bwVal > 0
+                ? '${(bwVal / 1000000).toStringAsFixed(1)}Mbps'
                 : '档位${result.length + 1}';
+        // 排序键拼进标签后不可见地比较不方便，单独存映射
+        _qualitySortKey[label] = bwVal * 10000 + height;
         // 下一行非注释即子清单地址（相对地址按主清单解析）
         for (var j = i + 1; j < lines.length; j++) {
           final sub = lines[j].trim();
@@ -1694,20 +1913,98 @@ class _PlayerPageState extends State<PlayerPage>
         }
       }
       if (result.length > 1 && mounted && url == _url) {
-        result.sort((a, b) => b.$1.compareTo(a.$1));
+        // 数值降序（旧版字符串排序把 720p 排在 1080p 前）
+        result.sort((a, b) => (_qualitySortKey[b.$1] ?? 0)
+            .compareTo(_qualitySortKey[a.$1] ?? 0));
         setState(() => _qualities = result);
+        // prepare 没选到最高档（如清单拉取失败后直连 master）：
+        // 解析出档位后自动切最高档保进度，不长期 ABR 低清。
+        if (_qualityLabel == null && result.first.$2 != _url) {
+          await _switchQuality(result.first);
+        } else {
+          _qualityLabel ??= result.first.$1;
+        }
       }
     } catch (_) {
       // 解析失败就单档播，不打扰
     }
   }
 
+  /// Emby/Jellyfin 画质档位：最高画质（直放原画或不限码率转码）
+  /// + 1080p/720p/480p 转码档。每档换新 PlaySessionId（同会话
+  /// 改码率参数服务器回 400）；从当前播放 URL 构造，保留反代
+  /// 前缀、MediaSourceId 与 api_key。
+  List<(String, String)> _embyQualityOptions(String currentUrl) {
+    final uri = Uri.tryParse(currentUrl);
+    if (uri == null) return const [];
+    final lower = uri.path.toLowerCase();
+    final idx = lower.indexOf('/videos/');
+    if (idx < 0) return const [];
+    final rest = uri.path.substring(idx + '/videos/'.length);
+    final itemId = rest.split('/').first;
+    if (itemId.isEmpty) return const [];
+    final prefix = uri.path.substring(0, idx);
+    final q = uri.queryParameters;
+    var seq = 0;
+    String transcode({int? videoBitrate, int? audioBitrate, int? maxW, int? maxH}) {
+      final params = <String, String>{
+        if ((q['MediaSourceId'] ?? '').isNotEmpty)
+          'MediaSourceId': q['MediaSourceId']!,
+        'DeviceId': q['DeviceId'] ?? 'sorce-player',
+        'PlaySessionId':
+            'sorce-q-${DateTime.now().millisecondsSinceEpoch}-${seq++}',
+        'VideoCodec': 'h264',
+        'AudioCodec': 'aac',
+        'TranscodingMaxAudioChannels': '2',
+        'SegmentContainer': 'ts',
+        'MinSegments': '1',
+        'BreakOnNonKeyFrames': 'true',
+        'SubtitleStreamIndex': '-1',
+        if (videoBitrate != null) 'VideoBitrate': '$videoBitrate',
+        if (audioBitrate != null) 'AudioBitrate': '$audioBitrate',
+        if (maxW != null) 'MaxWidth': '$maxW',
+        if (maxH != null) 'MaxHeight': '$maxH',
+        if ((q['api_key'] ?? '').isNotEmpty) 'api_key': q['api_key']!,
+      };
+      return uri
+          .replace(
+              path: '$prefix/videos/$itemId/master.m3u8',
+              queryParameters: params)
+          .toString();
+    }
+
+    final isDirect = !lower.contains('master.m3u8');
+    return [
+      // 直放即原画最高；转码时最高档不限码率/分辨率
+      ('最高画质', isDirect ? currentUrl : transcode()),
+      ('1080p', transcode(videoBitrate: 10000000, audioBitrate: 192000, maxW: 1920, maxH: 1080)),
+      ('720p', transcode(videoBitrate: 4000000, audioBitrate: 128000, maxW: 1280, maxH: 720)),
+      ('480p', transcode(videoBitrate: 1500000, audioBitrate: 96000, maxW: 854, maxH: 480)),
+    ];
+  }
+
   Future<void> _switchQuality((String, String) q) async {
     final v = _video;
-    if (v == null || q.$2 == _url) return;
+    if (v == null || q.$1 == _qualityLabel) return;
     final pos = v.value.position;
+    final prevUrl = _url;
+    final prevLabel = _qualityLabel;
     setState(() => _qualityLabel = q.$1);
+    _hint('切换画质 ${q.$1}…');
+    // 新档起播失败自动回上一档保进度，不把用户晾在报错页
+    _fallbacks = [(url: prevUrl, headers: _headers)];
+    _resetCandidateTracking(2);
     await _open(q.$2, _headers, seekTo: pos);
+    if (!mounted) return;
+    if (_url == prevUrl && prevLabel != null) {
+      setState(() => _qualityLabel = prevLabel);
+      _hint('画质 ${q.$1} 起播失败，已回 ${prevLabel}');
+    } else if (_error == null) {
+      _hint('画质 ${q.$1}');
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted && _gestureHint == '画质 ${q.$1}') _clearHint();
+      });
+    }
   }
 
   Future<void> _downloadCurrent() async {
@@ -1745,12 +2042,54 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   /// 统一 seek：标记缓冲中，位置到位/缓冲结束由 _onTick 清除。
-  void _seekTo(Duration target) {
+  /// 合并连发 seek：上一次未完成时只记最新目标，完成后再跳，
+  /// 不让 AVPlayer/ExoPlayer 排队执行一串过期落点（拖动时
+  /// 每个中间位置都 seek 一遍是卡顿主因之一）。
+  /// [quiet] 拖动中直接定位用：不闪缓冲指示。
+  void _seekTo(Duration target, {bool quiet = false}) {
     final v = _video;
     if (v == null) return;
+    _seekTargetCheck = target;
+    _seekCheckAt = DateTime.now();
     _resetStallWatchdog(pos: target); // seek 中不误判卡死
-    setState(() => _seeking = true);
-    v.seekTo(target);
+    if (!quiet && mounted) setState(() => _seeking = true);
+    if (_seekInFlight) {
+      _pendingSeek = target;
+      return;
+    }
+    _seekInFlight = true;
+    unawaited(() async {
+      try {
+        await v.seekTo(target).timeout(const Duration(seconds: 10));
+      } catch (_) {
+        // seek 超时/失败：缓冲与生效校验看门狗接管，不卡死队列
+      } finally {
+        _seekInFlight = false;
+        final pending = _pendingSeek;
+        _pendingSeek = null;
+        if (pending != null &&
+            (pending - target).abs() > const Duration(seconds: 1) &&
+            identical(_video, v)) {
+          _seekTo(pending, quiet: quiet);
+        }
+      }
+    }());
+  }
+
+  /// 拖动预览时节流预取目标分片（HLS 经代理时有效）：松手
+  /// seek 落点分片已在下/已缓存，不从零等下载。mp4 直链靠
+  /// Range 流式，Emby 转码清单已登记分片同样受益。
+  void _prefetchSeekTarget(Duration target) {
+    final now = DateTime.now();
+    if (_lastSeekPrefetchAt != null &&
+        now.difference(_lastSeekPrefetchAt!) <
+            const Duration(milliseconds: 400)) {
+      return;
+    }
+    if ((target.inSeconds - _lastSeekPrefetchSec).abs() < 5) return;
+    _lastSeekPrefetchAt = now;
+    _lastSeekPrefetchSec = target.inSeconds;
+    HlsProxy.prefetchAtTime(target.inMilliseconds / 1000.0);
   }
 
   void _hint(String text) {
@@ -1836,6 +2175,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   bool _landscape = false;
   Future<void> _toggleFullscreen() async {
+    _manualOrientation = true;
     _landscape = !_landscape;
     if (_landscape) {
       await SystemChrome.setPreferredOrientations(_landscapeOrientations);
@@ -2205,12 +2545,11 @@ class _PlayerPageState extends State<PlayerPage>
           onPressed: () => _seekBy(_controls.forwardSec),
         );
       case 'screenshot':
-        return GlassCircleButton(
-          icon: Icons.photo_camera_outlined,
-          size: 38,
-          iconSize: 20,
-          overlay: true,
+        // 与投屏/小窗等 IconButton 一致（图标 22），不再用大玻璃圆钮
+        return IconButton(
           tooltip: '截图',
+          icon: const Icon(Icons.photo_camera_outlined,
+              color: Colors.white, size: 22),
           onPressed: _screenshot,
         );
       case 'episodes':
@@ -2657,6 +2996,16 @@ class _PlayerPageState extends State<PlayerPage>
                               textAlign: TextAlign.center,
                               style: const TextStyle(
                                   color: Colors.white54, fontSize: 12)),
+                          if (_hasContext) ...[
+                            const SizedBox(height: 20),
+                            FilledButton(
+                              onPressed: _switching
+                                  ? null
+                                  : () => _resolveAndOpen(_lineIdx, _epIdx,
+                                      initial: _video == null),
+                              child: const Text('重试'),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -2857,6 +3206,7 @@ class _PlayerPageState extends State<PlayerPage>
             if (target < Duration.zero) target = Duration.zero;
             if (target > dur) target = dur;
             setState(() => _seekPreview = target);
+            _prefetchSeekTarget(target);
           },
           onHorizontalDragEnd: (_) {
             if (_seekPreview != null) _seekTo(_seekPreview!);
@@ -2974,17 +3324,21 @@ class _PlayerPageState extends State<PlayerPage>
                   color: Colors.black54,
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: const Row(
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    SizedBox(
+                    const SizedBox(
                         width: 18,
                         height: 18,
                         child: CircularProgressIndicator(
                             strokeWidth: 2, color: Colors.white)),
-                    SizedBox(width: 10),
-                    Text('缓冲中…',
-                        style: TextStyle(color: Colors.white, fontSize: 14)),
+                    const SizedBox(width: 10),
+                    Text(
+                        _seeking && _seekTargetCheck != null
+                            ? '跳转到 ${_fmt(_seekTargetCheck!.inSeconds)}…'
+                            : '缓冲中…',
+                        style: const TextStyle(
+                            color: Colors.white, fontSize: 14)),
                   ],
                 ),
               ),
@@ -3042,15 +3396,46 @@ class _PlayerPageState extends State<PlayerPage>
                           Text('$_batteryLevel%',
                               style: const TextStyle(
                                   color: Colors.white, fontSize: 13)),
-                          const SizedBox(width: 4),
-                          Icon(
-                              _batteryLevel! <= 20
-                                  ? Icons.battery_alert
-                                  : Icons.battery_full,
-                              size: 18,
-                              color: _batteryLevel! <= 20
-                                  ? Colors.redAccent
-                                  : Colors.greenAccent),
+                          const SizedBox(width: 5),
+                          // 横向白色电量图标：白框+按电量填充+右凸头
+                          Row(mainAxisSize: MainAxisSize.min, children: [
+                            Container(
+                              width: 24,
+                              height: 12,
+                              padding: const EdgeInsets.all(1.5),
+                              decoration: BoxDecoration(
+                                border: Border.all(
+                                    color: Colors.white, width: 1),
+                                borderRadius: BorderRadius.circular(3.5),
+                              ),
+                              child: Align(
+                                alignment: Alignment.centerLeft,
+                                child: FractionallySizedBox(
+                                  widthFactor:
+                                      (_batteryLevel! / 100).clamp(0.05, 1.0),
+                                  child: Container(
+                                    decoration: BoxDecoration(
+                                      color: _batteryLevel! <= 20
+                                          ? Colors.redAccent
+                                          : Colors.white,
+                                      borderRadius:
+                                          BorderRadius.circular(1.5),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Container(
+                              width: 2.5,
+                              height: 6,
+                              margin: const EdgeInsets.only(left: 1),
+                              decoration: const BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.horizontal(
+                                    right: Radius.circular(1.5)),
+                              ),
+                            ),
+                          ]),
                         ],
                       ],
                     ),
@@ -3145,11 +3530,11 @@ class _PlayerPageState extends State<PlayerPage>
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  // 自定义按钮里未在截图布局占位的（快进/快退/跳过标记），
-                  // 按操控页排序/显隐单独一行，不丢自定义
+                  // 自定义按钮里未在截图布局占位的（快进/快退）单独
+                  // 一行；「跳过标记」不在播放界面中间显示，
+                  // 入口保留在右下「更多」菜单里。
                   if (_controls.buttonOrder.any((k) =>
-                      const ['seekBack', 'seekForward', 'skipMark']
-                          .contains(k) &&
+                      const ['seekBack', 'seekForward'].contains(k) &&
                       _controls.buttonVisible(k) &&
                       _buttonAvailable(k)))
                     SingleChildScrollView(
@@ -3157,7 +3542,7 @@ class _PlayerPageState extends State<PlayerPage>
                       child: Row(
                         children: [
                           for (final key in _controls.buttonOrder)
-                            if (const ['seekBack', 'seekForward', 'skipMark']
+                            if (const ['seekBack', 'seekForward']
                                     .contains(key) &&
                                 _controls.buttonVisible(key) &&
                                 _buttonAvailable(key)) ...[
@@ -3199,6 +3584,26 @@ class _PlayerPageState extends State<PlayerPage>
                                 _clearHint);
                           },
                         ),
+                        if (_qualities.length > 1)
+                          PopupMenuButton<int>(
+                            tooltip: '画质',
+                            onSelected: (i) => _switchQuality(_qualities[i]),
+                            itemBuilder: (ctx) => [
+                              for (var i = 0; i < _qualities.length; i++)
+                                PopupMenuItem(
+                                  value: i,
+                                  child: Text(
+                                      '${_qualities[i].$1 == _qualityLabel ? '✓ ' : ''}${_qualities[i].$1}'),
+                                ),
+                            ],
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 6),
+                              child: Text(_qualityLabel ?? '画质',
+                                  style: const TextStyle(
+                                      color: Colors.white, fontSize: 13)),
+                            ),
+                          ),
                         if (widget.record &&
                             _danmakuSettings != null &&
                             _danmakuSettings!.enabled)
@@ -3208,8 +3613,8 @@ class _PlayerPageState extends State<PlayerPage>
                               onTap: _toggleDanmaku,
                               onLongPress: _showDanmakuSettings,
                               child: Container(
-                                width: 34,
-                                height: 34,
+                                width: 26,
+                                height: 26,
                                 alignment: Alignment.center,
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
@@ -3223,7 +3628,7 @@ class _PlayerPageState extends State<PlayerPage>
                                         color: _danmakuOn
                                             ? Colors.white
                                             : Colors.white38,
-                                        fontSize: 15,
+                                        fontSize: 12,
                                         decoration: _danmakuOn
                                             ? null
                                             : TextDecoration.lineThrough,
@@ -3258,14 +3663,6 @@ class _PlayerPageState extends State<PlayerPage>
                                   onTap: () => _switchLine(i),
                                   child: Text(
                                       '线路 ${i == _lineIdx ? '✓ ' : ''}${widget.lines[i].$1}'),
-                                ),
-                            if (_qualities.length > 1)
-                              for (final q in _qualities)
-                                PopupMenuItem(
-                                  value: 'quality:${q.$1}',
-                                  onTap: () => _switchQuality(q),
-                                  child: Text(
-                                      '清晰度 ${q.$1 == _qualityLabel ? '✓ ' : ''}${q.$1}'),
                                 ),
                             if (!_url.startsWith('file://'))
                               const PopupMenuItem(
@@ -3313,14 +3710,17 @@ class _PlayerPageState extends State<PlayerPage>
                                           (value * dur.inMilliseconds)
                                               .round());
                                   setState(() => _seekPreview = target);
+                                  _prefetchSeekTarget(target);
                                   if (_controls.seekBarDirect) {
+                                    // 拖动中直接定位：500ms 节流 +
+                                    // _seekTo 合并，只跳最新落点
                                     final now = DateTime.now();
                                     if (_lastDirectSeek == null ||
                                         now.difference(_lastDirectSeek!) >
                                             const Duration(
-                                                milliseconds: 250)) {
+                                                milliseconds: 500)) {
                                       _lastDirectSeek = now;
-                                      v.seekTo(target);
+                                      _seekTo(target, quiet: true);
                                     }
                                   }
                                 },

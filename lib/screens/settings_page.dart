@@ -15,6 +15,7 @@ import 'data_resources_page.dart';
 import 'deep_link_page.dart';
 import 'player_controls_page.dart';
 import 'player_interface_page.dart';
+import 'source_manage_page.dart';
 import '../services/player_controls.dart';
 
 /// 设置页：主题、默认倍速、缓存清理、检测版本。
@@ -31,6 +32,7 @@ class _SettingsPageState extends State<SettingsPage> {
   int _skipIntro = 0;
   int _skipOutro = 0;
   bool _pipEnabled = true;
+  bool _adBlockEnabled = true;
   bool _homeContinueWatching = true;
   bool _homeFavorites = true;
   bool _homeWatchlist = true;
@@ -51,6 +53,9 @@ class _SettingsPageState extends State<SettingsPage> {
     });
     Store.loadPipEnabled().then((v) {
       if (mounted) setState(() => _pipEnabled = v);
+    });
+    Store.loadAdBlockEnabled().then((v) {
+      if (mounted) setState(() => _adBlockEnabled = v);
     });
     PlayerControls.load().then((c) {
       if (mounted) setState(() => _autoLandscape = c.autoLandscape);
@@ -400,6 +405,17 @@ class _SettingsPageState extends State<SettingsPage> {
             child: Column(
               children: [
                 SwitchListTile(
+                  secondary: const Icon(Icons.block_outlined),
+                  title: const Text('广告屏蔽'),
+                  subtitle: const Text('去除插件/HLS 的前贴、中插、后贴广告段与广告线路；保守判定不误杀正片'),
+                  value: _adBlockEnabled,
+                  onChanged: (v) async {
+                    setState(() => _adBlockEnabled = v);
+                    await Store.saveAdBlockEnabled(v);
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
                   secondary: const Icon(Icons.screen_rotation_outlined),
                   title: const Text('观看视频时自动横屏'),
                   subtitle: const Text('进入播放器自动转横屏；方向细节在「界面偏好」'),
@@ -482,6 +498,19 @@ class _SettingsPageState extends State<SettingsPage> {
               onTap: () => Navigator.push(
                 context,
                 MaterialPageRoute(builder: (_) => const DeepLinkPage()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.restore_outlined),
+              title: const Text('源管理'),
+              subtitle: const Text('恢复被禁用/隐藏的源与停用插件（检测失效后可在这里恢复）'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const SourceManagePage()),
               ),
             ),
           ),

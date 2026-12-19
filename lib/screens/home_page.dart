@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart' show FilePickerResult, FileType;
+import 'package:file_picker/file_picker.dart'
+    show FilePickerResult, FileType, PlatformFile;
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
@@ -18,6 +19,7 @@ import '../services/media_sources.dart';
 import '../services/source_detect.dart';
 import '../services/zip_import.dart';
 import '../services/tvbox.dart';
+import '../services/jar_hint.dart';
 import '../services/local_files.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
@@ -53,6 +55,14 @@ class _HomePageState extends State<HomePage> {
   List<WatchHistory> _history = [];
   List<Favorite> _favorites = [];
   bool _loading = true;
+
+  // 批量导入状态：quiet 时逐个提示不弹、最后汇总；
+  // overwriteAll 为用户在重复弹窗选的「全部覆盖/全部跳过」；
+  // approvedOverwrite 是写文件前已确认覆盖的条目，保存时不再重复问。
+  bool _batchQuiet = false;
+  bool? _batchOverwriteAll;
+  final Set<String> _approvedOverwrite = {};
+  String _lastToast = '';
 
   @override
   void initState() {
@@ -163,9 +173,14 @@ class _HomePageState extends State<HomePage> {
       : TvBox.normalizeUrl(url).trim().toLowerCase();
 
   /// 重复导入提示：只问是否覆盖（覆盖 / 取消），不重复导入。
+  /// 批量导入时多「全部覆盖 / 全部跳过」，选一次后面不再逐个问。
   /// 返回 true 表示覆盖，false/null 表示取消。
   Future<bool?> _askDuplicate(Subscription existing,
-      {String? newVersion}) {
+      {String? newVersion}) async {
+    if (_approvedOverwrite.contains(_normKey(existing.url))) return true;
+    if (_batchQuiet && _batchOverwriteAll != null) {
+      return _batchOverwriteAll;
+    }
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -173,9 +188,23 @@ class _HomePageState extends State<HomePage> {
         content: Text(
             '「${existing.name}」已经导入过了，链接相同。${TvBox.versionLine(existing.version, newVersion)}是否覆盖更新？'),
         actions: [
+          if (_batchQuiet)
+            TextButton(
+                onPressed: () {
+                  _batchOverwriteAll = false;
+                  Navigator.pop(ctx, false);
+                },
+                child: const Text('全部跳过')),
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消')),
+              child: Text(_batchQuiet ? '跳过' : '取消')),
+          if (_batchQuiet)
+            TextButton(
+                onPressed: () {
+                  _batchOverwriteAll = true;
+                  Navigator.pop(ctx, true);
+                },
+                child: const Text('全部覆盖')),
           FilledButton(
               onPressed: () => Navigator.pop(ctx, true),
               child: const Text('覆盖')),
@@ -332,7 +361,8 @@ class _HomePageState extends State<HomePage> {
           userNamed: _subs[idx].userNamed || sub.userNamed);
       setState(() => _subs = [..._subs]..[idx] = sub);
       await Store.saveSubscriptions(_subs);
-      await _openSubscription(sub, forceFresh: true);
+      await TvBox.invalidateCache(sub.url);
+      _showUpdatedToast(sub);
       return;
     }
     setState(() => _subs = [..._subs, sub]);
@@ -365,7 +395,7 @@ class _HomePageState extends State<HomePage> {
               leading: const Icon(Icons.file_upload_outlined),
               title: const Text('导入文件'),
               subtitle: const Text(
-                  '.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别（数据库 zip 流式解压）'),
+                  '.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别，可多选批量导入'),
               onTap: () => Navigator.pop(ctx, 'pyfile'),
             ),
             ListTile(
@@ -403,7 +433,8 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _saveSub(Subscription sub) async {
+  /// 返回 added / updated / skipped，批量导入靠它汇总。
+  Future<String> _saveSub(Subscription sub) async {
     if (sub.version.isEmpty) {
       final v = await TvBox.fetchVersion(sub.url);
       if (v != null) sub = sub.copyWith(version: v);
@@ -414,7 +445,7 @@ class _HomePageState extends State<HomePage> {
     if (idx >= 0) {
       final overwrite =
           await _askDuplicate(_subs[idx], newVersion: sub.version);
-      if (overwrite != true) return;
+      if (overwrite != true) return 'skipped';
       updated = true;
       setState(() => _subs = [..._subs]
         ..[idx] = sub.copyWith(
@@ -429,19 +460,49 @@ class _HomePageState extends State<HomePage> {
     }
     await Store.saveSubscriptions(_subs);
     if (updated) await TvBox.invalidateCache(sub.url);
-    if (updated && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(sub.version.isEmpty
-              ? '已覆盖更新「${sub.name}」（版本未知）'
-              : '已覆盖更新「${sub.name}」至 v${sub.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}')));
-    }
+    if (updated) _showUpdatedToast(_subs[idx]);
+    return updated ? 'updated' : 'added';
   }
 
   void _toast(String msg) {
+    _lastToast = msg;
+    if (_batchQuiet) return;
     if (mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(msg)));
     }
+  }
+
+  /// 覆盖订阅后停留在列表页：下方小字提示 8 秒，
+  /// 右边「进入」打开该订阅、「关闭」立即收起。
+  void _showUpdatedToast(Subscription sub) {
+    if (!mounted || _batchQuiet) return;
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(
+      duration: const Duration(seconds: 8),
+      content: Row(children: [
+        Expanded(
+          child: Text(
+            sub.version.isEmpty
+                ? '这个订阅已更新'
+                : '这个订阅已更新至 v${sub.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}',
+            style: const TextStyle(fontSize: 13),
+          ),
+        ),
+        TextButton(
+          onPressed: () {
+            messenger.hideCurrentSnackBar();
+            _openSubscription(sub, forceFresh: true);
+          },
+          child: const Text('进入'),
+        ),
+        TextButton(
+          onPressed: messenger.hideCurrentSnackBar,
+          child: const Text('关闭'),
+        ),
+      ]),
+    ));
   }
 
   /// 移动到分组（订阅/直播）。
@@ -559,44 +620,167 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 导入文件（全格式）：.py/.js/.json/.m3u/.txt/.zip 内容自动识别，
-  /// 按目标分流到点播/直播/音乐/漫画/小说/听书；引擎未接入的
-  /// 猫源等引擎未接入的明确提示并保存，不静默失败。
+  /// 导入文件（全格式，可多选批量）：.py/.js/.json/.m3u/.txt/.zip
+  /// 内容自动识别，按目标分流到点播/直播/音乐/漫画/小说/听书；
+  /// 批量时分组只选一次、逐个导入、重复可全部覆盖/全部跳过，
+  /// 最后汇总成功（新增/覆盖）/跳过/失败，不逐个弹提示。
   Future<void> _importFile() async {
     // withData:false —— 1.1GB 数据库 zip/db 不能整文件读进内存，
     // 大文件走路径流式复制/解压，小源文件才读字节识别。
+    const exts = [
+      'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3',
+      'html', 'htm', 'zip'
+    ];
     FilePickerResult? result;
     try {
       result = await FilePick.pick(
         type: FileType.custom,
-        allowedExtensions: [
-          'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3', 'html', 'htm',
-          'zip'
-        ],
+        allowedExtensions: exts,
         withData: false,
+        allowMultiple: true,
       );
     } catch (e) {
       _toast('$e'.replaceFirst('Exception: ', ''));
       return;
     }
-    final f = result?.files.single;
-    if (f == null) return;
+    final files = result?.files ?? const <PlatformFile>[];
+    if (files.isEmpty || !mounted) return;
+    final totalSize = files.fold<int>(0, (a, f) => a + f.size);
+    if (!await _confirmLarge(
+        totalSize, files.length > 1 ? '所选 ${files.length} 个文件' : '该文件')) {
+      return;
+    }
+    if (!mounted) return;
+    final group = await pickGroup(context);
+    if (group == null || !mounted) return;
+
+    if (files.length == 1) {
+      _lastToast = '';
+      final (status, detail) = await _importOneFile(files.single, group);
+      if (status == 'failed' && _lastToast.isEmpty) {
+        _toast('导入文件失败：$detail');
+      }
+      return;
+    }
+
+    // 批量：进度弹窗 + 逐个导入（串行，避免并发写同一列表互相覆盖）
+    _batchQuiet = true;
+    _batchOverwriteAll = null;
+    final progress = ValueNotifier<String>('准备导入…');
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => AlertDialog(
+        title: const Text('批量导入'),
+        content: ValueListenableBuilder<String>(
+          valueListenable: progress,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const LinearProgressIndicator(),
+              const SizedBox(height: 12),
+              Text(v),
+            ],
+          ),
+        ),
+      ),
+    );
+    final outcomes = <(String, String, String)>[]; // 文件名, 状态, 说明
+    try {
+      for (var i = 0; i < files.length; i++) {
+        final f = files[i];
+        progress.value = '正在导入 ${i + 1}/${files.length}：「${f.name}」';
+        final ext =
+            f.name.contains('.') ? f.name.split('.').last.toLowerCase() : '';
+        if (!exts.contains(ext)) {
+          outcomes.add((f.name, 'failed', '不支持的格式 .$ext'));
+          continue;
+        }
+        _lastToast = '';
+        final (status, detail) = await _importOneFile(f, group);
+        outcomes.add((f.name, status, detail));
+        if (!mounted) break;
+      }
+    } finally {
+      _batchQuiet = false;
+      _batchOverwriteAll = null;
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      progress.dispose();
+    }
+    await _load();
+    if (!mounted) return;
+    await _showImportSummary(outcomes);
+  }
+
+  static String _importStatusLabel(String st) =>
+      st == 'updated' ? '覆盖' : st == 'skipped' ? '跳过' : '失败';
+
+  static String _importDetailSuffix(String d) => d.isEmpty ? '' : '：$d';
+
+  /// 批量导入汇总：新增/覆盖更新/跳过/失败计数 + 非新增逐条说明。
+  Future<void> _showImportSummary(
+      List<(String, String, String)> outcomes) async {
+    int count(String st) => outcomes.where((o) => o.$2 == st).length;
+    final added = count('added');
+    final updated = count('updated');
+    final skipped = count('skipped');
+    final failed = count('failed');
+    final others = outcomes.where((o) => o.$2 != 'added').toList();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('批量导入完成'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('共 ${outcomes.length} 个：新增 $added'
+                  '${updated > 0 ? '，覆盖更新 $updated' : ''}'
+                  '${skipped > 0 ? '，跳过 $skipped' : ''}'
+                  '${failed > 0 ? '，失败 $failed' : ''}'),
+              if (others.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                for (final o in others)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      '${_importStatusLabel(o.$2)}「${o.$1}」${_importDetailSuffix(o.$3)}',
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+              ],
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('好')),
+        ],
+      ),
+    );
+  }
+
+  /// 导入单个文件，返回 (状态, 说明)：added/updated/skipped/failed。
+  Future<(String, String)> _importOneFile(
+      PlatformFile f, String group) async {
     try {
       final lowerName = f.name.toLowerCase();
       final isDb = RegExp(r'\.(db|sqlite3?)$').hasMatch(lowerName);
       final isZip = lowerName.endsWith('.zip');
       if ((isDb || isZip) && f.path == null) {
-        throw Exception('无法读取所选文件路径');
+        return ('failed', '无法读取所选文件路径');
       }
-      if (!await _confirmLarge(
-          f.size, isZip ? '该 zip' : (isDb ? '该数据库' : '该文件'))) {
-        return;
-      }
-      if (!mounted) return;
-      final group = await pickGroup(context);
-      if (group == null || !mounted) return;
 
       if (isDb) {
+        final url = 'imported_files/${f.name}';
+        final idx = _subs.indexWhere((s) => _normKey(s.url) == _normKey(url));
+        if (idx >= 0) {
+          final overwrite = await _askDuplicate(_subs[idx]);
+          if (overwrite != true) return ('skipped', '已存在，未覆盖');
+          _approvedOverwrite.add(_normKey(url));
+        }
         // 数据库流式复制进 App（不读内存），进度可见
         final docs = await getApplicationDocumentsDirectory();
         final dir = Directory('${docs.path}/imported_files');
@@ -613,15 +797,15 @@ class _HomePageState extends State<HomePage> {
           await sink.flush();
           await sink.close();
         });
-        await _saveSub(Subscription(
+        final status = await _saveSub(Subscription(
           name: f.name.replaceAll(
               RegExp(r'\.(db|sqlite3?)$', caseSensitive: false), ''),
-          url: 'imported_files/${f.name}',
+          url: url,
           group: group,
         ));
         await _load();
         _toast('已导入 SQLite 本地源库「${f.name}」');
-        return;
+        return (status, status == 'updated' ? '本地源库已覆盖更新' : '');
       }
 
       if (isZip) {
@@ -631,14 +815,14 @@ class _HomePageState extends State<HomePage> {
                 onProgress: (done, total) =>
                     report(total == 0 ? null : done / total)));
         if (zip.format == 'sqlite') {
-          await _saveSub(Subscription(
+          final status = await _saveSub(Subscription(
             name: zip.name,
             url: '${LocalFiles.storedRef(zip.dir)}/',
             group: group,
           ));
           await _load();
           _toast('已导入数据库库「${zip.name}」（${zip.dbPaths.length} 个库）');
-          return;
+          return (status, status == 'updated' ? '数据库库已覆盖更新' : '');
         }
         if (zip.format == 'ctts') {
           final entry = MediaSourceEntry(
@@ -653,7 +837,13 @@ class _HomePageState extends State<HomePage> {
           final entries = await MediaSources.load(MediaKind.audiobook);
           final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
           if (oldIdx >= 0) {
-            final old = entries.removeAt(oldIdx);
+            final old = entries[oldIdx];
+            final overwrite = await _askDuplicate(
+                Subscription(
+                    name: old.name, url: old.origin, version: old.version),
+                newVersion: zip.version);
+            if (overwrite != true) return ('skipped', '已存在，未覆盖');
+            entries.removeAt(oldIdx);
             entries.add(entry.copyWith(
                 group: old.group,
                 remark: old.remark,
@@ -668,7 +858,8 @@ class _HomePageState extends State<HomePage> {
           MediaSources.invalidateCaches();
           await _load();
           _toast('已导入听书插件「${zip.name}」，到「听书」页展开使用');
-          return;
+          return (oldIdx >= 0 ? 'updated' : 'added',
+              oldIdx >= 0 ? '听书插件已覆盖更新' : '');
         }
         if (zip.format == 'cat') {
           final indexRel = zip.files.firstWhere(
@@ -679,11 +870,11 @@ class _HomePageState extends State<HomePage> {
             url: '${LocalFiles.storedRef(zip.dir)}/$indexRel',
             group: group,
           );
-          await _saveSub(sub);
+          final status = await _saveSub(sub);
           await _load();
           _toast('已识别猫源并保存：猫源是 Node 服务端 bundle，'
               '当前版本引擎待接入，暂不能直接播放');
-          return;
+          return (status, '猫源引擎待接入');
         }
         // 普通 zip：取包内第一个源文件按内容识别
         final inner = zip.files.firstWhere(
@@ -692,32 +883,33 @@ class _HomePageState extends State<HomePage> {
             orElse: () => '');
         if (inner.isEmpty) {
           _toast('zip 里没有可识别的源文件（py/js/json/m3u/txt）');
-          return;
+          return ('failed', 'zip 里没有可识别的源文件');
         }
         final innerBytes = await File('${zip.dir}/$inner').readAsBytes();
-        await _importBytes(inner.split('/').last, innerBytes, group);
-        return;
+        return _importBytes(inner.split('/').last, innerBytes, group);
       }
       final bytes = f.bytes ??
           (f.path != null ? await File(f.path!).readAsBytes() : null);
-      if (bytes == null) throw Exception('无法读取所选文件');
-      await _importBytes(f.name, bytes, group);
+      if (bytes == null) return ('failed', '无法读取所选文件');
+      return _importBytes(f.name, bytes, group);
     } catch (e) {
-      _toast('导入文件失败：$e');
+      return ('failed', '$e'.replaceFirst('Exception: ', ''));
     }
   }
 
-  Future<void> _importBytes(
+  /// 按内容识别单个源文件并路由保存，返回 (状态, 说明)。
+  /// 重复条目在写文件前先问覆盖，跳过时旧文件不被破坏。
+  Future<(String, String)> _importBytes(
       String fileName, List<int> bytes, String group) async {
     final text = utf8.decode(bytes, allowMalformed: true);
     final detected = SourceDetect.detect(text, fileName: fileName);
     if (detected.format == 'rexenc') {
       _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
-      return;
+      return ('failed', 'Rex 加密模块，无法解密');
     }
     if (detected.format == 'unknown') {
       _toast('识别不了「$fileName」的格式，检查文件是否完整');
-      return;
+      return ('failed', '识别不了格式');
     }
     final baseName = fileName.replaceAll(
         RegExp(r'\.(py|js|json|m3u|txt|xml|db|zip)$', caseSensitive: false), '');
@@ -732,25 +924,31 @@ class _HomePageState extends State<HomePage> {
       _ => null,
     };
     if (mediaKind != null) {
+      final origin = 'media_sources/${mediaKind.name}/$fileName';
+      final entries = await MediaSources.load(mediaKind);
+      final oldIdx = entries.indexWhere((e) => e.origin == origin);
+      if (oldIdx >= 0) {
+        final old = entries[oldIdx];
+        final overwrite = await _askDuplicate(
+            Subscription(name: old.name, url: old.origin, version: old.version),
+            newVersion: version);
+        if (overwrite != true) return ('skipped', '已存在，未覆盖');
+      }
       final docs = await getApplicationDocumentsDirectory();
       final dir = Directory('${docs.path}/media_sources/${mediaKind.name}');
       await dir.create(recursive: true);
       final dest = File('${dir.path}/$fileName');
       await dest.writeAsBytes(bytes, flush: true);
+      await LocalFiles.saveEmbedded(origin, text);
       final entry = MediaSourceEntry(
         kind: mediaKind,
-        name: MediaSources.suggestName(
-            'media_sources/${mediaKind.name}/$fileName',
-            text,
-            detected.format),
-        origin: 'media_sources/${mediaKind.name}/$fileName',
+        name: MediaSources.suggestName(origin, text, detected.format),
+        origin: origin,
         format: detected.format,
         addedAtMs: DateTime.now().millisecondsSinceEpoch,
         version: version,
         group: group,
       );
-      final entries = await MediaSources.load(mediaKind);
-      final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
       if (oldIdx >= 0) {
         final old = entries.removeAt(oldIdx);
         entries.add(entry.copyWith(
@@ -769,15 +967,29 @@ class _HomePageState extends State<HomePage> {
       _toast(detected.engineReady
           ? '已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用'
           : '已识别${detected.label}并保存，引擎待接入');
-      return;
+      return (oldIdx >= 0 ? 'updated' : 'added',
+          oldIdx >= 0 ? '${detected.label}已覆盖更新' : '');
     }
 
     // 点播/直播类：复制到 imported_files/ 以 file:// 建条目
+    final url = 'imported_files/$fileName';
+    final isLive = detected.target == 'live';
+    final existingList = isLive ? _lives : _subs;
+    final existIdx =
+        existingList.indexWhere((e) => _normKey(e.url) == _normKey(url));
+    if (existIdx >= 0) {
+      final overwrite =
+          await _askDuplicate(existingList[existIdx], newVersion: version);
+      if (overwrite != true) return ('skipped', '已存在，未覆盖');
+      _approvedOverwrite.add(_normKey(url));
+    }
     final docs = await getApplicationDocumentsDirectory();
     final dir = Directory('${docs.path}/imported_files');
     await dir.create(recursive: true);
     final dest = File('${dir.path}/$fileName');
     await dest.writeAsBytes(bytes, flush: true);
+    // py 等文本源源码再存一份内嵌副本，Documents 文件丢了可恢复
+    await LocalFiles.saveEmbedded(url, text);
     // 单插件（HG/iDuanju）用 manifest.name 作源名，不用文件名
     var displayName = baseName;
     if (detected.format == 'hg' || detected.format == 'idj-plugin') {
@@ -786,12 +998,12 @@ class _HomePageState extends State<HomePage> {
     }
     final sub = Subscription(
       name: displayName,
-      url: 'imported_files/$fileName',
+      url: url,
       version: version,
       group: group,
     );
-    if (detected.target == 'live') {
-      final idx = _lives.indexWhere((s) => _normKey(s.url) == _normKey(sub.url));
+    if (isLive) {
+      final idx = _lives.indexWhere((e) => _normKey(e.url) == _normKey(sub.url));
       setState(() {
         if (idx >= 0) {
           _lives = [..._lives]
@@ -807,13 +1019,22 @@ class _HomePageState extends State<HomePage> {
         }
       });
       await Store.saveLiveSources(_lives);
-    } else {
-      await _saveSub(sub);
+      await _load();
+      _toast(detected.engineReady
+          ? '已导入${detected.label}「$displayName」'
+          : '已识别${detected.label}并保存，引擎待接入');
+      return (idx >= 0 ? 'updated' : 'added',
+          idx >= 0 ? '直播源已覆盖更新' : '');
     }
+    final status = await _saveSub(sub);
     await _load();
-    _toast(detected.engineReady
-        ? '已导入${detected.label}「$displayName」'
-        : '已识别${detected.label}并保存，引擎待接入');
+    // 覆盖更新时 _saveSub 已弹 8 秒提示（批量时汇总），不再叠一条。
+    if (status == 'added') {
+      _toast(detected.engineReady
+          ? '已导入${detected.label}「$displayName」'
+          : '已识别${detected.label}并保存，引擎待接入');
+    }
+    return (status, status == 'updated' ? '已覆盖更新' : '');
   }
 
   /// 保存直播源条目（统一链接入口分流进来，含重复覆盖提示）。
@@ -1926,7 +2147,7 @@ String _spiderLabel(Site site) {
   final api = site.api.toLowerCase();
   if (api.contains('drpy')) return 'drpy JS 源';
   if (api.endsWith('.py')) return 'py 源';
-  if (api.startsWith('csp_')) return 'jar 爬虫源（iOS 不支持）';
+  if (api.startsWith('csp_')) return JarHint.label(site.api);
   return '爬虫源';
 }
 
@@ -1944,12 +2165,21 @@ class _SiteListPage extends StatefulWidget {
 class _SiteListPageState extends State<_SiteListPage> {
   final Map<int, SourceCheckResult> _results = {};
   bool _hideFailed = false;
-  Map<String, ({bool pinned, bool enabled, String name, String remark})>
-      _prefs = {};
+  Map<
+      String,
+      ({
+        bool pinned,
+        bool enabled,
+        String name,
+        String remark,
+        String group
+      })> _prefs = {};
+  List<SourceGroup> _groups = [];
 
-  ({bool pinned, bool enabled, String name, String remark}) _pref(Site site) =>
-      _prefs[Store.sitePrefKey(widget.sub.url, site)] ??
-      (pinned: false, enabled: true, name: '', remark: '');
+  ({bool pinned, bool enabled, String name, String remark, String group})
+      _pref(Site site) =>
+          _prefs[Store.sitePrefKey(widget.sub.url, site)] ??
+          (pinned: false, enabled: true, name: '', remark: '', group: '');
 
   /// 显示顺序：置顶在前、禁用沉底，其余保持订阅原序。
   /// 缓存结果：itemBuilder 每行都取 _order，98 站订阅若每行
@@ -1980,6 +2210,12 @@ class _SiteListPageState extends State<_SiteListPage> {
     Store.loadSitePrefs().then((v) {
       if (mounted) setState(() => _prefs = v);
     });
+    Store.loadGroups().then((v) {
+      if (mounted) setState(() => _groups = v);
+    });
+    Store.loadHideFailedSubs().then((v) {
+      if (mounted) setState(() => _hideFailed = v.contains(widget.sub.url));
+    });
     SourceChecker.loadAll().then((all) {
       if (!mounted) return;
       setState(() {
@@ -2003,11 +2239,29 @@ class _SiteListPageState extends State<_SiteListPage> {
         pinned: cur.pinned,
         enabled: cur.enabled,
         name: r.name == site.name ? '' : r.name,
-        remark: r.remark
+        remark: r.remark,
+        group: cur.group
       );
       final key = Store.sitePrefKey(widget.sub.url, site);
       setState(() => _prefs = {..._prefs, key: next});
       await Store.saveSitePref(key, next);
+      return;
+    }
+    if (action == 'group') {
+      final picked = await pickGroup(context, current: cur.group);
+      if (picked == null || !mounted) return;
+      final next = (
+        pinned: cur.pinned,
+        enabled: cur.enabled,
+        name: cur.name,
+        remark: cur.remark,
+        group: picked
+      );
+      final key = Store.sitePrefKey(widget.sub.url, site);
+      setState(() => _prefs = {..._prefs, key: next});
+      await Store.saveSitePref(key, next);
+      final groups = await Store.loadGroups();
+      if (mounted) setState(() => _groups = groups);
       return;
     }
     final next = action == 'pin'
@@ -2015,13 +2269,15 @@ class _SiteListPageState extends State<_SiteListPage> {
             pinned: !cur.pinned,
             enabled: cur.enabled,
             name: cur.name,
-            remark: cur.remark
+            remark: cur.remark,
+            group: cur.group
           )
         : (
             pinned: cur.pinned,
             enabled: !cur.enabled,
             name: cur.name,
-            remark: cur.remark
+            remark: cur.remark,
+            group: cur.group
           );
     final key = Store.sitePrefKey(widget.sub.url, site);
     setState(() => _prefs = {..._prefs, key: next});
@@ -2101,7 +2357,7 @@ class _SiteListPageState extends State<_SiteListPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('禁用失效源'),
         content: Text('将禁用 ${failed.length} 个检测失效的源'
-            '（需验证的不会禁用）。禁用后仍在列表里，可随时启用。'),
+            '（需验证的不会禁用）。禁用后仍在列表里，可随时启用；也可在设置→源管理批量恢复。'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -2120,7 +2376,8 @@ class _SiteListPageState extends State<_SiteListPage> {
         pinned: cur.pinned,
         enabled: false,
         name: cur.name,
-        remark: cur.remark
+        remark: cur.remark,
+        group: cur.group
       );
       final key = Store.sitePrefKey(widget.sub.url, site);
       _prefs = {..._prefs, key: next};
@@ -2181,8 +2438,10 @@ class _SiteListPageState extends State<_SiteListPage> {
                       FilterChip(
                         label: const Text('隐藏失效'),
                         selected: _hideFailed,
-                        onSelected: (v) =>
-                            setState(() => _hideFailed = v),
+                        onSelected: (v) {
+                          setState(() => _hideFailed = v);
+                          Store.saveHideFailed(widget.sub.url, v);
+                        },
                       ),
                       ActionChip(
                         label: const Text('一键禁用失效源'),
@@ -2193,83 +2452,143 @@ class _SiteListPageState extends State<_SiteListPage> {
               ),
             ),
           Expanded(
-            child: ListView.builder(
-              itemCount: _visibleOrder.length,
-              itemBuilder: (ctx, pos) {
-                final i = _visibleOrder[pos];
-                final site = sites[i];
-                final pref = _pref(site);
-                final r = _results[i];
-                return ListTile(
-                  leading: Icon(
-                    r != null
-                        ? switch (r.status) {
-                            SourceCheckStatus.ok => Icons.check_circle,
-                            SourceCheckStatus.needAction =>
-                              Icons.warning_amber_rounded,
-                            SourceCheckStatus.failed => Icons.cancel,
-                            SourceCheckStatus.skipped =>
-                              Icons.remove_circle_outline,
-                          }
-                        : (pref.pinned
-                            ? Icons.push_pin
-                            : Icons.movie_outlined),
-                    color: r != null
-                        ? switch (r.status) {
-                            SourceCheckStatus.ok => Colors.green,
-                            SourceCheckStatus.needAction => Colors.orange,
-                            SourceCheckStatus.failed => Colors.red,
-                            SourceCheckStatus.skipped => Colors.grey,
-                          }
-                        : (pref.enabled ? null : Colors.grey),
-                  ),
-                  title: Text(pref.name.isEmpty ? site.name : pref.name),
-                  subtitle: Text(withRemark(
-                      r?.msg ??
-                          (!pref.enabled
-                              ? '已禁用'
-                              : (site.type == 7
-                                  ? 'iDuanju 插件源'
-                                  : (site.type == 3
-                                      ? _spiderLabel(site)
-                                      : 'CMS 源'))),
-                      pref.remark)),
-                  trailing: _inFlight.contains(i) || (_checking && r == null)
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2))
-                      : PopupMenuButton<String>(
-                          icon: const Icon(Icons.more_vert),
-                          onSelected: (v) =>
-                              v == 'recheck' ? _checkOne(i) : _togglePref(site, v),
-                          itemBuilder: (_) => [
-                            const PopupMenuItem(
-                                value: 'recheck', child: Text('重新检测')),
-                            const PopupMenuItem(
-                                value: 'rename', child: Text('改名 / 备注')),
-                            PopupMenuItem(
-                                value: 'pin',
-                                child: Text(pref.pinned ? '取消置顶' : '置顶')),
-                            PopupMenuItem(
-                                value: 'toggle',
-                                child: Text(pref.enabled ? '禁用' : '启用')),
-                          ],
-                        ),
-                  onTap: () => pref.enabled
-                      ? Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                              builder: (_) => site.type == 13
-                                  ? HtmlPage(title: site.name, url: site.api)
-                                  : SitePage(site: site)),
-                        )
-                      : ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(
-                              content: Text('该站点已禁用，在右侧菜单里启用'))),
-                );
-              },
-            ),
+            child: Builder(builder: (ctx) {
+              final order = _visibleOrder;
+              final hasGroups =
+                  order.any((i) => _pref(sites[i]).group.isNotEmpty);
+              // 有单源分组时按分组分段显示（未分组最后），
+              // 段内仍是置顶/禁用沉底顺序。
+              final sections = hasGroups
+                  ? groupSections(order, _groups,
+                      (i) => _pref(sites[i]).group)
+                  : [('', order)];
+              final rows = <Object>[
+                for (final (gname, idxs) in sections) ...[
+                  if (hasGroups) gname,
+                  ...idxs,
+                ]
+              ];
+              return ListView.builder(
+                itemCount: rows.length,
+                itemBuilder: (ctx, pos) {
+                  final row = rows[pos];
+                  if (row is String) {
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                      child: Row(children: [
+                        const Icon(Icons.folder_outlined, size: 18),
+                        const SizedBox(width: 6),
+                        Text(row,
+                            style: const TextStyle(
+                                fontSize: 15, fontWeight: FontWeight.w600)),
+                      ]),
+                    );
+                  }
+                  final i = row as int;
+                  final site = sites[i];
+                  final pref = _pref(site);
+                  final r = _results[i];
+                  final grey = pref.enabled
+                      ? null
+                      : Theme.of(ctx).colorScheme.onSurfaceVariant;
+                  return Opacity(
+                    opacity: pref.enabled ? 1 : 0.55,
+                    child: ListTile(
+                      leading: Icon(
+                        r != null
+                            ? switch (r.status) {
+                                SourceCheckStatus.ok => Icons.check_circle,
+                                SourceCheckStatus.needAction =>
+                                  Icons.warning_amber_rounded,
+                                SourceCheckStatus.failed => Icons.cancel,
+                                SourceCheckStatus.skipped =>
+                                  Icons.remove_circle_outline,
+                              }
+                            : (pref.pinned
+                                ? Icons.push_pin
+                                : Icons.movie_outlined),
+                        color: r != null
+                            ? switch (r.status) {
+                                SourceCheckStatus.ok => Colors.green,
+                                SourceCheckStatus.needAction => Colors.orange,
+                                SourceCheckStatus.failed => Colors.red,
+                                SourceCheckStatus.skipped => Colors.grey,
+                              }
+                            : (pref.enabled ? null : Colors.grey),
+                      ),
+                      title: Text(
+                          pref.name.isEmpty ? site.name : pref.name,
+                          style: TextStyle(color: grey)),
+                      subtitle: Text(
+                          withRemark(
+                              r?.msg ??
+                                  (!pref.enabled
+                                      ? '已禁用'
+                                      : (site.type == 7
+                                          ? 'iDuanju 插件源'
+                                          : (site.type == 3
+                                              ? _spiderLabel(site)
+                                              : 'CMS 源'))),
+                              pref.remark),
+                          style: TextStyle(color: grey)),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Switch(
+                            value: pref.enabled,
+                            onChanged: (_) => _togglePref(site, 'toggle'),
+                          ),
+                          if (_inFlight.contains(i) ||
+                              (_checking && r == null))
+                            const SizedBox(
+                                width: 20,
+                                height: 20,
+                                child:
+                                    CircularProgressIndicator(strokeWidth: 2))
+                          else
+                            PopupMenuButton<String>(
+                              icon: const Icon(Icons.more_vert),
+                              onSelected: (v) => v == 'recheck'
+                                  ? _checkOne(i)
+                                  : _togglePref(site, v),
+                              itemBuilder: (_) => [
+                                const PopupMenuItem(
+                                    value: 'recheck', child: Text('重新检测')),
+                                const PopupMenuItem(
+                                    value: 'rename',
+                                    child: Text('改名 / 备注')),
+                                const PopupMenuItem(
+                                    value: 'group',
+                                    child: Text('移动到分组')),
+                                PopupMenuItem(
+                                    value: 'pin',
+                                    child:
+                                        Text(pref.pinned ? '取消置顶' : '置顶')),
+                                PopupMenuItem(
+                                    value: 'toggle',
+                                    child:
+                                        Text(pref.enabled ? '禁用' : '启用')),
+                              ],
+                            ),
+                        ],
+                      ),
+                      onTap: () => pref.enabled
+                          ? Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => site.type == 13
+                                      ? HtmlPage(
+                                          title: site.name, url: site.api)
+                                      : SitePage(site: site)),
+                            )
+                          : ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                  content: Text('该站点已禁用，打开右侧开关启用'))),
+                    ),
+                  );
+                },
+              );
+            }),
           ),
         ],
       ),

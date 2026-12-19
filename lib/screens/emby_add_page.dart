@@ -43,7 +43,10 @@ typedef EmbyAddResult = ({
 /// Emby/Jellyfin 添加页（照参考截图：名称/备注、主机/路径/端口/
 /// HTTPS、用户/密码、备用线路）。打开时剪贴板有服务器地址自动填。
 class EmbyAddPage extends StatefulWidget {
-  const EmbyAddPage({super.key});
+  /// 服务配置编辑时预填（名称/备注/地址/账号/备用线路），
+  /// 为空是添加模式（打开自动读剪贴板地址）。
+  final EmbyAddResult? initial;
+  const EmbyAddPage({super.key, this.initial});
 
   @override
   State<EmbyAddPage> createState() => _EmbyAddPageState();
@@ -65,7 +68,20 @@ class _EmbyAddPageState extends State<EmbyAddPage> {
   @override
   void initState() {
     super.initState();
-    _tryClipboard();
+    final init = widget.initial;
+    if (init != null) {
+      _name.text = init.name;
+      _remark.text = init.remark;
+      final parsed = parseServerAddress(init.server);
+      if (parsed != null) _apply(parsed);
+      _user.text = init.username;
+      _pass.text = init.password;
+      for (final b in init.backups) {
+        _backups.add(TextEditingController(text: b));
+      }
+    } else {
+      _tryClipboard();
+    }
   }
 
   @override
@@ -195,7 +211,7 @@ class _EmbyAddPageState extends State<EmbyAddPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Emby / Jellyfin'),
+        title: Text(widget.initial == null ? 'Emby / Jellyfin' : '服务配置'),
         actions: [
           Padding(
             padding: const EdgeInsets.only(right: 12),

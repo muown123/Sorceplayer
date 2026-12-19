@@ -2,7 +2,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart' show FilePickerResult, FileType;
+import 'package:file_picker/file_picker.dart'
+    show FilePickerResult, FileType, PlatformFile;
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
@@ -113,7 +114,12 @@ Future<void> showSourceMenu(
   if (v != null) await onSelected(v);
 }
 
-/// 添加源：链接 / 文件，识别格式后保存。返回是否成功。
+/// 批量导入时「全部覆盖 / 全部跳过」的共享决策。
+class _BatchOverwrite {
+  bool? all;
+}
+
+/// 添加源：链接 / 文件（可多选批量），识别格式后保存。返回是否有成功。
 Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
   final choice = await showModalBottomSheet<String>(
     context: context,
@@ -130,7 +136,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
           ListTile(
             leading: const Icon(Icons.file_upload_outlined),
             title: Text('导入${kind.label}源文件'),
-            subtitle: const Text('从文件 App 选择源文件'),
+              subtitle: const Text('从文件 App 选择源文件，可多选批量导入'),
             onTap: () => Navigator.pop(ctx, 'file'),
           ),
         ],
@@ -190,17 +196,21 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
       return false;
     }
     origin = urlCtl.text.trim();
-    return _saveEntry(context, kind, origin,
+    final r = await _saveEntry(context, kind, origin,
         manualName: nameCtl.text.trim());
+    return r.$1 == 'added' || r.$1 == 'updated';
   }
 
-  // 文件导入：复制到 App 文档目录 media_sources/<kind>/
+  // 文件导入（可多选批量）：复制到 App 文档目录 media_sources/<kind>/，
+  // 逐个识别路由，重复可全部覆盖/全部跳过，最后汇总。
+  const exts = ['json', 'js', 'idjplugin', 'txt', 'zip'];
   FilePickerResult? result;
   try {
     result = await FilePick.pick(
       type: FileType.custom,
-      allowedExtensions: ['json', 'js', 'idjplugin', 'txt', 'zip'],
+      allowedExtensions: exts,
       withData: true,
+      allowMultiple: true,
     );
   } catch (e) {
     if (context.mounted) {
@@ -209,8 +219,47 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     }
     return false;
   }
-  final f = result?.files.single;
-  if (f == null || !context.mounted) return false;
+  final files = result?.files ?? const <PlatformFile>[];
+  if (files.isEmpty || !context.mounted) return false;
+  final batch = files.length > 1 ? _BatchOverwrite() : null;
+  String? presetGroup;
+  if (batch != null) {
+    presetGroup = await pickGroup(context);
+    if (presetGroup == null || !context.mounted) return false;
+  }
+  final outcomes = <(String, String, String)>[];
+  for (final f in files) {
+    final ext =
+        f.name.contains('.') ? f.name.split('.').last.toLowerCase() : '';
+    if (!exts.contains(ext)) {
+      outcomes.add((f.name, 'failed', '不支持的格式 .$ext'));
+      continue;
+    }
+    if (!context.mounted) break;
+    final (status, detail) = await _importMediaFile(
+        context, kind, f,
+        presetGroup: presetGroup, batch: batch, quiet: batch != null);
+    outcomes.add((f.name, status, detail));
+  }
+  final anyOk =
+      outcomes.any((o) => o.$2 == 'added' || o.$2 == 'updated');
+  if (batch != null && context.mounted) {
+    await _showMediaImportSummary(context, outcomes);
+  }
+  return anyOk;
+}
+
+/// 导入单个媒体源文件，返回 (状态, 说明)。
+Future<(String, String)> _importMediaFile(
+    BuildContext context, MediaKind kind, PlatformFile f,
+    {String? presetGroup, _BatchOverwrite? batch, bool quiet = false}) async {
+  void toast(String msg) {
+    if (!quiet && context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(msg)));
+    }
+  }
+
   try {
     final docs = await getApplicationDocumentsDirectory();
     final dir = Directory('${docs.path}/media_sources/${kind.name}');
@@ -218,13 +267,15 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     final dest = File('${dir.path}/${f.name}');
     final bytes = f.bytes ??
         (f.path != null ? await File(f.path!).readAsBytes() : null);
-    if (bytes == null) throw Exception('无法读取所选文件');
+    if (bytes == null) return ('failed', '无法读取所选文件');
     if (ZipImport.isZip(bytes) || f.name.toLowerCase().endsWith('.zip')) {
       final zip = await ZipImport.extract(bytes, f.name);
-      if (!context.mounted) return false;
+      if (!context.mounted) return ('failed', '页面已关闭');
       if (zip.format == 'ctts') {
-        final group = await pickGroup(context);
-        if (group == null || !context.mounted) return false;
+        final group = presetGroup ?? await pickGroup(context);
+        if (group == null || !context.mounted) {
+          return ('skipped', '已取消选分组');
+        }
         final entry = MediaSourceEntry(
           kind: MediaKind.audiobook,
           name: zip.name,
@@ -250,37 +301,91 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
         }
         await MediaSources.save(MediaKind.audiobook, entries);
         MediaSources.invalidateCaches();
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text('已导入听书插件「${zip.name}」，到「听书」页使用')));
-        return true;
+        toast('已导入听书插件「${zip.name}」，到「听书」页使用');
+        return (oldIdx >= 0 ? 'updated' : 'added',
+            oldIdx >= 0 ? '听书插件已覆盖更新' : '');
       }
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(zip.format == 'cat'
-              ? '这是猫源（Node 服务端 bundle），请到点播源「导入文件」添加，引擎待接入'
-              : 'zip 里没有可识别的${kind.label}源')));
-      return false;
+      final msg = zip.format == 'cat'
+          ? '这是猫源（Node 服务端 bundle），请到点播源「导入文件」添加，引擎待接入'
+          : 'zip 里没有可识别的${kind.label}源';
+      toast(msg);
+      return ('failed', msg);
     }
-    origin = 'media_sources/${kind.name}/${f.name}';
-    if (!context.mounted) return false;
+    final origin = 'media_sources/${kind.name}/${f.name}';
+    if (!context.mounted) return ('failed', '页面已关闭');
     // 先识别/问覆盖再写文件，取消时不破坏旧文件。
     return _saveEntry(context, kind, origin,
         textOverride: utf8.decode(bytes, allowMalformed: true),
-        writeFile: () => dest.writeAsBytes(bytes, flush: true));
+        writeFile: () => dest.writeAsBytes(bytes, flush: true),
+        presetGroup: presetGroup,
+        batch: batch,
+        quiet: quiet);
   } catch (e) {
-    if (context.mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('导入文件失败：$e')));
-    }
-    return false;
+    toast('导入文件失败：$e');
+    return ('failed', '$e'.replaceFirst('Exception: ', ''));
   }
 }
 
-Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
+String _importStatusLabel(String st) =>
+    st == 'updated' ? '覆盖' : st == 'skipped' ? '跳过' : '失败';
+
+String _importDetailSuffix(String d) => d.isEmpty ? '' : '：$d';
+
+/// 批量导入汇总弹窗。
+Future<void> _showMediaImportSummary(
+    BuildContext context, List<(String, String, String)> outcomes) async {
+  int count(String st) => outcomes.where((o) => o.$2 == st).length;
+  final added = count('added');
+  final updated = count('updated');
+  final skipped = count('skipped');
+  final failed = count('failed');
+  final others = outcomes.where((o) => o.$2 != 'added').toList();
+  await showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('批量导入完成'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('共 ${outcomes.length} 个：新增 $added'
+                '${updated > 0 ? '，覆盖更新 $updated' : ''}'
+                '${skipped > 0 ? '，跳过 $skipped' : ''}'
+                '${failed > 0 ? '，失败 $failed' : ''}'),
+            if (others.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              for (final o in others)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    '${_importStatusLabel(o.$2)}「${o.$1}」${_importDetailSuffix(o.$3)}',
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx), child: const Text('好')),
+      ],
+    ),
+  );
+}
+
+/// 返回 (状态, 说明)：added/updated/skipped/failed。
+Future<(String, String)> _saveEntry(
+    BuildContext context, MediaKind kind, String origin,
     {String manualName = '',
     String? textOverride,
-    Future<void> Function()? writeFile}) async {
+    Future<void> Function()? writeFile,
+    String? presetGroup,
+    _BatchOverwrite? batch,
+    bool quiet = false}) async {
   void toast(String msg) {
-    if (context.mounted) {
+    if (!quiet && context.mounted) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(msg)));
     }
@@ -291,7 +396,7 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     final format = MediaSources.detectFormat(text);
     if (format == 'unknown') {
       toast('识别不了这个源的格式，检查链接/文件是否完整');
-      return false;
+      return ('failed', '识别不了格式');
     }
     // 格式与页面类别对不上时指路，不乱存。
     final expect = switch (format) {
@@ -307,7 +412,7 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     final targetKind = format == 'legado' ? expect : kind;
     if (expect != kind && targetKind == kind) {
       toast('这是${expect.label}源，请到「${expect.label}」页添加');
-      return false;
+      return ('failed', '这是${expect.label}源，请到「${expect.label}」页添加');
     }
     final name = manualName.isNotEmpty
         ? manualName
@@ -317,10 +422,14 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     final version = TvBox.parseVersion(text) ?? '';
     var group = idx >= 0 ? entries[idx].group : '';
     if (idx < 0) {
-      if (!context.mounted) return false;
-      final picked = await pickGroup(context);
-      if (picked == null) return false;
-      group = picked;
+      if (presetGroup != null) {
+        group = presetGroup;
+      } else {
+        if (!context.mounted) return ('failed', '页面已关闭');
+        final picked = await pickGroup(context);
+        if (picked == null) return ('skipped', '已取消选分组');
+        group = picked;
+      }
     }
     var entry = MediaSourceEntry(
       kind: targetKind,
@@ -345,24 +454,43 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
     }
     var updated = false;
     if (idx >= 0) {
-      if (!context.mounted) return false;
-      final overwrite = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('该源已存在'),
-          content: Text(
-              '「${entries[idx].name}」已经添加过了，链接相同。${TvBox.versionLine(entries[idx].version, version)}是否覆盖更新？'),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('取消')),
-            FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('覆盖')),
-          ],
-        ),
-      );
-      if (overwrite != true) return false;
+      if (!context.mounted) return ('failed', '页面已关闭');
+      final bool? overwrite;
+      if (batch?.all != null) {
+        overwrite = batch!.all;
+      } else {
+        overwrite = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('该源已存在'),
+            content: Text(
+                '「${entries[idx].name}」已经添加过了，链接相同。${TvBox.versionLine(entries[idx].version, version)}是否覆盖更新？'),
+            actions: [
+              if (batch != null)
+                TextButton(
+                    onPressed: () {
+                      batch.all = false;
+                      Navigator.pop(ctx, false);
+                    },
+                    child: const Text('全部跳过')),
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: Text(batch != null ? '跳过' : '取消')),
+              if (batch != null)
+                TextButton(
+                    onPressed: () {
+                      batch.all = true;
+                      Navigator.pop(ctx, true);
+                    },
+                    child: const Text('全部覆盖')),
+              FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('覆盖')),
+            ],
+          ),
+        );
+      }
+      if (overwrite != true) return ('skipped', '已存在，未覆盖');
       updated = true;
       entries[idx] = entry;
     } else {
@@ -380,10 +508,10 @@ Future<bool> _saveEntry(BuildContext context, MediaKind kind, String origin,
         : MediaSources.engineReady(format)
             ? '已添加「$name」$vText'
             : '已保存「$name」$vText（${MediaSources.formatLabel(format)}引擎下一版接入）');
-    return true;
+    return (updated ? 'updated' : 'added', updated ? '已覆盖更新' : '');
   } catch (e) {
     toast('添加失败：$e');
-    return false;
+    return ('failed', '$e'.replaceFirst('Exception: ', ''));
   }
 }
 
@@ -885,9 +1013,12 @@ class _MediaHomePageState extends State<MediaHomePage> {
     });
     try {
       final media = IdjMedia(plugin);
-      _items = id == null
-          ? (await media.home()).$2
-          : await media.category(id, 1);
+      if (id == null) {
+        final home = await media.home();
+        _items = home.$2;
+      } else {
+        _items = await media.category(id, 1);
+      }
       _error = null;
     } catch (e) {
       _error = '$e';
@@ -2263,7 +2394,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           await IdjMedia(widget.plugin).pages(widget.itemId, chapter.id);
       // 整章图片后台并发预载到磁盘缓存（4 并发），滚动时直接读盘；
       // 下一话图片列表也预取，翻话不等。
-      CoverImage.prefetchAll(_images);
+      CoverImage.prefetchAll(_images, cacheDirName: 'comic_cache');
       if (_index + 1 < widget.chapters.length) {
         IdjMedia(widget.plugin)
             .prefetchPages(widget.itemId, widget.chapters[_index + 1].id);
@@ -2898,7 +3029,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
                           ? Image.file(
                               File(TvBox.filePath(url)),
                               fit: BoxFit.fitWidth)
-                          : Image.network(url, fit: BoxFit.fitWidth),
+                          : Image.network(url, fit: BoxFit.fitWidth, cacheWidth: 1080, errorBuilder: (_, __, ___) => const SizedBox.shrink()),
                   ],
                 ),
       bottomNavigationBar: SafeArea(
@@ -3364,9 +3495,11 @@ class _MusicFabState extends State<_MusicFab>
               fit: StackFit.expand,
               children: [
                 if (cover.isNotEmpty)
-                  Image.network(cover,
+                  CoverImage(
+                      url: cover,
                       fit: BoxFit.cover,
-                      errorBuilder: (_, __, ___) => const ColoredBox(
+                      cacheWidth: 720,
+                      placeholder: const ColoredBox(
                           color: Color(0xFF2A2A2E),
                           child: Icon(Icons.music_note,
                               color: Colors.white54)))

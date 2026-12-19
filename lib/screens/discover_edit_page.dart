@@ -230,15 +230,15 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
                 groupHeader('源与插件'),
                 ListTile(
                   leading: const Icon(Icons.dns_outlined),
-                  title: const Text('源分类 / 首页栏目'),
-                  subtitle: const Text('从已有订阅里选一个站点，再选分类或站点首页最新'),
+                  title: const Text('订阅源栏目'),
+                  subtitle: const Text('只列普通订阅源站点，选分类或站点首页最新'),
                   onTap: () =>
                       Navigator.pop(ctx, const _AddChoice.siteCategory()),
                 ),
                 ListTile(
                   leading: const Icon(Icons.extension_outlined),
                   title: const Text('Rex 模块栏目'),
-                  subtitle: const Text('从已有订阅里选一个 Rex 模块，再选分类或首页最新'),
+                  subtitle: const Text('只列 Rex 模块，选分类或首页最新'),
                   onTap: () =>
                       Navigator.pop(ctx, const _AddChoice.rexModule()),
                 ),
@@ -246,7 +246,7 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
                   leading: const Icon(Icons.widgets_outlined),
                   title: const Text('插件栏目'),
                   subtitle:
-                      const Text('从已有订阅里选一个 HG / WeBox / iDuanju 插件，再选分类'),
+                      const Text('只列 HG / WeBox / iDuanju 插件，选分类或首页最新'),
                   onTap: () => Navigator.pop(ctx, const _AddChoice.plugin()),
                 ),
                 groupHeader('Emby'),
@@ -281,23 +281,16 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
     }
   }
 
-  /// 选订阅 -> 展开站点 -> 选分类（或站点首页）-> 落分区。
-  /// [filterTypes] 非空时站点列表只显示这些 type（Rex=8，插件=5/6/7）。
-  /// 任一步取消/失败都不加分区、不白屏，错误给明确提示。
+  /// 按分区直接平铺该类站点（跨全部订阅展开后过滤），
+  /// 不再先列订阅：订阅源=普通站点，Rex=type8，插件=type5/6/7。
   Future<void> _addSiteSection({Set<int>? filterTypes}) async {
-    final sub = await Navigator.push<Subscription>(
-      context,
-      MaterialPageRoute(builder: (_) => const _PickSubscriptionPage()),
-    );
-    if (sub == null || !mounted) return;
-    final site = await Navigator.push<Site>(
+    final picked = await Navigator.push<(Subscription, Site)>(
       context,
       MaterialPageRoute(
-        builder: (_) =>
-            _PickSitePage(subscription: sub, filterTypes: filterTypes),
-      ),
+          builder: (_) => _PickTypedSitePage(filterTypes: filterTypes)),
     );
-    if (site == null || !mounted) return;
+    if (picked == null || !mounted) return;
+    final (sub, site) = picked;
     final cat = await Navigator.push<(String, String)>(
       context,
       MaterialPageRoute(builder: (_) => _PickCategoryPage(site: site)),
@@ -523,110 +516,35 @@ class _DiscoverEditPageState extends State<DiscoverEditPage> {
   }
 }
 
-/// 选订阅（点播源订阅列表，禁用的灰显不可选）。
-class _PickSubscriptionPage extends StatefulWidget {
-  const _PickSubscriptionPage();
-
-  @override
-  State<_PickSubscriptionPage> createState() => _PickSubscriptionPageState();
-}
-
-class _PickSubscriptionPageState extends State<_PickSubscriptionPage> {
-  List<Subscription> _subs = [];
-  bool _loading = true;
-  String _query = '';
-
-  @override
-  void initState() {
-    super.initState();
-    Store.loadSubscriptions().then((list) {
-      if (mounted) {
-        setState(() {
-          _subs = list;
-          _loading = false;
-        });
-      }
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final list = _subs
-        .where((s) => s.name.toLowerCase().contains(_query.toLowerCase()))
-        .toList();
-    return Scaffold(
-      appBar: AppBar(title: const Text('选订阅')),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _subs.isEmpty
-              ? const Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(32),
-                    child: Text('还没有点播订阅\n先去点播源页添加订阅，再回来加首页分区',
-                        textAlign: TextAlign.center),
-                  ),
-                )
-              : Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                      child: TextField(
-                        decoration: InputDecoration(
-                          hintText: '搜索订阅',
-                          prefixIcon: const Icon(Icons.search),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(28),
-                            borderSide: BorderSide.none,
-                          ),
-                          filled: true,
-                        ),
-                        onChanged: (v) => setState(() => _query = v.trim()),
-                      ),
-                    ),
-                    Expanded(
-                      child: ListView.builder(
-                        padding: const EdgeInsets.only(bottom: 32),
-                        itemCount: list.length,
-                        itemBuilder: (ctx, i) {
-                          final sub = list[i];
-                          return ListTile(
-                            leading: const Icon(Icons.rss_feed),
-                            title: Text(sub.name,
-                                maxLines: 1, overflow: TextOverflow.ellipsis),
-                            subtitle: Text(
-                              sub.enabled ? sub.url : '已禁用 · ${sub.url}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            enabled: sub.enabled,
-                            onTap: () => Navigator.pop(context, sub),
-                          );
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-    );
-  }
-}
-
-/// 展开订阅选站点（站点可能很多，带搜索）。
-/// [filterTypes] 非空时只显示这些 type 的站点
-/// （Rex 模块栏目传 {8}，插件栏目传 {5, 6, 7}），无符合站点时给提示。
-class _PickSitePage extends StatefulWidget {
-  final Subscription subscription;
+/// 按分区选站点：跨全部订阅展开，只显示该类站点。
+/// filterTypes=null 为订阅源分区（普通站点，排除 Rex/插件/Emby）。
+class _PickTypedSitePage extends StatefulWidget {
   final Set<int>? filterTypes;
-  const _PickSitePage({required this.subscription, this.filterTypes});
-
+  const _PickTypedSitePage({this.filterTypes});
   @override
-  State<_PickSitePage> createState() => _PickSitePageState();
+  State<_PickTypedSitePage> createState() => _PickTypedSitePageState();
 }
 
-class _PickSitePageState extends State<_PickSitePage> {
-  List<Site> _sites = [];
+class _PickTypedSitePageState extends State<_PickTypedSitePage> {
+  final List<(Subscription, Site)> _items = [];
   bool _loading = true;
-  String? _error;
+  int _done = 0, _total = 0;
   String _query = '';
+
+  bool get _isRex => widget.filterTypes?.contains(8) ?? false;
+  bool get _isPlugin => widget.filterTypes?.contains(5) ?? false;
+  String get _title => _isRex ? '选 Rex 模块' : _isPlugin ? '选插件' : '选订阅源';
+  String get _emptyHint => _isRex
+      ? '还没有 Rex 模块\n去点播源添加 Rex 明文模块链接，或含 Rex 模块的订阅'
+      : _isPlugin
+          ? '还没有插件\n去点播源添加 HG / WeBox / iDuanju 插件订阅或单插件链接'
+          : '还没有订阅源站点\n先去点播源页添加订阅，再回来加首页分区';
+
+  bool _match(Site s) {
+    final t = widget.filterTypes;
+    if (t != null) return t.contains(s.type);
+    return !const [5, 6, 7, 8, 9].contains(s.type);
+  }
 
   @override
   void initState() {
@@ -635,35 +553,40 @@ class _PickSitePageState extends State<_PickSitePage> {
   }
 
   Future<void> _load() async {
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    try {
-      // 先用磁盘缓存秒显（有的话），再拉最新覆盖。
-      final cached = await TvBox.cachedSites(widget.subscription.url);
-      if (cached != null && cached.isNotEmpty && mounted) {
-        setState(() {
-          _sites = cached;
-          _loading = false;
-        });
+    final subs = (await Store.loadSubscriptions())
+        .where((e) => e.enabled)
+        .toList();
+    if (!mounted) return;
+    setState(() => _total = subs.length);
+    // 缓存先上屏，再并发拉缺失的订阅（只拉站点列表，不执行插件）
+    final missing = <Subscription>[];
+    for (final sub in subs) {
+      final cached = await TvBox.cachedSites(sub.url);
+      if (cached != null && cached.isNotEmpty) {
+        _items.addAll(
+            cached.where(_match).map((site) => (sub, site)));
+        _done++;
+      } else {
+        missing.add(sub);
       }
-      final sites = await TvBox.fetchSites(widget.subscription.url)
-          .timeout(const Duration(seconds: 30));
-      if (mounted) {
-        setState(() {
-          _sites = sites;
-          _loading = false;
-        });
-      }
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        // 已有缓存站点可继续选，拉新失败不挡路。
-        if (_sites.isEmpty) _error = '$e';
-      });
     }
+    if (mounted) setState(() {});
+    var i = 0;
+    Future<void> worker() async {
+      while (i < missing.length) {
+        final sub = missing[i++];
+        try {
+          final sites = await TvBox.fetchSites(sub.url)
+              .timeout(const Duration(seconds: 30));
+          _items.addAll(sites.where(_match).map((site) => (sub, site)));
+        } catch (_) {}
+        _done++;
+        if (mounted) setState(() {});
+      }
+    }
+
+    await Future.wait([for (var k = 0; k < 4; k++) worker()]);
+    if (mounted) setState(() => _loading = false);
   }
 
   static String _typeLabel(Site s) => switch (s.type) {
@@ -673,7 +596,6 @@ class _PickSitePageState extends State<_PickSitePage> {
         6 => 'WeBox 源',
         7 => 'iDuanju 插件',
         8 => 'Rex 模块',
-        9 => 'Emby/Jellyfin',
         10 => 'AList',
         11 => 'RSS',
         12 => '本地源库',
@@ -681,103 +603,67 @@ class _PickSitePageState extends State<_PickSitePage> {
         _ => '类型 ${s.type}',
       };
 
-  /// 按 filterTypes 过滤后的站点（未过滤时即全部）。
-  List<Site> get _filteredSites {
-    final types = widget.filterTypes;
-    if (types == null) return _sites;
-    return _sites.where((site) => types.contains(site.type)).toList();
-  }
-
-  /// 过滤后为空时的提示文案（按入口区分 Rex/插件/通用）。
-  String get _emptyFilterHint {
-    final types = widget.filterTypes;
-    if (types != null && types.length == 1 && types.contains(8)) {
-      return '这个订阅里没有 Rex 模块\n换一个含 Rex 模块的订阅再试';
-    }
-    if (types != null && types.contains(5)) {
-      return '这个订阅里没有插件（HG / WeBox / iDuanju）\n换一个含插件的订阅再试';
-    }
-    return '这个订阅里没有符合类型的站点\n换一个订阅再试';
-  }
-
   @override
   Widget build(BuildContext context) {
-    final filtered = _filteredSites;
-    final list = filtered
-        .where((s) => s.name.toLowerCase().contains(_query.toLowerCase()))
+    final list = _items
+        .where((e) =>
+            e.$2.name.toLowerCase().contains(_query.toLowerCase()) ||
+            e.$1.name.toLowerCase().contains(_query.toLowerCase()))
         .toList();
     return Scaffold(
-      appBar: AppBar(title: Text(widget.subscription.name)),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(32),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('展开订阅失败\n$_error',
-                            textAlign: TextAlign.center),
-                        const SizedBox(height: 16),
-                        FilledButton.tonal(
-                            onPressed: _load, child: const Text('重试')),
-                      ],
+      appBar: AppBar(title: Text(_title)),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: TextField(
+              decoration: InputDecoration(
+                hintText: '搜索${_title.substring(1)}（共 ${_items.length} 个）',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(28),
+                  borderSide: BorderSide.none,
+                ),
+                filled: true,
+              ),
+              onChanged: (v) => setState(() => _query = v.trim()),
+            ),
+          ),
+          if (_loading)
+            LinearProgressIndicator(
+                value: _total == 0 ? null : _done / _total),
+          Expanded(
+            child: list.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Text(
+                          _loading ? '正在展开订阅…' : _emptyHint,
+                          textAlign: TextAlign.center),
                     ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.only(bottom: 32),
+                    itemCount: list.length,
+                    itemBuilder: (ctx, i) {
+                      final (sub, site) = list[i];
+                      return ListTile(
+                        leading: Icon(_isRex
+                            ? Icons.extension_outlined
+                            : _isPlugin
+                                ? Icons.widgets_outlined
+                                : Icons.dns_outlined),
+                        title: Text(site.name,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text('${_typeLabel(site)} · ${sub.name}',
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        onTap: () => Navigator.pop(context, (sub, site)),
+                      );
+                    },
                   ),
-                )
-              : _sites.isEmpty
-                  ? const Center(child: Text('这个订阅里没有站点'))
-                  : filtered.isEmpty
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(32),
-                            child: Text(_emptyFilterHint,
-                                textAlign: TextAlign.center),
-                          ),
-                        )
-                      : Column(
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                          child: TextField(
-                            decoration: InputDecoration(
-                              hintText: '搜索站点（共 ${filtered.length} 个）',
-                              prefixIcon: const Icon(Icons.search),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(28),
-                                borderSide: BorderSide.none,
-                              ),
-                              filled: true,
-                            ),
-                            onChanged: (v) =>
-                                setState(() => _query = v.trim()),
-                          ),
-                        ),
-                        Expanded(
-                          child: list.isEmpty
-                              ? const Center(child: Text('没有搜到站点'))
-                              : ListView.builder(
-                                  padding:
-                                      const EdgeInsets.only(bottom: 32),
-                                  itemCount: list.length,
-                                  itemBuilder: (ctx, i) {
-                                    final site = list[i];
-                                    return ListTile(
-                                      leading:
-                                          const Icon(Icons.dns_outlined),
-                                      title: Text(site.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis),
-                                      subtitle: Text(_typeLabel(site)),
-                                      onTap: () =>
-                                          Navigator.pop(context, site),
-                                    );
-                                  },
-                                ),
-                        ),
-                      ],
-                    ),
+          ),
+        ],
+      ),
     );
   }
 }

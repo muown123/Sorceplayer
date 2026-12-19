@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ui' show ImageFilter;
+
+import 'package:crypto/crypto.dart' show sha256;
 
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -7,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/models.dart';
 import '../services/cover_image.dart';
 import '../services/emby_spider.dart';
+import '../services/source_config.dart';
 import '../services/store.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/glass.dart';
@@ -100,6 +104,11 @@ class _EmbyPageState extends State<EmbyPage> {
   Map<String, List<EmbyItem>> _sections = {};
   Map<String, int> _totals = {};
   EmbyCounts? _counts;
+  // 资源库卡片：在线状态（null=探测中）、备用线路数、上次播放兜底
+  final Map<String, bool?> _online = {};
+  final Map<String, int> _backupCounts = {};
+  final Map<String, int> _historyPlayedAt = {};
+  bool _metaRefreshing = false;
   final _carousel = PageController();
   int _carouselPage = 0;
   Timer? _carouselTimer;
@@ -158,6 +167,87 @@ class _EmbyPageState extends State<EmbyPage> {
       _loading = false;
     });
     // 不自动进某个服：停在资源库服务器列表，点服直达其首页。
+    _refreshServerMeta();
+  }
+
+  /// 资源库卡片数据：在线探测 + 备用线路数 + 统计缓存刷新 +
+  /// 上次播放（历史兜底）。并发上限 3，不拖慢列表显示；
+  /// 统计只在没拉到或超过 12 小时时重拉，拉到落盘缓存。
+  Future<void> _refreshServerMeta() async {
+    if (_metaRefreshing || _servers.isEmpty) return;
+    _metaRefreshing = true;
+    try {
+      // 上次播放兜底：旧版没记录时用观看历史同源名最新一条
+      try {
+        final history = await Store.loadHistory();
+        for (final h in history) {
+          if (h.sourceName.isEmpty) continue;
+          final prev = _historyPlayedAt[h.sourceName] ?? 0;
+          if (h.updatedAtMs > prev) {
+            _historyPlayedAt[h.sourceName] = h.updatedAtMs;
+          }
+        }
+      } catch (_) {}
+      final queue = [..._servers];
+      Future<void> worker() async {
+        while (queue.isNotEmpty) {
+          final srv = queue.removeAt(0);
+          try {
+            final cfg = await SourceConfigs.load(srv.server);
+            if (mounted) {
+              setState(() => _backupCounts[srv.server] =
+                  cfg.backupServers.where((e) => e.isNotEmpty).length);
+            }
+          } catch (_) {}
+          final online = await EmbySpider.probeOnline(srv.server);
+          if (!mounted) return;
+          setState(() => _online[srv.server] = online);
+          final stale = srv.movieCount < 0 ||
+              DateTime.now().millisecondsSinceEpoch - srv.countsAtMs >
+                  12 * 3600 * 1000;
+          if (online && stale) {
+            try {
+              final counts =
+                  await EmbySpider(name: srv.name, server: srv.server)
+                      .itemCounts();
+              if (counts != null && !counts.isEmpty) {
+                await Store.saveEmbyCounts(
+                    srv.server, counts.movies, counts.series);
+                if (!mounted) return;
+                setState(() {
+                  _servers = [
+                    for (final e in _servers)
+                      if (e.server == srv.server)
+                        e.copyWith(
+                            movieCount: counts.movies,
+                            seriesCount: counts.series,
+                            countsAtMs:
+                                DateTime.now().millisecondsSinceEpoch)
+                      else
+                        e,
+                  ];
+                });
+              }
+            } catch (_) {}
+          }
+        }
+      }
+
+      await Future.wait([for (var i = 0; i < 3; i++) worker()]);
+    } finally {
+      _metaRefreshing = false;
+    }
+  }
+
+  /// 从服务器首页返回列表时刷新卡片（上次播放/统计可能已更新）。
+  Future<void> _backToList() async {
+    final servers = await Store.loadEmbyServers();
+    if (!mounted) return;
+    setState(() {
+      _servers = servers;
+      _entered = false;
+    });
+    _refreshServerMeta();
   }
 
   int _loadSeq = 0;
@@ -200,7 +290,25 @@ class _EmbyPageState extends State<EmbyPage> {
         _libraries = core.libraries;
         _resume = core.resume;
         _latest = core.latest;
-        if (core.counts != null) _counts = core.counts;
+        if (core.counts != null) {
+          _counts = core.counts;
+          // 顺手更新资源库卡片的电影/节目数缓存
+          final cur = _current;
+          if (cur != null && !core.counts!.isEmpty) {
+            Store.saveEmbyCounts(
+                cur.server, core.counts!.movies, core.counts!.series);
+            _servers = [
+              for (final e in _servers)
+                if (e.server == cur.server)
+                  e.copyWith(
+                      movieCount: core.counts!.movies,
+                      seriesCount: core.counts!.series,
+                      countsAtMs: DateTime.now().millisecondsSinceEpoch)
+                else
+                  e,
+            ];
+          }
+        }
         _loading = false;
         _error = null;
         _carouselPage = 0;
@@ -278,8 +386,12 @@ class _EmbyPageState extends State<EmbyPage> {
           : (serverName.isNotEmpty
               ? serverName
               : (Uri.tryParse(r.server)?.host ?? r.server));
-      final entry =
-          EmbyServer(name: name, server: r.server, remark: r.remark);
+      // 重新添加同一服务器：保留图标/锁/统计/上次播放
+      final oldEntry =
+          _servers.where((e) => e.server == r.server).firstOrNull;
+      final entry = (oldEntry ??
+              EmbyServer(name: name, server: r.server, remark: r.remark))
+          .copyWith(name: name, remark: r.remark);
       final servers = [
         for (final e in _servers)
           if (e.server != r.server) e,
@@ -369,7 +481,7 @@ class _EmbyPageState extends State<EmbyPage> {
     );
     if (picked == null || !mounted) return;
     if (picked == '__back__') {
-      setState(() => _entered = false);
+      await _backToList();
       return;
     }
     if (picked == '__add__') {
@@ -409,9 +521,13 @@ class _EmbyPageState extends State<EmbyPage> {
       }
       return;
     }
-    // 点某个服务器直接进入其首页，不再多点一次。
+    // 点某个服务器直接进入其首页，不再多点一次（加密服先验 PIN）。
+    final target = _servers.where((e) => e.server == picked).firstOrNull;
+    if (target != null && target.server != _current?.server) {
+      if (!await _ensureUnlocked(target)) return;
+    }
     setState(() {
-      _current = _servers.where((e) => e.server == picked).firstOrNull;
+      _current = target;
       _entered = true;
     });
     await Store.saveEmbyCurrent(picked);
@@ -662,33 +778,38 @@ class _EmbyPageState extends State<EmbyPage> {
     if (c == null || c.isEmpty) return const SizedBox.shrink();
     Widget card(int value, String label) => Expanded(
           child: Container(
-            height: 92,
+            height: 64,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
             decoration: BoxDecoration(
               color: const Color(0xFF1D1D24),
-              borderRadius: BorderRadius.circular(24),
+              borderRadius: BorderRadius.circular(18),
             ),
             child: Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  ShaderMask(
-                    shaderCallback: (rect) => const LinearGradient(
-                      colors: [
-                        Color(0xFFFF5A76),
-                        Color(0xFFB388FF),
-                        Color(0xFF4FC3F7),
-                      ],
-                    ).createShader(rect),
-                    child: Text(_fmtCount(value),
-                        maxLines: 1,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 26,
-                            fontWeight: FontWeight.w800)),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: ShaderMask(
+                      shaderCallback: (rect) => const LinearGradient(
+                        colors: [
+                          Color(0xFFFF5A76),
+                          Color(0xFFB388FF),
+                          Color(0xFF4FC3F7),
+                        ],
+                      ).createShader(rect),
+                      child: Text(_fmtCount(value),
+                          maxLines: 1,
+                          softWrap: false,
+                          style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 20,
+                              fontWeight: FontWeight.w800)),
+                    ),
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 2),
                   Text(label,
                       style: const TextStyle(
-                          color: Color(0xFFB9B9C4), fontSize: 13)),
+                          color: Color(0xFFB9B9C4), fontSize: 12)),
                 ]),
           ),
         );
@@ -809,6 +930,8 @@ class _EmbyPageState extends State<EmbyPage> {
   }
 
   Future<void> _enterServer(EmbyServer s) async {
+    if (!await _ensureUnlocked(s)) return;
+    if (!mounted) return;
     setState(() {
       _current = s;
       _entered = true;
@@ -817,78 +940,675 @@ class _EmbyPageState extends State<EmbyPage> {
     await _loadHome();
   }
 
-  /// 资源库根页：已创建的服务器列表，点某个直接进其首页。
+  // ---------- 资源库卡片（参考图：两列网格） ----------
+
+  static const _cardPalette = [
+    Color(0xFF1E7A46), // 绿
+    Color(0xFF8E2F3C), // 红
+    Color(0xFF3D5A80), // 蓝灰
+    Color(0xFF6D4C9F), // 紫
+    Color(0xFF9A6A1F), // 琥珀
+    Color(0xFF1F7A72), // 青
+    Color(0xFF7A3B2E), // 棕红
+    Color(0xFF44546A), // 灰蓝
+  ];
+
+  Color _serverColor(EmbyServer s) {
+    if (s.color != 0) return Color(s.color);
+    var h = 0;
+    for (final c in s.server.codeUnits) {
+      h = (h * 31 + c) & 0x7fffffff;
+    }
+    return _cardPalette[h % _cardPalette.length];
+  }
+
+  String _relativeTime(int ms) {
+    if (ms <= 0) return '未播放';
+    final diff = DateTime.now().millisecondsSinceEpoch - ms;
+    if (diff < 60 * 1000) return '刚刚';
+    if (diff < 3600 * 1000) return '${diff ~/ (60 * 1000)}分钟前';
+    if (diff < 24 * 3600 * 1000) return '${diff ~/ (3600 * 1000)}小时前';
+    if (diff < 30 * 24 * 3600 * 1000) {
+      return '${diff ~/ (24 * 3600 * 1000)}天前';
+    }
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    return '${d.year}/${d.month}/${d.day}';
+  }
+
+  int _lastPlayedMs(EmbyServer s) {
+    final fromHistory = _historyPlayedAt[s.name] ?? 0;
+    return s.lastPlayedAtMs > fromHistory ? s.lastPlayedAtMs : fromHistory;
+  }
+
+  Widget _serverCard(EmbyServer s) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tint = _serverColor(s);
+    final online = _online[s.server];
+    final backups = _backupCounts[s.server] ?? 0;
+    final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
+    final sub = fg.withValues(alpha: 0.62);
+    String countText(int n) => n < 0 ? '--' : '$n';
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: () => _enterServer(s),
+        onLongPress: () => _serverMenu(s),
+        child: Container(
+          padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: dark
+                  ? [
+                      Color.alphaBlend(
+                          tint.withValues(alpha: 0.55), const Color(0xFF17181A)),
+                      Color.alphaBlend(
+                          tint.withValues(alpha: 0.25), const Color(0xFF101112)),
+                    ]
+                  : [
+                      Color.alphaBlend(
+                          tint.withValues(alpha: 0.20), Colors.white),
+                      Color.alphaBlend(
+                          tint.withValues(alpha: 0.08), Colors.white),
+                    ],
+            ),
+            border: s.server == _current?.server
+                ? Border.all(
+                    color: Theme.of(context).colorScheme.primary, width: 1.6)
+                : null,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Row(children: [
+                      Flexible(
+                        child: Text(s.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: fg,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700)),
+                      ),
+                      const SizedBox(width: 5),
+                      // 在线绿点 / 离线红点 / 探测中灰点（贴服名右上）
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Container(
+                          width: 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: online == null
+                                ? Colors.grey
+                                : online
+                                    ? const Color(0xFF2ECC71)
+                                    : const Color(0xFFE5484D),
+                          ),
+                        ),
+                      ),
+                      if (s.locked) ...[
+                        const SizedBox(width: 4),
+                        Icon(Icons.lock, size: 14, color: sub),
+                      ],
+                    ]),
+                  ),
+                  const SizedBox(width: 8),
+                  // 右上图标：自定义 emoji/单字，默认绿色播放标
+                  Container(
+                    width: 42,
+                    height: 42,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: s.icon.isEmpty
+                          ? const Color(0xFF1FA855).withValues(alpha: 0.92)
+                          : tint.withValues(alpha: dark ? 0.85 : 0.25),
+                    ),
+                    child: s.icon.isEmpty
+                        ? const Icon(Icons.play_arrow,
+                            color: Colors.white, size: 24)
+                        : Text(s.icon,
+                            style: TextStyle(
+                                fontSize: s.icon.length > 1 ? 15 : 20,
+                                fontWeight: FontWeight.w700,
+                                color: dark ? Colors.white : fg)),
+                  ),
+                ],
+              ),
+              SizedBox(
+                height: 20,
+                child: s.remark.isEmpty
+                    ? null
+                    : Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(s.remark,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: sub, fontSize: 13)),
+                      ),
+              ),
+              const Spacer(),
+              Row(children: [
+                Icon(Icons.movie_outlined, size: 16, color: sub),
+                const SizedBox(width: 4),
+                Text(countText(s.movieCount),
+                    style: TextStyle(color: sub, fontSize: 14)),
+                const SizedBox(width: 14),
+                Icon(Icons.live_tv_outlined, size: 16, color: sub),
+                const SizedBox(width: 4),
+                Text(countText(s.seriesCount),
+                    style: TextStyle(color: sub, fontSize: 14)),
+              ]),
+              const SizedBox(height: 5),
+              Row(children: [
+                Expanded(
+                  child: Text(backups > 0 ? '主线路 · 备用$backups' : '主线路',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: sub, fontSize: 13)),
+                ),
+                Text(_relativeTime(_lastPlayedMs(s)),
+                    style: TextStyle(color: sub, fontSize: 13)),
+              ]),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 资源库根页：服务器两列卡片网格，点卡直接进服，长按出菜单。
   Widget _serverList() {
     final cs = Theme.of(context).colorScheme;
     return SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-        children: [
-          Row(children: [
-            const Expanded(
-              child: Text('资源库',
-                  style:
-                      TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
-            ),
-            IconButton.filledTonal(
-              onPressed: _addServer,
-              icon: const Icon(Icons.add),
-              tooltip: '添加服务器',
-            ),
-          ]),
-          const SizedBox(height: 4),
-          Text('点服务器直接进入',
-              style: TextStyle(color: cs.onSurfaceVariant)),
-          const SizedBox(height: 16),
-          if (_servers.isEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 64),
-              child: Column(children: [
-                Icon(Icons.dns_outlined,
-                    size: 56, color: cs.onSurfaceVariant),
-                const SizedBox(height: 16),
-                const Text('还没有 Emby / Jellyfin 服务器',
+      child: LayoutBuilder(builder: (context, box) {
+        final cols = box.maxWidth >= 900
+            ? 4
+            : box.maxWidth >= 620
+                ? 3
+                : 2;
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
+          children: [
+            Row(children: [
+              const Expanded(
+                child: Text('资源库',
                     style:
-                        TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 8),
-                Text('添加后在这里独立浏览，不进点播源',
-                    style: TextStyle(color: cs.onSurfaceVariant)),
-                const SizedBox(height: 20),
-                FilledButton.icon(
-                  onPressed: _addServer,
-                  icon: const Icon(Icons.add),
-                  label: const Text('添加服务器'),
-                ),
-              ]),
-            )
-          else
-            for (final s in _servers)
-              Card(
-                margin: const EdgeInsets.only(bottom: 12),
-                child: ListTile(
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                  leading: Icon(Icons.dns_rounded,
-                      size: 30,
-                      color: s.server == _current?.server
-                          ? cs.primary
-                          : cs.onSurfaceVariant),
-                  title: Text(s.name,
-                      style: const TextStyle(
-                          fontSize: 17, fontWeight: FontWeight.w700)),
-                  subtitle: Text(
-                      [s.server, if (s.remark.isNotEmpty) s.remark]
-                          .join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _enterServer(s),
-                ),
+                        TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
               ),
+              IconButton.filledTonal(
+                onPressed: () {
+                  setState(() => _online.clear());
+                  _refreshServerMeta();
+                },
+                icon: const Icon(Icons.refresh),
+                tooltip: '刷新在线状态与统计',
+              ),
+              const SizedBox(width: 8),
+              IconButton.filledTonal(
+                onPressed: _addServer,
+                icon: const Icon(Icons.add),
+                tooltip: '添加服务器',
+              ),
+            ]),
+            const SizedBox(height: 4),
+            Text('点服务器直接进入，长按编辑',
+                style: TextStyle(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 16),
+            if (_servers.isEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 64),
+                child: Column(children: [
+                  Icon(Icons.dns_outlined,
+                      size: 56, color: cs.onSurfaceVariant),
+                  const SizedBox(height: 16),
+                  const Text('还没有 Emby / Jellyfin 服务器',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  Text('添加后在这里独立浏览，不进点播源',
+                      style: TextStyle(color: cs.onSurfaceVariant)),
+                  const SizedBox(height: 20),
+                  FilledButton.icon(
+                    onPressed: _addServer,
+                    icon: const Icon(Icons.add),
+                    label: const Text('添加服务器'),
+                  ),
+                ]),
+              )
+            else
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: cols,
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 12,
+                  mainAxisExtent: 138,
+                ),
+                itemCount: _servers.length,
+                itemBuilder: (_, i) => _serverCard(_servers[i]),
+              ),
+          ],
+        );
+      }),
+    );
+  }
+
+  // ---------- 长按菜单与各动作 ----------
+
+  Future<void> _serverMenu(EmbyServer s) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) {
+        Widget item(String value, IconData icon, String label,
+                {bool danger = false}) =>
+            ListTile(
+              leading: Icon(icon,
+                  color: danger ? Theme.of(ctx).colorScheme.error : null),
+              title: Text(label,
+                  style: danger
+                      ? TextStyle(color: Theme.of(ctx).colorScheme.error)
+                      : null),
+              onTap: () => Navigator.pop(ctx, value),
+            );
+        return SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(s.name,
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w700)),
+              ),
+            ),
+            item('config', Icons.edit_outlined, '服务配置'),
+            item('home', Icons.home_outlined, '设为默认首页'),
+            const Divider(height: 1, indent: 20, endIndent: 20),
+            item('password', Icons.password_outlined, '修改密码'),
+            item('icon', Icons.account_circle_outlined, '修改图标'),
+            const Divider(height: 1, indent: 20, endIndent: 20),
+            item('lock', Icons.lock_outline, s.locked ? '取消加密' : '加密'),
+            const Divider(height: 1, indent: 20, endIndent: 20),
+            item('delete', Icons.delete_outline, '删除', danger: true),
+            const SizedBox(height: 8),
+          ]),
+        );
+      },
+    );
+    if (action == null || !mounted) return;
+    switch (action) {
+      case 'config':
+        await _editServer(s);
+      case 'home':
+        await _setDefaultHome(s);
+      case 'password':
+        await _changePassword(s);
+      case 'icon':
+        await _editIcon(s);
+      case 'lock':
+        await _toggleLock(s);
+      case 'delete':
+        await _deleteServer(s);
+    }
+  }
+
+  Future<void> _applyServerUpdate(
+      String server, EmbyServer Function(EmbyServer) update) async {
+    final servers = await Store.updateEmbyServer(server, update);
+    if (servers == null || !mounted) return;
+    setState(() {
+      _servers = servers;
+      if (_current?.server == server) {
+        _current = servers.where((e) => e.server == server).firstOrNull;
+      }
+    });
+  }
+
+  /// 服务配置：名称/备注/地址/账号/备用线路预填编辑。
+  /// 只改名称备注直接保存；地址或账号变了先登录验证，
+  /// 验证不过不保存（避免把好配置改坏）。
+  Future<void> _editServer(EmbyServer s) async {
+    final cfg = await SourceConfigs.load(s.server);
+    if (!mounted) return;
+    final r = await Navigator.push<EmbyAddResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => EmbyAddPage(
+          initial: (
+            name: s.name,
+            remark: s.remark,
+            server: s.server,
+            backups: cfg.backupServers,
+            username: cfg.username,
+            password: cfg.password,
+          ),
+        ),
+      ),
+    );
+    if (r == null || !mounted) return;
+    final name = r.name.isEmpty ? s.name : r.name;
+    final addressChanged = r.server != s.server;
+    final accountChanged =
+        r.username != cfg.username || r.password != cfg.password;
+    final backupsChanged = r.backups.join('\n') != cfg.backupServers.join('\n');
+    if (addressChanged || accountChanged || backupsChanged) {
+      _toast('正在验证服务器…');
+      try {
+        await EmbySpider.login(
+          server: r.server,
+          username: r.username,
+          password: r.password,
+          backups: r.backups,
+        );
+      } catch (e) {
+        _toast('保存失败：${EmbySpider.friendlyError(e, r.server)}');
+        return;
+      }
+    }
+    if (!mounted) return;
+    final servers = [
+      for (final e in _servers)
+        if (e.server == s.server)
+          e.copyWith(
+            name: name,
+            remark: r.remark,
+            server: r.server,
+            // 换了地址旧统计作废，等下轮刷新重拉
+            movieCount: addressChanged ? -1 : e.movieCount,
+            seriesCount: addressChanged ? -1 : e.seriesCount,
+            countsAtMs: addressChanged ? 0 : e.countsAtMs,
+          )
+        else if (e.server != r.server)
+          e,
+    ];
+    await Store.saveEmbyServers(servers);
+    if (_current?.server == s.server) {
+      await Store.saveEmbyCurrent(r.server);
+    }
+    if (!mounted) return;
+    setState(() {
+      _servers = servers;
+      _current = servers.where((e) => e.server == r.server).firstOrNull ??
+          _current;
+      if (addressChanged) _online.remove(s.server);
+    });
+    _toast('已保存「$name」');
+    _refreshServerMeta();
+  }
+
+  /// 设为默认首页：写首页源选择（与首页左上选 Emby 同一份存储），
+  /// 下次打开 App 首页即该服内容。
+  Future<void> _setDefaultHome(EmbyServer s) async {
+    await Store.saveJsonList('home_source_v1', [
+      {
+        'subUrl': '',
+        'subName': '',
+        'site': Site(key: s.server, name: s.name, type: 9, api: s.server)
+            .toJson(),
+      }
+    ]);
+    _toast('已设为默认首页，下次打开首页显示「${s.name}」');
+  }
+
+  /// 修改密码：服务器账号密码，登录验证通过才保存新密码。
+  Future<void> _changePassword(EmbyServer s) async {
+    final cfg = await SourceConfigs.load(s.server);
+    if (!mounted) return;
+    if (cfg.username.isEmpty) {
+      _toast('还没保存账号，先在「服务配置」里填账号');
+      return;
+    }
+    final ctl = TextEditingController();
+    var show = false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('修改密码'),
+          content: TextField(
+            controller: ctl,
+            autofocus: true,
+            obscureText: !show,
+            decoration: InputDecoration(
+              labelText: '「${s.name}」账号 ${cfg.username} 的新密码',
+              suffixIcon: IconButton(
+                icon: Icon(show ? Icons.visibility : Icons.visibility_off),
+                onPressed: () => setLocal(() => show = !show),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('验证并保存')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    _toast('正在验证新密码…');
+    try {
+      await EmbySpider.login(
+        server: s.server,
+        username: cfg.username,
+        password: ctl.text,
+        backups: cfg.backupServers,
+      );
+      _toast('密码已更新');
+    } catch (e) {
+      _toast('修改失败：${EmbySpider.friendlyError(e, s.server)}');
+    }
+  }
+
+  /// 修改图标：预设 emoji/首字 + 卡片色调，也可自填 1-2 个字。
+  Future<void> _editIcon(EmbyServer s) async {
+    const presets = ['🎬', '🍿', '📺', '⭐', '❤️', '🔥', '🐱', '👑', '🎮', '🎵'];
+    var pickedIcon = s.icon;
+    var pickedColor = s.color;
+    final ctl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('修改图标'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(spacing: 8, runSpacing: 8, children: [
+                  ChoiceChip(
+                    label: const Text('默认'),
+                    selected: pickedIcon.isEmpty,
+                    onSelected: (_) => setLocal(() => pickedIcon = ''),
+                  ),
+                  for (final e in presets)
+                    ChoiceChip(
+                      label: Text(e, style: const TextStyle(fontSize: 15)),
+                      selected: pickedIcon == e,
+                      onSelected: (_) => setLocal(() => pickedIcon = e),
+                    ),
+                ]),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: ctl,
+                  maxLength: 2,
+                  decoration: const InputDecoration(
+                    labelText: '自填图标（1-2 个字/emoji）',
+                    counterText: '',
+                  ),
+                  onChanged: (v) =>
+                      setLocal(() => pickedIcon = v.trim()),
+                ),
+                const SizedBox(height: 14),
+                const Text('卡片颜色'),
+                const SizedBox(height: 8),
+                Wrap(spacing: 10, runSpacing: 10, children: [
+                  GestureDetector(
+                    onTap: () => setLocal(() => pickedColor = 0),
+                    child: Container(
+                      width: 34,
+                      height: 34,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: pickedColor == 0
+                              ? Theme.of(ctx).colorScheme.primary
+                              : Colors.grey,
+                          width: pickedColor == 0 ? 2.4 : 1,
+                        ),
+                      ),
+                      child: const Text('自动',
+                          style: TextStyle(fontSize: 10)),
+                    ),
+                  ),
+                  for (final c in _cardPalette)
+                    GestureDetector(
+                      onTap: () =>
+                          setLocal(() => pickedColor = c.toARGB32()),
+                      child: Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: c,
+                          border: pickedColor == c.toARGB32()
+                              ? Border.all(color: Colors.white, width: 2.4)
+                              : null,
+                        ),
+                        child: pickedColor == c.toARGB32()
+                            ? const Icon(Icons.check,
+                                color: Colors.white, size: 18)
+                            : null,
+                      ),
+                    ),
+                ]),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('保存')),
+          ],
+        ),
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _applyServerUpdate(
+        s.server, (e) => e.copyWith(icon: pickedIcon, color: pickedColor));
+    _toast('图标已更新');
+  }
+
+  String _pinHash(EmbyServer s, String pin) =>
+      sha256.convert(utf8.encode('${s.server}|sorce-lock|$pin')).toString();
+
+  Future<String?> _askPin(String title, {String hint = '输入 PIN'}) async {
+    final ctl = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          maxLength: 6,
+          decoration: InputDecoration(labelText: hint, counterText: ''),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+              child: const Text('确定')),
         ],
       ),
     );
   }
+
+  /// 加密/取消加密：本地锁，设置 4-6 位 PIN，进服时验证。
+  /// 只存哈希，不存 PIN 明文。
+  Future<void> _toggleLock(EmbyServer s) async {
+    if (s.locked) {
+      final pin = await _askPin('取消加密', hint: '输入当前 PIN');
+      if (pin == null || !mounted) return;
+      if (_pinHash(s, pin) != s.lockHash) {
+        _toast('PIN 不正确');
+        return;
+      }
+      await _applyServerUpdate(s.server, (e) => e.copyWith(lockHash: ''));
+      _toast('已取消加密');
+      return;
+    }
+    final pin = await _askPin('加密「${s.name}」', hint: '设置 4-6 位 PIN');
+    if (pin == null || !mounted) return;
+    if (!RegExp(r'^\d{4,6}$').hasMatch(pin)) {
+      _toast('PIN 需为 4-6 位数字');
+      return;
+    }
+    final again = await _askPin('再输一次确认', hint: '再次输入 PIN');
+    if (again == null || !mounted) return;
+    if (again != pin) {
+      _toast('两次 PIN 不一致');
+      return;
+    }
+    await _applyServerUpdate(
+        s.server, (e) => e.copyWith(lockHash: _pinHash(s, pin)));
+    _toast('已加密，进服时需输入 PIN');
+  }
+
+  /// 加密服进服验证 PIN；未加密直接通过。
+  Future<bool> _ensureUnlocked(EmbyServer s) async {
+    if (!s.locked) return true;
+    final pin = await _askPin('「${s.name}」已加密', hint: '输入 PIN 进入');
+    if (pin == null) return false;
+    if (_pinHash(s, pin) != s.lockHash) {
+      _toast('PIN 不正确');
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _deleteServer(EmbyServer s) async {
+    final ok = await confirmDelete(context,
+        title: '删除服务器',
+        content: '删除「${s.name}」？只删本机记录，服务器上的媒体不受影响。');
+    if (!ok || !mounted) return;
+    final servers = _servers.where((e) => e.server != s.server).toList();
+    await Store.saveEmbyServers(servers);
+    if (!mounted) return;
+    setState(() {
+      _servers = servers;
+      _online.remove(s.server);
+      if (_current?.server == s.server) {
+        _current = servers.firstOrNull;
+        if (_current != null) Store.saveEmbyCurrent(_current!.server);
+      }
+    });
+    _toast('已删除「${s.name}」');
+  }
+
 
   Widget _skeleton() {
     final cs = Theme.of(context).colorScheme;
@@ -938,7 +1658,7 @@ class _EmbyPageState extends State<EmbyPage> {
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) setState(() => _entered = false);
+        if (!didPop) _backToList();
       },
       child: Scaffold(
       body: Stack(children: [
@@ -1510,38 +2230,31 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                 ],
               ),
           ];
-    _toast('正在准备播放…');
-    try {
-      // 候选链：主地址+备用（直放↔转码），播放页失败自动切
-      final cands = await widget.spider.playCandidates(ep.id);
-      final r = cands.first;
-      if (!mounted) return;
-      await Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PlayerPage(
-            title: _item.name,
-            episode: ep.id == _item.id ? '' : ep.name,
-            url: r.url,
-            pic: _item.poster,
-            headers: r.headers,
-            sourceName: widget.server.name,
-            lines: lines,
-            lineIndex: seasonIdx,
-            episodeIndex: epIdx,
-            fallbacks: cands.skip(1).toList(),
-            resolver: (line, epName, rawId) async {
-              final rr = await widget.spider.play(line, rawId);
-              return (url: rr.url, headers: rr.headers);
-            },
-            fallbackResolver: (line, epName, rawId) =>
-                widget.spider.playCandidates(rawId),
-          ),
+    // 点播放立刻进播放页：候选链在页内解析（转圈+提示），
+    // 不在详情页等 PlaybackInfo 返回才跳转。
+    Store.touchEmbyPlayed(widget.server.server);
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PlayerPage(
+          title: _item.name,
+          episode: ep.id == _item.id ? '' : ep.name,
+          url: '',
+          pic: _item.poster,
+          sourceName: widget.server.name,
+          lines: lines,
+          lineIndex: seasonIdx,
+          episodeIndex: epIdx,
+          resolver: (line, epName, rawId) async {
+            final rr = await widget.spider.play(line, rawId);
+            return (url: rr.url, headers: rr.headers);
+          },
+          fallbackResolver: (line, epName, rawId) =>
+              widget.spider.playCandidates(rawId),
+          resolveOnOpen: true,
         ),
-      );
-    } catch (e) {
-      _toast('播放失败：${EmbySpider.friendlyError(e, widget.server.server)}');
-    }
+      ),
+    );
   }
 
   void _playMain() {
@@ -1589,7 +2302,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
         parts.add('${v.height}P');
       }
       if (v.videoRange.isNotEmpty) parts.add(v.videoRange);
-      if (v.frameRate > 0) parts.add('${v.frameRate.round()}FPS');
+      if (v.frameRate >= 1 && v.frameRate <= 240)
+        parts.add('${v.frameRate.round()}FPS');
     }
     final size = _media.firstOrNull?.sizeBytes ?? 0;
     if (size > 0) {
@@ -1637,7 +2351,11 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(16),
                   child: CoverImage(
-                    url: ep.backdrop.isNotEmpty ? ep.backdrop : ep.poster,
+                    // 集预览图是 Primary(still)，Backdrop 多数集没有
+                    url: ep.poster.isNotEmpty ? ep.poster : ep.backdrop,
+                    fallbackUrl: _item.backdrop.isNotEmpty
+                        ? _item.backdrop
+                        : _item.poster,
                     cacheWidth: 640,
                     placeholder: Container(
                       color: const Color(0xFF2A2A2E),
@@ -1720,22 +2438,36 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     ];
   }
 
+  static String _langZh(String code) =>
+      const {
+        'chi': '中文', 'zho': '中文', 'zh': '中文', 'cmn': '中文',
+        'eng': '英文', 'en': '英文', 'jpn': '日文', 'ja': '日文',
+        'kor': '韩文', 'ko': '韩文', 'und': '未知', 'yue': '粤语',
+        'fre': '法文', 'fra': '法文', 'ger': '德文', 'deu': '德文',
+        'spa': '西班牙文', 'rus': '俄文', 'ita': '意大利文',
+        'por': '葡萄牙文', 'ara': '阿拉伯文', 'hin': '印地文',
+        'tha': '泰文', 'vie': '越南文',
+      }[code.toLowerCase()] ??
+      code;
+
   List<Widget> _mediaCards() {
     if (_media.isEmpty) return const [];
     final cards = <Widget>[];
     for (final m in _media) {
       for (final st in m.streams) {
         final rows = <(String, String)>[
-          if (st.displayTitle.isNotEmpty) ('标题', st.displayTitle),
-          if (st.codec.isNotEmpty) ('编码', st.codec),
+          if (st.displayTitle.isNotEmpty &&
+              !st.displayTitle.contains('EmbeddedImage'))
+            ('标题', st.displayTitle),
+          if (st.codec.isNotEmpty) ('编码', st.codec.toUpperCase()),
           if (st.width > 0 && st.height > 0)
             ('分辨率', '${st.width}x${st.height}'),
-          if (st.frameRate > 0)
-            ('帧率', st.frameRate.toStringAsFixed(1)),
+          if (st.frameRate >= 1 && st.frameRate <= 240)
+            ('帧率', '${st.frameRate.toStringAsFixed(1)} fps'),
           if (st.bitrate > 0) ('比特率', '${(st.bitrate / 1000).round()}kbps'),
           if (st.videoRange.isNotEmpty) ('动态范围', st.videoRange),
           if (st.profile.isNotEmpty) ('配置', st.profile),
-          if (st.language.isNotEmpty) ('语言', st.language),
+          if (st.language.isNotEmpty) ('语言', _langZh(st.language)),
           if (st.channelLayout.isNotEmpty) ('布局', st.channelLayout),
           if (st.channels > 0) ('声道', '${st.channels}'),
           if (st.sampleRate > 0) ('采样率', '${st.sampleRate}Hz'),
@@ -1746,7 +2478,10 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           'Video' => (Icons.videocam_outlined, '视频'),
           'Audio' => (Icons.volume_up_outlined, '音频'),
           'Subtitle' => (Icons.subtitles_outlined, '字幕'),
-          _ => (Icons.info_outline, st.type),
+          'EmbeddedImage' => (Icons.image_outlined, '内嵌封面'),
+          'Attachment' => (Icons.attach_file, '附件'),
+          'Data' => (Icons.data_object, '数据'),
+          _ => (Icons.info_outline, '其他'),
         };
         cards.add(Container(
           width: 300,
@@ -1951,13 +2686,13 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             padding: const EdgeInsets.fromLTRB(28, 18, 28, 0),
             child: FilledButton.icon(
               onPressed: _detail == null ? null : _playMain,
-              icon: const Icon(Icons.play_arrow, size: 27),
+              icon: const Icon(Icons.play_arrow, size: 22),
               label: Text(hasResume ? '继续播放' : '播放',
                   style: const TextStyle(fontSize: 17)),
               style: FilledButton.styleFrom(
-                minimumSize: const Size.fromHeight(54),
+                minimumSize: const Size.fromHeight(48),
                 shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(28)),
+                    borderRadius: BorderRadius.circular(24)),
               ),
             ),
           ),
