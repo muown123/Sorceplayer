@@ -178,8 +178,8 @@ class _SwipeBackTransitionsBuilder extends PageTransitionsBuilder {
   };
 
   @override
-  Widget buildTransitions(
-    PageRoute<dynamic> route,
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
     BuildContext context,
     Animation<double> animation,
     Animation<double> secondaryAnimation,
