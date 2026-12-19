@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 本地导入源文件引用：只存相对 Documents 的路径
 /// （imported_files/文件名、media_sources/<kind>/文件名、
@@ -212,19 +214,93 @@ class LocalFiles {
         : base;
   }
 
-  /// 取文件，不存在抛明确提示（不抛 PathNotFound 原文）。
+  // ---------- 内嵌副本（防 Documents 文件丢失） ----------
+  // 导入的文本源（尤其 .py）把源码全文再存一份到
+  // SharedPreferences（键 local_source_embedded_v1，已进备份
+  // 白名单）：换签/覆盖安装后条目还在、Documents 文件没了时
+  // 自动写回恢复；真删 App 全部数据则靠备份文件恢复。
+  static const embeddedKey = 'local_source_embedded_v1';
+  static const _embeddedExts = {'.py', '.js', '.json', '.txt', '.m3u', '.xml'};
+  static const _embeddedCap = 2 * 1024 * 1024;
+
+  static bool _embeddable(String ref, String text) {
+    final name = fileNameOf(ref).toLowerCase();
+    return _embeddedExts.any(name.endsWith) &&
+        text.length <= _embeddedCap &&
+        !hasEncName(ref);
+  }
+
+  /// 保存内嵌副本（导入时与每次成功读到本地源时调用）。
+  static Future<void> saveEmbedded(String ref, String text) async {
+    if (!_embeddable(ref, text)) return;
+    final rel = relativeOf(ref);
+    if (rel == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(embeddedKey);
+      final map = raw == null
+          ? <String, dynamic>{}
+          : (jsonDecode(raw) as Map).cast<String, dynamic>();
+      if (map[rel] == text) return;
+      map[rel] = text;
+      await prefs.setString(embeddedKey, jsonEncode(map));
+    } catch (_) {}
+  }
+
+  static Future<String?> _embeddedText(String ref) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(embeddedKey);
+      if (raw == null) return null;
+      final map = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      final rel = relativeOf(ref);
+      if (rel != null && map[rel] is String) return map[rel] as String;
+      // 按文件名兜底（旧条目路径形态不同）
+      final name = fileNameOf(ref);
+      for (final e in map.entries) {
+        if (fileNameOf(e.key) == name && e.value is String) {
+          return e.value as String;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// 文件丢了但有内嵌副本：写回原相对路径并返回文件。
+  static Future<File?> _restoreEmbedded(String ref) async {
+    final text = await _embeddedText(ref);
+    if (text == null) return null;
+    final rel = relativeOf(ref) ?? 'imported_files/${fileNameOf(ref)}';
+    try {
+      final docs = await docsPath();
+      final f = File('$docs/$rel');
+      await f.parent.create(recursive: true);
+      await f.writeAsString(text, flush: true);
+      return f;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 取文件，不存在先试内嵌副本恢复，仍无抛明确提示
+  /// （不抛 PathNotFound 原文）。
   static Future<File> requireFile(String ref) async {
     final path = await resolvePath(ref);
     final f = File(path);
     if (await f.exists()) return f;
+    final restored = await _restoreEmbedded(ref);
+    if (restored != null) return restored;
     throw LocalFileMissingException(missingMessage(ref));
   }
 
-  /// 读本地源文本：缺失/读失败都转明确提示。
+  /// 读本地源文本：缺失先内嵌恢复，仍无转明确提示；
+  /// 成功读到顺手存内嵌副本（旧导入文件也补上保险）。
   static Future<String> readText(String ref) async {
     final f = await requireFile(ref);
     try {
-      return await f.readAsString();
+      final text = await f.readAsString();
+      await saveEmbedded(ref, text);
+      return text;
     } on FileSystemException {
       throw LocalFileMissingException(missingMessage(ref));
     }

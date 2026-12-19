@@ -80,10 +80,13 @@ class JsBridge {
     } catch (_) {}
   }
 
+  String? _lastPersisted;
   void _persistStorage() {
     final key = storageKey;
     if (key == null) return;
     final encoded = jsonEncode(_storage);
+    if (encoded == _lastPersisted) return;
+    _lastPersisted = encoded;
     // storage 膨胀（章节缓存等）时不落盘，避免 prefs 塞爆。
     if (encoded.length > 512 * 1024) return;
     SharedPreferences.getInstance()
@@ -108,31 +111,66 @@ class JsBridge {
   // 隔离改靠 IIFE 作用域重跑源码实现，不再靠销毁 runtime。
   JavascriptRuntime? _keptRuntime;
 
+  // reuseRuntime 模式（HG/iDuanju/Rex）：runtime 跨 call 常驻，
+  // bootstrap+插件代码只 evaluate 一次。旧实现每次 call 都新建
+  // JSCore 上下文并重跑几十~几百 KB 插件源码，home→category→
+  // detail→play 每步都付一遍，是插件响应慢的固定开销。
+  // 模块级状态跨 call 保留（与单 call 内重放轮次间保留一致），
+  // __cacheList/__seq 每 call 前重置；出错即销毁，下次重建。
+  JavascriptRuntime? _reusedRuntime;
+  String? _reusedKey;
+
   Future<dynamic> call({
     required String bootstrap,
     required String pluginCode,
     required String method,
     required Map<String, dynamic> args,
     bool freshRuntimePerRound = false,
+    bool reuseRuntime = false,
     int maxRounds = _maxRounds,
     Duration timeout = const Duration(seconds: 90),
     PluginGuardContext? guard,
   }) {
-    final run = _withGuardTimeout(
-        _queue.then((_) async {
-          await _ensureStorageLoaded();
-          return _callInner(
-            bootstrap: bootstrap,
-            pluginCode: pluginCode,
-            method: method,
-            args: args,
-            freshRuntimePerRound: freshRuntimePerRound,
-            maxRounds: maxRounds,
-            guard: guard);
-        }),
-        timeout);
-    _queue = run.then((_) {}, onError: (_) {});
-    return run;
+    // 队列等的是内层真实执行而非超时包装：超时只让调用方先
+    // 拿到错误，内层未结束前下一 call 不得并发进同一 runtime
+    // （复用 runtime 时并发 evaluate 会互相踩状态）。
+    final inner = _queue.then((_) async {
+      await _ensureStorageLoaded();
+      try {
+        return await _callInner(
+          bootstrap: bootstrap,
+          pluginCode: pluginCode,
+          method: method,
+          args: args,
+          freshRuntimePerRound: freshRuntimePerRound,
+          reuseRuntime: reuseRuntime,
+          maxRounds: maxRounds,
+          guard: guard);
+      } catch (e) {
+        // 解密/会话失效（SWAG 播放 InvalidCipherTextException）：
+        // 多为持久化 storage 里的旧握手 session 被源站轮换，
+        // 或复用 runtime 里模块级旧会话。清 storage 重试一次，
+        // 插件重新握手；失败的 runtime 已在 _callInner 内销毁。
+        final msg = '$e';
+        final decryptFail = msg.contains('InvalidCipherText') ||
+            msg.contains('解密失败') ||
+            msg.contains('加密会话已失效');
+        if (!decryptFail || (!reuseRuntime && _storage.isEmpty)) rethrow;
+        _storage = {};
+        _persistStorage();
+        return _callInner(
+          bootstrap: bootstrap,
+          pluginCode: pluginCode,
+          method: method,
+          args: args,
+          freshRuntimePerRound: freshRuntimePerRound,
+          reuseRuntime: reuseRuntime,
+          maxRounds: maxRounds,
+          guard: guard);
+      }
+    });
+    _queue = inner.then((_) {}, onError: (_) {});
+    return _withGuardTimeout(inner, timeout);
   }
 
   /// 超时计时在等用户操作（新域名弹窗/真人验证页）时暂停：
@@ -173,6 +211,7 @@ class JsBridge {
     // 会跳过宿主调用导致序号错位；每轮在 IIFE 作用域里重跑插件
     // 源码可避免（runtime 本身复用，见 _keptRuntime）。
     bool freshRuntimePerRound = false,
+    bool reuseRuntime = false,
     int maxRounds = _maxRounds,
     PluginGuardContext? guard,
   }) async {
@@ -235,7 +274,11 @@ if (typeof globalThis.atob === 'undefined' || typeof globalThis.btoa === 'undefi
     return out;
   };
   globalThis.atob = function (s) {
-    s = String(s).replace(/[^A-Za-z0-9+/=]/g, '');
+    // 容错 base64url（-/_）与缺 padding：旧实现直接剔除 -_，
+    // 插件拿 atob 解密文/密钥时会静默损坏字节，GCM 校验必败。
+    s = String(s).replace(/-/g, '+').replace(/_/g, '/')
+      .replace(/[^A-Za-z0-9+/=]/g, '');
+    while (s.length % 4 !== 0) s += '=';
     var out = '';
     for (var i = 0; i < s.length; i += 4) {
       var a = __b64c.indexOf(s.charAt(i)), b = __b64c.indexOf(s.charAt(i + 1));
@@ -347,15 +390,38 @@ $pluginCode
 
     // 非 fresh 模式：只 evaluate 一次，cache 增量注入。
     // fresh 模式：常驻 runtime，每轮 IIFE 重跑（见 _keptRuntime）。
+    final reuseKey =
+        '${bootstrap.length}:${pluginCode.length}:${bootstrap.hashCode}:${pluginCode.hashCode}';
+    final canReuse = reuseRuntime && !freshRuntimePerRound;
+    final alreadyLoaded = canReuse &&
+        _reusedRuntime != null &&
+        _reusedKey == reuseKey;
+    if (canReuse && !alreadyLoaded && _reusedRuntime != null) {
+      try {
+        _reusedRuntime!.dispose();
+      } catch (_) {}
+      _reusedRuntime = null;
+      _reusedKey = null;
+    }
     final sharedRt = freshRuntimePerRound
         ? (_keptRuntime ??= getJavascriptRuntime())
-        : getJavascriptRuntime();
+        : canReuse
+            ? (_reusedRuntime ??= getJavascriptRuntime())
+            : getJavascriptRuntime();
+    var succeeded = false;
     try {
-      if (!freshRuntimePerRound) {
+      if (!freshRuntimePerRound && !alreadyLoaded) {
         final initRes = sharedRt.evaluate(initCode(const []));
         if (initRes.isError) {
           throw Exception('JS 插件加载失败: ${initRes.stringResult}');
         }
+        if (canReuse) _reusedKey = reuseKey;
+      }
+      if (alreadyLoaded) {
+        // 复用 runtime：清上一 call 的重放缓存/序号，storage 由
+        // invoke 脚本按本轮快照重置。
+        sharedRt.evaluate(
+            '__cacheList = []; __seq = 0; __pendingNeed = null;');
       }
 
       for (var round = 0; round < maxRounds; round++) {
@@ -375,7 +441,7 @@ $pluginCode
                 'globalThis.__readState = function () {'
                 ' return JSON.stringify({done: globalThis.__done,'
                 ' out: (globalThis.__out === undefined ? null : globalThis.__out),'
-                ' storage: __storage,'
+                ' storage: (globalThis.__done && !__pendingNeed && !(globalThis.__err && globalThis.__err.__need)) ? __storage : null,'
                 ' need: __pendingNeed || (globalThis.__err && globalThis.__err.__need) || null,'
                 ' error: (globalThis.__err && !globalThis.__err.__need && !__pendingNeed)'
                 ' ? String(globalThis.__err.message || globalThis.__err) : null}); };\n'
@@ -429,7 +495,7 @@ try {
           final payload = rt.evaluate(freshRuntimePerRound
               ? '__readState()'
               : 'JSON.stringify({done:__done, out:(__out===undefined?null:__out), '
-                  'storage:__storage, '
+                  'storage:(__done&&!__pendingNeed&&!(__err&&__err.__need))?__storage:null, '
                   'need:__pendingNeed||(__err&&__err.__need)||null, '
                   'error:(__err&&!__err.__need&&!__pendingNeed)?String(__err.message||__err):null})');
           if (payload.isError) {
@@ -449,7 +515,13 @@ try {
             try {
               value =
                   await _fulfill(need['kind'] as String, need['args'], guard);
-            } on Exception {
+            } on Exception catch (e) {
+              // pointycastle 裸英文异常中文化（界面不再出现
+              // Instance of 'InvalidCipherTextException'）。
+              if ('$e'.contains('InvalidCipherText')) {
+                throw Exception(
+                    '插件数据解密失败（密钥或校验不匹配，源站会话可能已过期）');
+              }
               rethrow;
             } catch (e) {
               // FormatException/TypeError 等裸异常统一转可读报错，
@@ -474,20 +546,34 @@ try {
           }
           if (data['error'] != null) throw Exception(data['error']);
           if (data['done'] != true) throw Exception('插件执行未完成');
-          _storage = Map<String, dynamic>.from(data['storage'] ?? {});
+          _storage = data['storage'] is Map
+              ? Map<String, dynamic>.from(data['storage'] as Map)
+              : snapshot;
           // storage 膨胀修剪：插件把整页 HTML 缓存进 storage 后，
           // 每轮快照 jsonEncode + payload 回传都跟着膨胀。单值
           // >64KB 的缓存项直接丢弃（下次重新抓），保进程。
           _storage.removeWhere(
               (_, v) => v is String && v.length > 64 * 1024);
           _persistStorage();
+          succeeded = true;
           return data['out'];
         }
       }
       throw Exception('插件宿主请求过多（>$maxRounds）');
     } finally {
       // fresh 模式 runtime 常驻复用，永不 dispose（见 _keptRuntime）。
-      if (!freshRuntimePerRound) {
+      // reuse 模式成功才保留；失败销毁防状态污染下一次 call。
+      if (canReuse) {
+        if (!succeeded) {
+          try {
+            sharedRt.dispose();
+          } catch (_) {}
+          if (identical(_reusedRuntime, sharedRt)) {
+            _reusedRuntime = null;
+            _reusedKey = null;
+          }
+        }
+      } else if (!freshRuntimePerRound) {
         try {
           sharedRt.dispose();
         } catch (_) {}
@@ -541,12 +627,12 @@ try {
                 n, (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0'))
             .join();
       case 'idjGunzip':
-        final raw = base64.decode((a as Map)['data'] as String);
+        final raw = _b64Tolerant((a as Map)['data']);
         return utf8.decode(GZipCodec().decode(raw), allowMalformed: true);
       case 'lxZlib':
         // LX utils.zlib.inflate/deflate：{op,data:base64} → base64
         // （zlib 格式，非 gzip/raw deflate）。
-        final raw = base64.decode((a as Map)['data'] as String);
+        final raw = _b64Tolerant((a as Map)['data']);
         final out = a['op'] == 'deflate'
             ? ZLibCodec().encode(raw)
             : ZLibCodec().decode(raw);
@@ -821,9 +907,34 @@ try {
     };
   }
 
+  /// 容错 base64：标准/url 字母表混用、缺 padding、含空白都认；
+  /// key/iv 这类定长字段解码长度不合规时再试 hex。
+  Uint8List _b64Tolerant(Object? v, {List<int>? expectLen}) {
+    var t = '${v ?? ''}'.trim().replaceAll(RegExp(r'\s'), '');
+    if (t.isEmpty) return Uint8List(0);
+    var s = t.replaceAll('-', '+').replaceAll('_', '/');
+    final rem = s.length % 4;
+    if (rem != 0 && rem != 1) s = s.padRight(s.length + (4 - rem), '=');
+    Uint8List? dec;
+    try {
+      dec = base64.decode(s);
+    } catch (_) {}
+    if (dec != null &&
+        (expectLen == null || expectLen.contains(dec.length))) {
+      return dec;
+    }
+    if (RegExp(r'^[0-9a-fA-F]+$').hasMatch(t) && t.length.isEven) {
+      final hex = Uint8List.fromList(List.generate(t.length ~/ 2,
+          (i) => int.parse(t.substring(i * 2, i * 2 + 2), radix: 16)));
+      if (expectLen == null || expectLen.contains(hex.length)) return hex;
+    }
+    if (dec != null) return dec;
+    throw Exception('插件数据编码不正确（不是有效的 base64）');
+  }
+
   /// iDuanju crypto.md5/sha*：入参 base64，返回 base64 摘要。
   String _idjHash(Map a) {
-    final bytes = base64.decode(a['data'] as String);
+    final bytes = _b64Tolerant(a['data']);
     final digest = switch (a['alg']) {
       'md5' => cr.md5.convert(bytes),
       'sha1' => cr.sha1.convert(bytes),
@@ -833,44 +944,143 @@ try {
     return base64.encode(digest.bytes);
   }
 
-  /// iDuanju crypto.aes：{op,mode:cbc|ecb|gcm,key/iv/aad/data 均
-  /// base64, padding:'none'} → base64。CBC/ECB 无填充逐块处理
-  /// （数据须 16 对齐，不齐时尾部零填充；LX 的 PKCS7 在 JS 侧
-  /// 补/剥）；GCM 密文含末尾 16B tag。
+  /// iDuanju crypto.aes：{op,mode:cbc|ecb|gcm|ctr|cfb|ofb,
+  /// key/iv/aad/data 均 base64, padding:'none'|'pkcs7'} → base64。
+  /// 兼容修复（SWAG 播放 InvalidCipherTextException）：key/iv/data
+  /// 容错 base64url/缺 padding/hex；mode 认 aes-256-gcm 类别名与
+  /// 大小写；padding:'pkcs7' 真正补/剥（旧实现忽略，插件若指望
+  /// 宿主剥填充会拿到带填充的明文）；GCM 解密试 aad 空/tag 前置
+  /// 变体，tagSize 字段认字节/比特。无 padding 约定不变：
+  /// CBC/ECB 逐块（LX/Venera 在 JS 侧补/剥 PKCS7）。
   String _idjAes(Map a) {
-    final encrypt = a['op'] == 'encrypt';
-    final key = base64.decode(a['key'] as String);
-    final data = base64.decode(a['data'] as String);
-    final iv = a['iv'] != null ? base64.decode(a['iv'] as String) : null;
-    if (a['mode'] == 'gcm') {
-      final cipher = pc.GCMBlockCipher(pc.AESEngine())
-        ..init(
-            encrypt,
-            pc.AEADParameters(pc.KeyParameter(key), 128,
-                iv ?? Uint8List(12),
-                a['aad'] != null
-                    ? base64.decode(a['aad'] as String)
-                    : Uint8List(0)));
-      return base64.encode(cipher.process(data));
+    final encrypt = '${a['op']}'.toLowerCase() == 'encrypt';
+    final key = _b64Tolerant(a['key'], expectLen: [16, 24, 32]);
+    final data = _b64Tolerant(a['data']);
+    final iv = a['iv'] != null ? _b64Tolerant(a['iv']) : null;
+    var mode = '${a['mode'] ?? 'cbc'}'.toLowerCase();
+    for (final m in ['gcm', 'cbc', 'ecb', 'ctr', 'cfb', 'ofb']) {
+      if (mode.contains(m)) {
+        mode = m;
+        break;
+      }
     }
-    final pc.BlockCipher cipher;
-    if (a['mode'] == 'ecb') {
-      cipher = pc.ECBBlockCipher(pc.AESEngine())
-        ..init(encrypt, pc.KeyParameter(key));
-    } else {
-      cipher = pc.CBCBlockCipher(pc.AESEngine())
-        ..init(
-            encrypt,
-            pc.ParametersWithIV(
-                pc.KeyParameter(key), iv ?? Uint8List(16)));
+    final padding = '${a['padding'] ?? 'none'}'.toLowerCase();
+    try {
+      if (mode == 'gcm') {
+        var tagBits = 128;
+        final ts = (a['tagSize'] as num?)?.toInt();
+        if (ts != null && ts > 0) tagBits = ts <= 16 ? ts * 8 : ts;
+        final aad =
+            a['aad'] != null ? _b64Tolerant(a['aad']) : Uint8List(0);
+        Uint8List run(Uint8List d, Uint8List ad) {
+          final cipher = pc.GCMBlockCipher(pc.AESEngine())
+            ..init(
+                encrypt,
+                pc.AEADParameters(pc.KeyParameter(key), tagBits,
+                    iv ?? Uint8List(12), ad));
+          return cipher.process(d);
+        }
+
+        if (encrypt) return base64.encode(run(data, aad));
+        final tagBytes = tagBits ~/ 8;
+        final variants = <(Uint8List, Uint8List)>[
+          (data, aad),
+          if (aad.isNotEmpty) (data, Uint8List(0)),
+          if (data.length > tagBytes)
+            (
+              Uint8List.fromList(
+                  [...data.sublist(tagBytes), ...data.sublist(0, tagBytes)]),
+              aad
+            ),
+        ];
+        Object? lastErr;
+        for (final (d, ad) in variants) {
+          try {
+            return base64.encode(run(d, ad));
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        throw Exception(
+            '插件数据解密失败（密钥或校验不匹配，源站会话可能已过期）：$lastErr');
+      }
+      if (mode == 'ctr' || mode == 'cfb' || mode == 'ofb') {
+        return base64.encode(
+            _aesStream(mode, encrypt, key, iv ?? Uint8List(16), data));
+      }
+      final usePkcs7 = padding.contains('pkcs');
+      if (usePkcs7) {
+        final pc.BlockCipher base = mode == 'ecb'
+            ? pc.ECBBlockCipher(pc.AESEngine())
+            : pc.CBCBlockCipher(pc.AESEngine());
+        final cipher =
+            pc.PaddedBlockCipherImpl(pc.PKCS7Padding(), base)
+              ..init(
+                  encrypt,
+                  pc.PaddedBlockCipherParameters(
+                      mode == 'ecb'
+                          ? pc.KeyParameter(key)
+                          : pc.ParametersWithIV(
+                              pc.KeyParameter(key), iv ?? Uint8List(16)),
+                      null));
+        return base64.encode(cipher.process(data));
+      }
+      final pc.BlockCipher cipher;
+      if (mode == 'ecb') {
+        cipher = pc.ECBBlockCipher(pc.AESEngine())
+          ..init(encrypt, pc.KeyParameter(key));
+      } else {
+        cipher = pc.CBCBlockCipher(pc.AESEngine())
+          ..init(
+              encrypt,
+              pc.ParametersWithIV(
+                  pc.KeyParameter(key), iv ?? Uint8List(16)));
+      }
+      final padded = Uint8List(((data.length + 15) ~/ 16) * 16)
+        ..setAll(0, data);
+      final out = Uint8List(padded.length);
+      for (var i = 0; i < padded.length; i += 16) {
+        cipher.processBlock(padded, i, out, i);
+      }
+      return base64.encode(out);
+    } on Exception {
+      rethrow;
+    } catch (e) {
+      throw Exception('插件数据${encrypt ? '加密' : '解密'}失败：$e');
     }
-    final padded = Uint8List(((data.length + 15) ~/ 16) * 16)
-      ..setAll(0, data);
-    final out = Uint8List(padded.length);
-    for (var i = 0; i < padded.length; i += 16) {
-      cipher.processBlock(padded, i, out, i);
+  }
+
+  /// CTR/CFB128/OFB 手工实现（只用 AESEngine 单块加密，
+  /// 不依赖 pointycastle 流模式类名，防编译差异）。
+  Uint8List _aesStream(
+      String mode, bool encrypt, Uint8List key, Uint8List iv, Uint8List data) {
+    final engine = pc.AESEngine()..init(true, pc.KeyParameter(key));
+    final out = Uint8List(data.length);
+    var state = Uint8List(16)
+      ..setRange(0, iv.length.clamp(0, 16), iv);
+    final ks = Uint8List(16);
+    for (var off = 0; off < data.length; off += 16) {
+      engine.processBlock(state, 0, ks, 0);
+      final n = (data.length - off).clamp(0, 16);
+      for (var i = 0; i < n; i++) {
+        out[off + i] = data[off + i] ^ ks[i];
+      }
+      if (mode == 'ctr') {
+        for (var i = 15; i >= 0; i--) {
+          state[i] = (state[i] + 1) & 0xff;
+          if (state[i] != 0) break;
+        }
+      } else if (mode == 'ofb') {
+        state = Uint8List.fromList(ks);
+      } else {
+        // CFB128：下一块状态 = 本块密文（加密取输出，解密取输入）
+        final src = encrypt ? out : data;
+        if (n == 16) {
+          state = Uint8List.fromList(src.sublist(off, off + 16));
+        }
+      }
     }
-    return base64.encode(out);
+    return out;
   }
 
   /// iDuanju crypto.rsa：{op:'encrypt',publicKeyPem,data:base64} →
@@ -884,7 +1094,7 @@ try {
         .replaceAll(RegExp(r'\s'), '');
     final der = base64.decode(b64);
     final key = _parseRsaPublicKey(der);
-    final data = base64.decode(a['data'] as String);
+    final data = _b64Tolerant(a['data']);
     final cipher = pc.PKCS1Encoding(pc.RSAEngine())
       ..init(true, pc.PublicKeyParameter<pc.RSAPublicKey>(key));
     return base64.encode(cipher.process(data));

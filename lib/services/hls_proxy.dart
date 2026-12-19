@@ -5,7 +5,9 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
-/// HLS 前置广告去除：本地代理 + playlist 改写。
+import 'ad_block.dart';
+
+/// HLS 广告去除（前贴/中插/后贴）：本地代理 + playlist 改写。
 ///
 /// 检测规则（保守，宁可不删不可误删正片）：
 /// playlist 开头（累计 ≤90 秒）出现 #EXT-X-DISCONTINUITY 分隔的
@@ -26,7 +28,11 @@ class _Seg {
   final String uri;
   final double duration;
   final bool discontinuityBefore;
-  _Seg(this.tags, this.uri, this.duration, this.discontinuityBefore);
+
+  /// 处于 #EXT-X-CUE-OUT / SCTE35 广告区间内。
+  final bool cueAd;
+  _Seg(this.tags, this.uri, this.duration, this.discontinuityBefore,
+      [this.cueAd = false]);
 }
 
 String _abs(String base, String uri) {
@@ -86,12 +92,13 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
   var pendingTags = <String>[];
   var pendingDur = 0.0;
   var pendingDisc = false;
+  var inCueAd = false;
   var seenSeg = false;
   for (final raw in lines) {
     final line = raw.trim();
     if (line.isEmpty) continue;
     if (!line.startsWith('#')) {
-      segs.add(_Seg(pendingTags, _abs(baseUrl, line), pendingDur, pendingDisc));
+      segs.add(_Seg(pendingTags, _abs(baseUrl, line), pendingDur, pendingDisc, inCueAd));
       pendingTags = [];
       pendingDur = 0;
       pendingDisc = false;
@@ -117,52 +124,117 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
           double.tryParse(line.substring(8).split(',').first) ?? 0;
     }
     if (line == '#EXT-X-DISCONTINUITY') pendingDisc = true;
+    // SCTE35 / CUE 广告区间标记（直播/插件源常见）
+    if (line.startsWith('#EXT-X-CUE-OUT') ||
+        line.startsWith('#EXT-X-SCTE35-OUT') ||
+        (line.startsWith('#EXT-X-DATERANGE') &&
+            (line.contains('CLASS="com.apple.hls.interstitial"') ||
+                line.toLowerCase().contains('scte35') ||
+                line.toLowerCase().contains('"ad')))) {
+      inCueAd = true;
+    }
+    if (line.startsWith('#EXT-X-CUE-IN') ||
+        line.startsWith('#EXT-X-SCTE35-IN')) {
+      inCueAd = false;
+    }
     pendingTags.add(line);
   }
   if (segs.isEmpty) return HlsStripResult(playlist, 0, 0);
 
-  // 按 discontinuity 分组，逐组判断开头广告段
-  var start = 0;
+  // 按 discontinuity 分组，逐组判断广告段（前贴/中插/后贴）。
+  // 主体组 = 时长最长的一组，永不删；其余组满足时长上限 +
+  // 广告信号（广告域名/广告路径/CUE 标记，或与主体 host/路径不同）
+  // 才删。中插要求更严（强信号或 ≤60 秒），防 CDN 切换误杀正片。
+  final groups = <(int, int)>[]; // [start, end)
+  var gStart = 0;
+  for (var i = 1; i <= segs.length; i++) {
+    if (i == segs.length || segs[i].discontinuityBefore) {
+      groups.add((gStart, i));
+      gStart = i;
+    }
+  }
+  double groupDur((int, int) g) =>
+      segs.sublist(g.$1, g.$2).fold(0.0, (a, x) => a + x.duration);
+  final totalDur = segs.fold(0.0, (a, x) => a + x.duration);
+  var mainGroup = groups.first;
+  for (final g in groups) {
+    if (groupDur(g) > groupDur(mainGroup)) mainGroup = g;
+  }
+  final mainSegs = segs.sublist(mainGroup.$1, mainGroup.$2);
+  final mainHosts = mainSegs.map((x) => _hostOf(x.uri)).toSet();
+  final mainHeads = mainSegs.map((x) => _pathHead(x.uri)).toSet();
+
+  final removedIdx = <int>{};
   var strippedSec = 0.0;
-  while (true) {
-    // 找下一组起点（第一个 discontinuityBefore 的段，跳过 start 本身）
-    var next = -1;
-    for (var i = start + 1; i < segs.length; i++) {
-      if (segs[i].discontinuityBefore) {
-        next = i;
-        break;
+  if (AdBlock.enabled && totalDur > 0) {
+    for (final g in groups) {
+      if (g == mainGroup) continue;
+      final dur = groupDur(g);
+      if (dur <= 0 || dur > 120) continue;
+      final gSegs = segs.sublist(g.$1, g.$2);
+      final adUrlCount = gSegs.where((x) => AdBlock.isAdUrl(x.uri)).length;
+      final adPathCount =
+          gSegs.where((x) => AdBlock.urlPathLooksAd(x.uri)).length;
+      final cueCount = gSegs.where((x) => x.cueAd).length;
+      final strong = adUrlCount * 2 >= gSegs.length ||
+          cueCount * 2 >= gSegs.length ||
+          adPathCount * 2 >= gSegs.length;
+      final gHosts = gSegs.map((x) => _hostOf(x.uri)).toSet();
+      final gHeads = gSegs.map((x) => _pathHead(x.uri)).toSet();
+      final hostDiff = gHosts.intersection(mainHosts).isEmpty;
+      final pathDiff = gHeads.intersection(mainHeads).isEmpty &&
+          gHeads.every((h) => h.isNotEmpty) &&
+          mainHeads.every((h) => h.isNotEmpty);
+      final isPre = g.$2 <= mainGroup.$1;
+      final isPost = g.$1 >= mainGroup.$2;
+      final bool isAd;
+      if (strong) {
+        isAd = true;
+      } else if (isPre) {
+        // 前贴沿用旧规则：累计 ≤90 秒 + host/路径不同
+        isAd = (hostDiff || pathDiff) && strippedSec + dur <= 90;
+      } else if (isPost) {
+        isAd = hostDiff || pathDiff;
+      } else {
+        // 中插：仅 host 不同且 ≤60 秒才删，防正片 CDN 切换误杀
+        isAd = hostDiff && dur <= 60;
+      }
+      if (!isAd) continue;
+      // 总量护栏：删掉的不超过全片 35%，保留主体完整
+      if (strippedSec + dur > totalDur * 0.35) continue;
+      strippedSec += dur;
+      for (var i = g.$1; i < g.$2; i++) {
+        removedIdx.add(i);
       }
     }
-    if (next < 0) break;
-    final group = segs.sublist(start, next);
-    final rest = segs.sublist(next);
-    final groupDur = group.fold(0.0, (a, s) => a + s.duration);
-    if (strippedSec + groupDur > 90 || groupDur <= 0) break;
-    final groupHosts = group.map((s) => _hostOf(s.uri)).toSet();
-    final restHosts = rest.map((s) => _hostOf(s.uri)).toSet();
-    final hostDiff = groupHosts.intersection(restHosts).isEmpty;
-    final groupHeads = group.map((s) => _pathHead(s.uri)).toSet();
-    final restHeads = rest.map((s) => _pathHead(s.uri)).toSet();
-    final pathDiff = groupHeads.intersection(restHeads).isEmpty &&
-        groupHeads.every((h) => h.isNotEmpty) &&
-        restHeads.every((h) => h.isNotEmpty);
-    if (!hostDiff && !pathDiff) break;
-    // 广告段确认，删除整组，继续看下一组
-    strippedSec += groupDur;
-    start = next;
-  }
-
-  final kept = segs.sublist(start);
-  final removed = start;
-
-  // 生效中的 KEY/MAP：被删段里最后出现的，若保留段首段没自带要补回
-  String? lastKey, lastMap;
-  for (var i = 0; i < start; i++) {
-    for (final t in segs[i].tags) {
-      if (t.startsWith('#EXT-X-KEY')) lastKey = t;
-      if (t.startsWith('#EXT-X-MAP')) lastMap = t;
+    // 无 discontinuity 分组时，单独命中广告域名的分片（占比小才删）
+    if (groups.length == 1) {
+      final adSegs = [
+        for (var i = 0; i < segs.length; i++)
+          if (AdBlock.isAdUrl(segs[i].uri) || segs[i].cueAd) i
+      ];
+      final adDur =
+          adSegs.fold(0.0, (a, i) => a + segs[i].duration);
+      if (adSegs.isNotEmpty &&
+          adDur > 0 &&
+          adDur <= totalDur * 0.2 &&
+          adSegs.length < segs.length) {
+        strippedSec += adDur;
+        removedIdx.addAll(adSegs);
+      }
     }
   }
+  // 护栏：删完至少保留主体组；异常时全保留（直连兜底）
+  if (removedIdx.length >= segs.length) {
+    removedIdx.clear();
+    strippedSec = 0;
+  }
+  final keptIdx = [
+    for (var i = 0; i < segs.length; i++)
+      if (!removedIdx.contains(i)) i
+  ];
+  final removedBeforeFirst =
+      keptIdx.isEmpty ? 0 : keptIdx.first; // 首保留段前的删除数
 
   String rewriteTagUri(String tag) => tag.replaceAllMapped(
         RegExp(r'URI="([^"]+)"'),
@@ -172,31 +244,52 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
   final out = <String>[];
   for (final h in header) {
     if (h.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE')) {
-      if (removed == 0) out.add(h);
+      if (removedBeforeFirst == 0) out.add(h);
       continue; // 删了段就去掉，避免序号错位
     }
-    if (h.startsWith('#EXT-X-MEDIA-SEQUENCE') && removed > 0) {
+    if (h.startsWith('#EXT-X-MEDIA-SEQUENCE') && removedBeforeFirst > 0) {
       final n = int.tryParse(h.split(':').last.trim()) ?? 0;
-      out.add('#EXT-X-MEDIA-SEQUENCE:${n + removed}');
+      out.add('#EXT-X-MEDIA-SEQUENCE:${n + removedBeforeFirst}');
       continue;
     }
     out.add(h);
   }
-  for (var i = 0; i < kept.length; i++) {
-    final seg = kept[i];
+  String? emittedKey, emittedMap;
+  for (var k = 0; k < keptIdx.length; k++) {
+    final idx = keptIdx[k];
+    final seg = segs[idx];
     var tags = seg.tags;
-    if (i == 0 && removed > 0) {
-      // 首段的 discontinuity 标签去掉，补生效 KEY/MAP
-      tags = tags.where((t) => t != '#EXT-X-DISCONTINUITY').toList();
-      final hasKey = tags.any((t) => t.startsWith('#EXT-X-KEY'));
-      final hasMap = tags.any((t) => t.startsWith('#EXT-X-MAP'));
-      tags = [
-        if (!hasKey && lastKey != null) lastKey,
-        if (!hasMap && lastMap != null) lastMap,
-        ...tags,
-      ];
+    // 本段前被删区间里最后生效的 KEY/MAP，保留段没自带时补回
+    String? gapKey, gapMap;
+    final prevKept = k == 0 ? -1 : keptIdx[k - 1];
+    for (var i = prevKept + 1; i < idx; i++) {
+      for (final t in segs[i].tags) {
+        if (t.startsWith('#EXT-X-KEY')) gapKey = t;
+        if (t.startsWith('#EXT-X-MAP')) gapMap = t;
+      }
     }
+    final hasGap = idx > prevKept + 1;
+    if (k == 0 && removedBeforeFirst > 0) {
+      tags = tags.where((t) => t != '#EXT-X-DISCONTINUITY').toList();
+    } else if (hasGap &&
+        !tags.any((t) => t == '#EXT-X-DISCONTINUITY')) {
+      // 中插删段后补 discontinuity，告知播放器时间戳跳变
+      tags = ['#EXT-X-DISCONTINUITY', ...tags];
+    }
+    final hasKey = tags.any((t) => t.startsWith('#EXT-X-KEY'));
+    final hasMap = tags.any((t) => t.startsWith('#EXT-X-MAP'));
+    tags = [
+      if (!hasKey && gapKey != null && gapKey != emittedKey) gapKey,
+      if (!hasMap && gapMap != null && gapMap != emittedMap) gapMap,
+      ...tags,
+    ];
     for (final t in tags) {
+      if (t.startsWith('#EXT-X-KEY')) emittedKey = t;
+      if (t.startsWith('#EXT-X-MAP')) emittedMap = t;
+      // CUE/SCTE 标记随广告段一并去掉，保留段上的也不留
+      if (t.startsWith('#EXT-X-CUE') || t.startsWith('#EXT-X-SCTE35')) {
+        continue;
+      }
       out.add(
           (t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP'))
               ? rewriteTagUri(t)
@@ -205,7 +298,7 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
     out.add(seg.uri);
   }
   out.addAll(footer);
-  return HlsStripResult(out.join('\n'), strippedSec, removed);
+  return HlsStripResult(out.join('\n'), strippedSec, removedIdx.length);
 }
 
 /// 本地 HLS 代理：prepare() 预拉 playlist 去广告并缓存，
@@ -226,10 +319,62 @@ class HlsProxy {
   static final _segCache = <String, Uint8List>{};
   static int _segCacheBytes = 0;
   static const _segCacheCap = 96 * 1024 * 1024;
-  static final _segInflight = <String>{};
 
   /// 每份清单的分片顺序，用于预取下一分片。
   static final _playlistSegs = <String, List<String>>{};
+
+  /// 每份清单各分片时长（秒）+ 拉取 headers + 最近活跃清单：
+  /// 拖进度预览时按目标时间预取目标分片，松手 seek 不干等下载。
+  static final _playlistSegDurs = <String, List<double>>{};
+  static final _playlistHeaders = <String, Map<String, String>>{};
+  static String? _lastPlaylistKey;
+
+  /// 分片下载在途去重：预取与播放器正式请求同一分片时共用
+  /// 一份下载，不重复拉（旧实现 seek 时同分片下两遍抢带宽）。
+  static final _segFutures = <String, Future<Uint8List>>{};
+
+  static void _registerPlaylist(String key, List<String> segs,
+      List<double> durs, Map<String, String> headers) {
+    if (segs.isEmpty) return;
+    _playlistSegs[key] = segs;
+    _playlistSegDurs[key] = durs;
+    _playlistHeaders[key] = headers;
+    _lastPlaylistKey = key;
+    while (_playlistSegs.length > 8) {
+      final k = _playlistSegs.keys.first;
+      if (k == key) break;
+      _playlistSegs.remove(k);
+      _playlistSegDurs.remove(k);
+      _playlistHeaders.remove(k);
+    }
+  }
+
+  /// 按目标播放时间（秒）预取所在分片 + 下一片。播放页拖动
+  /// 预览时节流调用；清单未知/分片已缓存时无动作。HLS 分片
+  /// 本身关键帧对齐，预取命中后 seek 落点即有数据可解码。
+  static void prefetchAtTime(double seconds) {
+    final key = _lastPlaylistKey;
+    if (key == null || seconds < 0) return;
+    final segs = _playlistSegs[key];
+    final durs = _playlistSegDurs[key];
+    final headers = _playlistHeaders[key];
+    if (segs == null || durs == null || headers == null) return;
+    var acc = 0.0;
+    var idx = segs.length - 1;
+    for (var i = 0; i < segs.length; i++) {
+      final d = i < durs.length ? durs[i] : 0.0;
+      if (seconds < acc + d || i == segs.length - 1) {
+        idx = i;
+        break;
+      }
+      acc += d;
+    }
+    for (var j = idx; j <= idx + 1 && j < segs.length; j++) {
+      final u = segs[j];
+      if (_segCache.containsKey(u) || _segFutures.containsKey(u)) continue;
+      unawaited(_fetchSeg(u, headers).catchError((_) => Uint8List(0)));
+    }
+  }
 
   // 网速实测：经本地代理下载的真实字节（清单/分片/直链转发），
   // 播放页左上角显示。直连源站时代理无字节，播放页改用缓冲估算。
@@ -322,13 +467,79 @@ class HlsProxy {
   }
 
   static String _wrap(String url, Map<String, String> headers,
-      {bool meter = true}) {
+      {bool meter = true, bool passthrough = false}) {
     final q = Uri(queryParameters: {
       'u': url,
       if (headers.isNotEmpty) 'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
       'meter': meter ? '1' : '0',
+      if (passthrough) 'mode': 'pass',
     }).query;
     return 'http://127.0.0.1:$_port/hls?$q';
+  }
+
+  /// Emby/Jellyfin 转码 HLS 计量透传：清单/分片全经本地代理
+  /// （分片字节计入网速实测），不做去广告、不缓存清单
+  /// （转码清单会增长，每次现拉）。分片由代理普通 GET 拉取，
+  /// 不带 Range——Emby 分片端点对 Range 回 400。
+  static Future<String> wrapMeteredHls(
+      String url, Map<String, String> headers) async {
+    await _ensureStarted();
+    return _wrap(url, headers, meter: true, passthrough: true);
+  }
+
+  static Future<String> _fetchPassthrough(
+      String url, Map<String, String> headers,
+      {bool meter = true}) async {
+    final resp = await _client
+        .get(Uri.parse(url), headers: headers)
+        .timeout(const Duration(seconds: 20));
+    if (resp.statusCode != 200) {
+      throw Exception('playlist ${resp.statusCode}');
+    }
+    if (meter) _recordBytes(resp.bodyBytes.length);
+    final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
+    if (!body.contains('#EXTM3U')) throw Exception('不是 m3u8');
+    if (body.contains('#EXT-X-STREAM-INF')) _parseStreamInfo(body, url);
+    String rewrite(String uri) {
+      final abs = _abs(url, uri.trim());
+      final path = Uri.tryParse(abs)?.path.toLowerCase() ?? '';
+      return path.endsWith('.m3u8')
+          ? _wrap(abs, headers, meter: meter, passthrough: true)
+          : _wrapSeg(abs, headers, meter: meter);
+    }
+
+    // 登记分片顺序+时长（Emby 转码清单此前不登记：无预取、
+    // seek 目标分片只能现下）。master 清单无分片行不登记。
+    final segUrls = <String>[];
+    final segDurs = <double>[];
+    var pendingDur = 0.0;
+    for (final raw in body.split('\n')) {
+      final t = raw.trim();
+      if (t.startsWith('#EXTINF')) {
+        pendingDur = double.tryParse(t.substring(8).split(',').first) ?? 0;
+      } else if (t.isNotEmpty && !t.startsWith('#')) {
+        final abs = _abs(url, t);
+        if (!(Uri.tryParse(abs)?.path.toLowerCase().endsWith('.m3u8') ??
+            false)) {
+          segUrls.add(abs);
+          segDurs.add(pendingDur);
+        }
+        pendingDur = 0;
+      }
+    }
+    _registerPlaylist(_cacheKey(url, meter), segUrls, segDurs, headers);
+
+    return body.split('\n').map((line) {
+      final t = line.trim();
+      if (t.isEmpty) return line;
+      if (t.startsWith('#')) {
+        // #EXT-X-MAP / #EXT-X-KEY 的 URI="..." 同样改写，
+        // 否则 init 段/密钥直连源站且不计量、可能缺鉴权头。
+        return line.replaceAllMapped(
+            RegExp(r'URI="([^"]+)"'), (m) => 'URI="${rewrite(m.group(1)!)}"');
+      }
+      return rewrite(t);
+    }).join('\n');
   }
 
   static String _wrapMedia(String url, Map<String, String> headers,
@@ -412,6 +623,10 @@ class HlsProxy {
       })> prepare(String url, Map<String, String> headers) async {
     const empty = <(String, String)>[];
     if (!isHls(url)) return (url: url, strippedSeconds: 0.0, qualities: empty);
+    // 广告屏蔽关也不删段（strip 内按开关判断），但仍要拉
+    // master 选最高画质 variant，不能把 master 交给播放器
+    // ABR 从低档起播。拉取失败下方 catch 回退原地址。
+    await AdBlock.load();
     final now = DateTime.now().millisecondsSinceEpoch;
     final hit = _prepareCache[url];
     if (hit != null && hit.expiryMs > now) return hit.result;
@@ -421,29 +636,34 @@ class HlsProxy {
       var stripped = result.strippedSeconds;
       var probeFailed = false;
       var qualities = empty;
+      String? topVariant;
       if (result.text.contains('#EXT-X-STREAM-INF')) {
         qualities = _parseQualities(result.text);
-        if (stripped == 0) {
-          // master：探最高码率 variant 判断是否有广告段（只为提示文案）
-          final variant = _topVariant(result.text);
-          if (variant != null) {
-            try {
-              final sub = await _fetchAndStrip(variant, headers);
-              stripped = sub.strippedSeconds;
-            } catch (_) {
-              // 探测失败不等于没广告：结果不进缓存，播放时重试探测，
-              // 免得详情页预解析一次超时就 2 分钟内直连播广告
-              probeFailed = true;
-            }
+        // 优先最高画质：直接播最高档 variant，不把 master 交给
+        // AVPlayer/ExoPlayer ABR（常从低档起播、慢网长期低清）；
+        // 用户可在播放页画质菜单自行切低档保进度。
+        topVariant = qualities.isNotEmpty ? qualities.first.$2 : _topVariant(result.text);
+        if (topVariant != null) {
+          try {
+            final sub = await _fetchAndStrip(topVariant, headers);
+            stripped = sub.strippedSeconds;
+          } catch (_) {
+            // 最高档清单拉不到：回退 master 让播放器 ABR 选能播的，
+            // 结果不进缓存，下次重试选最高档。
+            probeFailed = true;
+            topVariant = null;
+            stripped = 0;
           }
         }
       }
-      // 没去掉广告就不走代理：直连原地址（Build #22 回归修复，
-      // AVPlayer 连 127.0.0.1 本地代理会被 ATS 拦，绝大多数源
-      // 本来就没有前置广告段，没必要冒这个险）。
+      // 没去掉广告就不走代理：直连（最高档 variant 或原地址）
+      // （Build #22 回归修复，AVPlayer 连 127.0.0.1 本地代理
+      // 会被 ATS 拦，没必要冒这个险）；去掉广告才经代理播
+      // 改写后的最高档 variant 清单。
+      final playTarget = topVariant ?? url;
       final out = stripped <= 0
-          ? (url: url, strippedSeconds: 0.0, qualities: qualities)
-          : (url: _wrap(url, headers), strippedSeconds: stripped, qualities: qualities);
+          ? (url: playTarget, strippedSeconds: 0.0, qualities: qualities)
+          : (url: _wrap(playTarget, headers), strippedSeconds: stripped, qualities: qualities);
       if (!probeFailed) {
         if (_prepareCache.length >= 20) {
           _prepareCache.remove(_prepareCache.keys.first);
@@ -457,29 +677,56 @@ class HlsProxy {
   }
 
   /// 从已改写的 master 文本解析档位（variant 行是代理地址，解 u 参数）。
+  /// 按兼容性+码率+分辨率降序（最高画质在首位）：AV1/VP9 在
+  /// 多数 iOS 设备解不了，排到 H264/HEVC 之后，免得选了最高
+  /// 码率却黑屏。同名档位（两个 1080p）带码率区分。
   static List<(String, String)> _parseQualities(String masterText) {
     final lines = masterText.split('\n');
-    final result = <(String, String)>[];
+    final rows = <({String label, String url, int bw, int height, int penalty})>[];
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i].trim();
       if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
-      final res = RegExp(r'RESOLUTION=\d+x(\d+)').firstMatch(line);
-      final bw = RegExp(r'BANDWIDTH=(\d+)').firstMatch(line);
-      final label = res != null
-          ? '${res.group(1)}p'
-          : bw != null
-              ? '${(int.parse(bw.group(1)!) / 1000000).toStringAsFixed(1)}Mbps'
-              : '档位${result.length + 1}';
+      final res = RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
+      final bw = int.tryParse(
+              RegExp(r'BANDWIDTH=(\d+)').firstMatch(line)?.group(1) ?? '') ??
+          0;
+      final height = int.tryParse(res?.group(2) ?? '') ?? 0;
+      final codecs =
+          (RegExp(r'CODECS="([^"]+)"').firstMatch(line)?.group(1) ?? '')
+              .toLowerCase();
+      final penalty =
+          (codecs.contains('av01') || codecs.contains('vp09') || codecs.contains('vp9'))
+              ? 1
+              : 0;
+      final label = height > 0
+          ? '${height}p'
+          : bw > 0
+              ? '${(bw / 1000000).toStringAsFixed(1)}Mbps'
+              : '档位${rows.length + 1}';
       for (var j = i + 1; j < lines.length; j++) {
         final sub = lines[j].trim();
         if (sub.isEmpty || sub.startsWith('#')) continue;
         final u = Uri.tryParse(sub)?.queryParameters['u'];
-        result.add((label, u ?? sub));
+        rows.add((label: label, url: u ?? sub, bw: bw, height: height, penalty: penalty));
         break;
       }
     }
-    if (result.length > 1) result.sort((a, b) => b.$1.compareTo(a.$1));
-    return result.length > 1 ? result : const [];
+    if (rows.length <= 1) return const [];
+    rows.sort((a, b) {
+      if (a.penalty != b.penalty) return a.penalty.compareTo(b.penalty);
+      if (a.bw != b.bw) return b.bw.compareTo(a.bw);
+      return b.height.compareTo(a.height);
+    });
+    final seen = <String>{};
+    return [
+      for (final r in rows)
+        (
+          seen.add(r.label) || r.bw <= 0
+              ? r.label
+              : '${r.label} ${(r.bw / 1000000).toStringAsFixed(1)}Mbps',
+          r.url
+        )
+    ];
   }
 
   static String? _topVariant(String masterText) {
@@ -532,13 +779,22 @@ class HlsProxy {
       // 去广告模式下分片也经代理：缓存 + 预取，seek 回看不重下。
       // BYTERANGE 分片同 URI 不同区间，包装会丢区间信息，保持直连。
       final segs = <String>[];
+      final segDurs = <double>[];
+      var pendingDur = 0.0;
       final rewritten = result.text.split('\n').map((line) {
         final t = line.trim();
+        if (t.startsWith('#EXTINF')) {
+          pendingDur =
+              double.tryParse(t.substring(8).split(',').first) ?? 0;
+          return line;
+        }
         if (t.isEmpty || t.startsWith('#')) return line;
         segs.add(t);
+        segDurs.add(pendingDur);
+        pendingDur = 0;
         return _wrapSeg(t, headers, meter: meter);
       }).join('\n');
-      _playlistSegs[_cacheKey(url, meter)] = segs;
+      _registerPlaylist(_cacheKey(url, meter), segs, segDurs, headers);
       result = HlsStripResult(rewritten, result.strippedSeconds, result.removedSegments);
     }
     if (_cache.length >= 50) _cache.remove(_cache.keys.first);
@@ -564,6 +820,14 @@ class HlsProxy {
             .map((k, v) => MapEntry('$k', '$v'));
       }
       final meter = req.uri.queryParameters['meter'] != '0';
+      if (req.uri.queryParameters['mode'] == 'pass') {
+        final text = await _fetchPassthrough(u, headers, meter: meter);
+        req.response.headers.contentType =
+            ContentType('application', 'vnd.apple.mpegurl');
+        req.response.write(text);
+        await req.response.close();
+        return;
+      }
       var cached = _cache[_cacheKey(u, meter)];
       if (cached == null) {
         await _fetchAndStrip(u, headers, meter: meter);
@@ -579,31 +843,50 @@ class HlsProxy {
     await req.response.close();
   }
 
+  static void _storeSegCache(String url, Uint8List bytes) {
+    if (bytes.isEmpty || bytes.length > _segCacheCap) return;
+    final old = _segCache.remove(url);
+    if (old != null) _segCacheBytes -= old.length;
+    while (_segCacheBytes + bytes.length > _segCacheCap &&
+        _segCache.isNotEmpty) {
+      final k = _segCache.keys.first;
+      _segCacheBytes -= _segCache.remove(k)!.length;
+    }
+    _segCache[url] = bytes;
+    _segCacheBytes += bytes.length;
+  }
+
   static Future<Uint8List> _fetchSeg(String url, Map<String, String> headers,
-      {bool meter = true}) async {
+      {bool meter = true}) {
     final hit = _segCache.remove(url);
     if (hit != null) {
       _segCache[url] = hit; // LRU 触摸
-      return hit;
+      return Future.value(hit);
     }
-    final resp = await _client
-        .get(Uri.parse(url), headers: headers)
-        .timeout(const Duration(seconds: 20));
-    if (resp.statusCode != 200) throw Exception('seg ${resp.statusCode}');
-    final bytes = resp.bodyBytes;
-    // 预取也是真实下载，计入网速；PiP 的 meter=0 分片不计，
-    // 避免第二路下载污染主网速（缓存命中本就不重复下载）。
-    if (meter) _recordBytes(bytes.length);
-    if (bytes.length <= _segCacheCap) {
-      while (_segCacheBytes + bytes.length > _segCacheCap &&
-          _segCache.isNotEmpty) {
-        final k = _segCache.keys.first;
-        _segCacheBytes -= _segCache.remove(k)!.length;
-      }
-      _segCache[url] = bytes;
-      _segCacheBytes += bytes.length;
-    }
-    return bytes;
+    // 在途去重：预取/流式转发正在下同一分片时共用，不重复拉
+    final inflight = _segFutures[url];
+    if (inflight != null) return inflight;
+    final future = () async {
+      // 转码分片现生成可能等数十秒（云盘拉取+ffmpeg），
+      // 20 秒超时会把慢但能播的分片判死，给 45 秒。
+      final resp = await _client
+          .get(Uri.parse(url), headers: headers)
+          .timeout(const Duration(seconds: 45));
+      if (resp.statusCode != 200) throw Exception('seg ${resp.statusCode}');
+      final bytes = resp.bodyBytes;
+      // 预取也是真实下载，计入网速；PiP 的 meter=0 分片不计，
+      // 避免第二路下载污染主网速（缓存命中本就不重复下载）。
+      if (meter) _recordBytes(bytes.length);
+      _storeSegCache(url, bytes);
+      return bytes;
+    }();
+    _segFutures[url] = future;
+    unawaited(future.then((_) {
+      if (identical(_segFutures[url], future)) _segFutures.remove(url);
+    }, onError: (_) {
+      if (identical(_segFutures[url], future)) _segFutures.remove(url);
+    }));
+    return future;
   }
 
   static void _prefetchSegs(String fromUrl, Map<String, String> headers,
@@ -613,10 +896,11 @@ class HlsProxy {
       if (i < 0) continue;
       for (var j = i + 1; j <= i + 2 && j < segs.length; j++) {
         final next = segs[j];
-        if (_segCache.containsKey(next) || !_segInflight.add(next)) continue;
-        _fetchSeg(next, headers, meter: meter)
-            .catchError((_) => Uint8List(0))
-            .whenComplete(() => _segInflight.remove(next));
+        if (_segCache.containsKey(next) || _segFutures.containsKey(next)) {
+          continue;
+        }
+        unawaited(
+            _fetchSeg(next, headers, meter: meter).catchError((_) => Uint8List(0)));
       }
       return;
     }
@@ -803,14 +1087,87 @@ class HlsProxy {
     }
     final meter = req.uri.queryParameters['meter'] != '0';
     try {
-      final bytes = await _fetchSeg(u, headers, meter: meter);
-      req.response.headers.contentType = ContentType('video', 'mp2t');
-      req.response.headers.contentLength = bytes.length;
-      req.response.add(bytes);
-      _prefetchSegs(u, headers, meter: meter);
+      // 缓存命中 / 已有在途下载（预取）：直接给整段
+      final cached = _segCache[u];
+      if (cached != null || _segFutures.containsKey(u)) {
+        final bytes = await _fetchSeg(u, headers, meter: meter);
+        req.response.headers.contentType = ContentType('video', 'mp2t');
+        req.response.headers.contentLength = bytes.length;
+        req.response.add(bytes);
+        await req.response.close();
+        _prefetchSegs(u, headers, meter: meter);
+        return;
+      }
+      // 流式转发：边下边发，播放器拿到首字节即可解码。
+      // 旧实现整段分片下完才回响应，seek 后要等满一片
+      // （转码/慢源一片数 MB）才出画面，是拖动卡顿主因。
+      // 同时 tee 一份进缓存，seek 回看命中；登记在途 future
+      // 让并发的预取/重复请求共用这一份下载。
+      final completer = Completer<Uint8List>();
+      _segFutures[u] = completer.future;
+      unawaited(completer.future.then((_) {
+        if (identical(_segFutures[u], completer.future)) {
+          _segFutures.remove(u);
+        }
+      }, onError: (_) {
+        if (identical(_segFutures[u], completer.future)) {
+          _segFutures.remove(u);
+        }
+      }));
+      try {
+        final request = http.Request('GET', Uri.parse(u))
+          ..headers.addAll(headers);
+        final resp = await _client.send(request)
+            .timeout(const Duration(seconds: 45));
+        if (resp.statusCode != 200) {
+          await resp.stream.drain<void>().catchError((_) {});
+          throw Exception('seg ${resp.statusCode}');
+        }
+        req.response.headers.contentType = ContentType('video', 'mp2t');
+        final len = resp.contentLength;
+        if (len != null && len > 0) {
+          req.response.headers.contentLength = len;
+        }
+        final buf = BytesBuilder(copy: false);
+        var clientGone = false;
+        await for (final chunk in resp.stream) {
+          buf.add(chunk);
+          if (meter) _recordBytes(chunk.length);
+          if (!clientGone) {
+            try {
+              req.response.add(chunk);
+              await req.response.flush();
+            } catch (_) {
+              // 播放器已放弃（又 seek/切集）：继续下完进缓存
+              // 不划算，直接停，上游随订阅取消
+              clientGone = true;
+              break;
+            }
+          }
+        }
+        if (clientGone) {
+          if (!completer.isCompleted) {
+            completer.completeError(Exception('seg aborted'));
+          }
+          try {
+            await req.response.close();
+          } catch (_) {}
+          return;
+        }
+        final bytes = buf.takeBytes();
+        _storeSegCache(u, bytes);
+        if (!completer.isCompleted) completer.complete(bytes);
+        await req.response.close();
+        _prefetchSegs(u, headers, meter: meter);
+      } catch (e) {
+        if (!completer.isCompleted) completer.completeError(e);
+        rethrow;
+      }
     } catch (_) {
-      req.response.statusCode = 502;
+      try {
+        req.response.statusCode = 502;
+        await req.response.close();
+      } catch (_) {}
     }
-    await req.response.close();
   }
 }

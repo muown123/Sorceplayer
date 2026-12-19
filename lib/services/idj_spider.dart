@@ -42,6 +42,9 @@ class IdjSpider implements Spider {
   JsBridge get _bridge => _bridges.putIfAbsent(
       manifestUrl, () => JsBridge(storageKey: 'idj:$manifestUrl'));
 
+  /// 检测探针：绕过结果缓存走真实请求，缓存不掩盖失效。
+  bool freshProbe = false;
+
   IdjSpider({required this.name, required this.manifestUrl});
 
   /// 代码缓存带 10 分钟 TTL，源更新后自动拉新。
@@ -196,20 +199,47 @@ function __call(method, args) { return __idjPlugin[method](args); }
   Future<dynamic> invokeRaw(String method, Map<String, dynamic> args) =>
       _invoke(method, args);
 
+  // 结果缓存（此前 iDuanju 无任何结果缓存，每进一页都完整重跑
+  // 插件+网络）：首页/分类 5 分钟、详情常驻、播放 10 分钟，
+  // 在途去重共用同一 Future。键带 manifestUrl 防串插件。
+  static final _homeCache =
+      <String, ({List<Category> cats, List<Vod> vods, DateTime at})>{};
+  static final _homeInFlight =
+      <String, Future<(List<Category>, List<Vod>)>>{};
+  static final _catCache = <String, ({List<Vod> vods, DateTime at})>{};
+  static final _catInFlight = <String, Future<List<Vod>>>{};
+  static final _detailCache = <String, Vod>{};
+  static final _playCache =
+      <String, ({String url, Map<String, String> headers, DateTime at})>{};
+  static final _playInFlight =
+      <String, Future<({String url, bool parse, Map<String, String> headers})>>{};
+
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     final code = await _code();
     final info = _guardInfo[manifestUrl];
-    return _bridge.call(
+    // 超时分级：播放/详情 25 秒、列表/搜索 30 秒、媒体方法 45 秒。
+    final secs = switch (method) {
+      'play' || 'detail' => 25,
+      'home' || 'category' || 'search' => 30,
+      _ => 45,
+    };
+    return _bridge
+        .call(
         bootstrap: _bootstrap,
         pluginCode: code,
         method: method,
+        reuseRuntime: true,
+        timeout: Duration(seconds: secs),
         args: args,
         guard: PluginGuardContext(
           key: manifestUrl,
           name: name,
           declaredDomains: info?.domains ?? const [],
           cloudflare: info?.cloudflare ?? false,
-        ));
+        ))
+        .timeout(Duration(seconds: secs),
+            onTimeout: () =>
+                throw Exception('插件 $method 响应超时（$secs 秒）'));
   }
 
   Vod _vod(Map j) => Vod(
@@ -239,22 +269,53 @@ function __call(method, args) { return __idjPlugin[method](args); }
   Future<void> init(String? ext) async {}
 
   @override
-  Future<(List<Category>, List<Vod>)> home() async {
-    final r = _resultMap(await _invoke('home', {}), 'home');
-    final cats = (((r as Map?)?['categories'] as List?) ?? [])
-        .whereType<Map>()
-        .take(100)
-        .map((c) => Category(id: '${c['id']}', name: '${c['name']}'))
-        .toList();
-    return (cats, _items(r));
+  Future<(List<Category>, List<Vod>)> home() {
+    final hit = freshProbe ? null : _homeCache[manifestUrl];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
+      return Future.value((hit.cats, hit.vods));
+    }
+    return _homeInFlight.putIfAbsent(manifestUrl, () async {
+      try {
+        final r = _resultMap(await _invoke('home', {}), 'home');
+        final cats = (((r as Map?)?['categories'] as List?) ?? [])
+            .whereType<Map>()
+            .take(100)
+            .map((c) => Category(id: '${c['id']}', name: '${c['name']}'))
+            .toList();
+        final result = (cats, _items(r));
+        if (result.$2.isNotEmpty) {
+          _homeCache[manifestUrl] =
+              (cats: result.$1, vods: result.$2, at: DateTime.now());
+        }
+        return result;
+      } finally {
+        _homeInFlight.remove(manifestUrl);
+      }
+    });
   }
 
   @override
-  Future<List<Vod>> category(String typeId, int page) async {
-    final r = _resultMap(
-        await _invoke('category', {'id': typeId, 'page': page, 'filters': {}}),
-        'category');
-    return _items(r);
+  Future<List<Vod>> category(String typeId, int page) {
+    final key = '$manifestUrl|$typeId|$page';
+    final hit = freshProbe ? null : _catCache[key];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
+      return Future.value(hit.vods);
+    }
+    return _catInFlight.putIfAbsent(key, () async {
+      try {
+        final r = _resultMap(
+            await _invoke(
+                'category', {'id': typeId, 'page': page, 'filters': {}}),
+            'category');
+        final vods = _items(r);
+        if (vods.isNotEmpty) _catCache[key] = (vods: vods, at: DateTime.now());
+        return vods;
+      } finally {
+        _catInFlight.remove(key);
+      }
+    });
   }
 
   @override
@@ -266,6 +327,8 @@ function __call(method, args) { return __idjPlugin[method](args); }
 
   @override
   Future<Vod?> detail(String id) async {
+    final cached = freshProbe ? null : _detailCache['$manifestUrl|$id'];
+    if (cached != null) return cached;
     final r = await _invoke('detail', {'id': id});
     if (r is! Map) return null;
     final froms = <String>[];
@@ -288,7 +351,7 @@ function __call(method, args) { return __idjPlugin[method](args); }
           '播放\$idjplay://${Uri.encodeComponent(id)}/${Uri.encodeComponent('1#0')}');
     }
     final actors = ((r['actors'] as List?) ?? []).join(' ');
-    return Vod(
+    final vod = Vod(
       id: id,
       name: '${r['title'] ?? ''}',
       pic: '${r['cover'] ?? ''}',
@@ -297,12 +360,38 @@ function __call(method, args) { return __idjPlugin[method](args); }
       playFrom: froms.join(r'$$$'),
       playUrl: groups.join(r'$$$'),
     );
+    if (groups.length > 1 || !groups.first.contains('1#0')) {
+      _detailCache['$manifestUrl|$id'] = vod;
+    }
+    // 预取第一集播放地址（不阻塞详情），点播放命中在途/缓存。
+    final firstEp = groups.first.split('#').first.split(r'$').last;
+    // ignore: unawaited_futures
+    play('', firstEp).catchError((_) =>
+        (url: '', parse: false, headers: const <String, String>{}));
+    return vod;
   }
 
   /// flag/id 约定：id = idjplay://<vodId>/<episodeId>（均 encodeComponent）
   @override
   Future<({String url, bool parse, Map<String, String> headers})> play(
-      String flag, String id) async {
+      String flag, String id) {
+    final key = '$manifestUrl|$id';
+    final hit = _playCache[key];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 10)) {
+      return Future.value((url: hit.url, parse: false, headers: hit.headers));
+    }
+    return _playInFlight.putIfAbsent(key, () async {
+      try {
+        return await _playInner(id, key);
+      } finally {
+        _playInFlight.remove(key);
+      }
+    });
+  }
+
+  Future<({String url, bool parse, Map<String, String> headers})> _playInner(
+      String id, String key) async {
     final m = RegExp(r'idjplay://([^/]+)/(.+)').firstMatch(id);
     if (m == null) throw Exception('播放标识无效');
     final r = await _invoke('play', {
@@ -320,6 +409,7 @@ function __call(method, args) { return __idjPlugin[method](args); }
     final headers = <String, String>{};
     ((s['headers'] as Map?) ?? {})
         .forEach((k, v) => headers['$k'] = '$v');
+    _playCache[key] = (url: url, headers: headers, at: DateTime.now());
     return (url: url, parse: false, headers: headers);
   }
 }

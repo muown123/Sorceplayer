@@ -57,6 +57,7 @@ class BackupService {
       'media_sources_audiobook',
       'source_groups',
       'site_prefs',
+      'local_source_embedded_v1',
     ],
     sectionFavorites: [
       'favorites',
@@ -253,6 +254,7 @@ class BackupService {
       // 合并模式按键并集（备份值覆盖同键，本地独有键保留）。
       if (!overwrite &&
           (key == 'site_prefs' ||
+              key == 'local_source_embedded_v1' ||
               key == 'follow_episode_counts' ||
               key == 'plugin_allowed_domains')) {
         final merged = _mergeJsonMap(prefs.getString(key), value);

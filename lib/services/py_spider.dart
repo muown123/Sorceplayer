@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Directory, File, Platform, SocketException;
+import 'dart:io' show Directory, File, Platform, Socket, SocketException;
 
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -39,7 +39,6 @@ class PySpider implements Spider {
   PySpider({required this.name, required this.apiUrl, String? ext})
       : _ext = ext;
 
-  static const _base = 'http://127.0.0.1:18765';
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
 
@@ -106,18 +105,26 @@ class PySpider implements Spider {
     } catch (e) {
       throw PySpiderException('Python 运行时启动失败：$e');
     }
-    final deadline = DateTime.now().add(const Duration(seconds: 15));
+    // 注意：serious_python 的 run() Future 在 iOS 上可能在
+    // 服务刚监听（甚至刚启动）时就先返回，返回 != 程序退出
+    // （现场：日志已 listening、Dart 却判「程序已退出」）。
+    // 所以绝不能因 _runExited 提前放弃：以端口探活为准，
+    // 轮询满时限，listening 即成功。
+    final deadline = DateTime.now().add(const Duration(seconds: 20));
     while (DateTime.now().isBefore(deadline)) {
       if (await _healthOk()) {
         _runtimeReady = true;
         return;
       }
-      if (_runExited) break;
       await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    if (await _healthOk()) {
+      _runtimeReady = true;
+      return;
     }
     final detail = _runError != null
         ? '（$_runError）'
-        : (_runExited ? '（Python 程序已退出）' : '（15 秒内无响应）');
+        : (_runExited ? '（20 秒内端口无响应）' : '（20 秒内无响应）');
     throw PySpiderException(
         'Python 运行时启动失败$detail。可能是安装包里 Python 框架签名/完整性有问题，请重新安装最新版再试。${_bundleDiag()}${await _pyLog()}');
   }
@@ -164,13 +171,47 @@ class PySpider implements Spider {
     }
   }
 
+  /// 裸 socket HTTP（绕系统代理/ATS）：用户开着小火箭等代理时
+  /// dart:io HttpClient 可能把 127.0.0.1 也送进代理，健康检查
+  /// 永远失败、误判运行时没起来。宿主只回 Content-Length +
+  /// Connection: close，读到关闭即可。
+  static Future<({int status, String body})> _rawHttp(
+      String method, String path, String? body,
+      {required Duration timeout}) async {
+    final socket =
+        await Socket.connect('127.0.0.1', 18765, timeout: timeout);
+    try {
+      final payload = body == null ? <int>[] : utf8.encode(body);
+      final head = '$method $path HTTP/1.1\r\n'
+          'Host: 127.0.0.1:18765\r\n'
+          'Content-Type: application/json; charset=utf-8\r\n'
+          'Content-Length: ${payload.length}\r\n'
+          'Connection: close\r\n\r\n';
+      socket.add(utf8.encode(head));
+      if (payload.isNotEmpty) socket.add(payload);
+      await socket.flush();
+      final chunks = <int>[];
+      await for (final chunk in socket.timeout(timeout)) {
+        chunks.addAll(chunk);
+      }
+      final text = utf8.decode(chunks, allowMalformed: true);
+      final split = text.indexOf('\r\n\r\n');
+      if (split < 0) throw const SocketException('宿主响应不完整');
+      final statusLine = text.substring(0, text.indexOf('\r\n'));
+      final parts = statusLine.split(' ');
+      final status = parts.length > 1 ? (int.tryParse(parts[1]) ?? 0) : 0;
+      return (status: status, body: text.substring(split + 4));
+    } finally {
+      socket.destroy();
+    }
+  }
+
   static Future<bool> _healthOk() async {
     try {
-      final resp = await http
-          .get(Uri.parse('$_base/health'))
-          .timeout(const Duration(milliseconds: 800));
-      if (resp.statusCode != 200) return false;
-      final data = jsonDecode(utf8.decode(resp.bodyBytes));
+      final resp = await _rawHttp('GET', '/health', null,
+          timeout: const Duration(milliseconds: 800));
+      if (resp.status != 200) return false;
+      final data = jsonDecode(resp.body);
       return data is Map && data['ok'] == true;
     } catch (_) {
       return false;
@@ -260,15 +301,9 @@ class PySpider implements Spider {
     required Duration timeout,
     required String what,
   }) async {
-    http.Response resp;
+    ({int status, String body}) resp;
     try {
-      resp = await http
-          .post(
-            Uri.parse('$_base$path'),
-            headers: {'Content-Type': 'application/json; charset=utf-8'},
-            body: jsonEncode(body),
-          )
-          .timeout(timeout);
+      resp = await _rawHttp('POST', path, jsonEncode(body), timeout: timeout);
     } on TimeoutException {
       throw PySpiderException('$what超时（${timeout.inSeconds} 秒），源站可能较慢或需要代理。');
     } on SocketException {
@@ -279,16 +314,16 @@ class PySpider implements Spider {
     }
     Map<String, dynamic> data;
     try {
-      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+      final decoded = jsonDecode(resp.body);
       data = decoded is Map
           ? Map<String, dynamic>.from(decoded)
           : <String, dynamic>{};
     } catch (_) {
-      throw PySpiderException('$what失败：宿主返回了无法解析的内容（HTTP ${resp.statusCode}）。');
+      throw PySpiderException('$what失败：宿主返回了无法解析的内容（HTTP ${resp.status}）。');
     }
-    if (resp.statusCode != 200 || data['error'] != null) {
+    if (resp.status != 200 || data['error'] != null) {
       // 宿主 error 透传（含原生库缺失等明确提示）
-      throw PySpiderException('$what失败：${data['error'] ?? 'HTTP ${resp.statusCode}'}');
+      throw PySpiderException('$what失败：${data['error'] ?? 'HTTP ${resp.status}'}');
     }
     return data;
   }

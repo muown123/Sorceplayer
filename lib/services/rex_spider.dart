@@ -32,6 +32,9 @@ class RexSpider implements Spider {
   final String api;
   final String code;
 
+  /// 检测探针：绕过结果缓存走真实请求，缓存不掩盖失效。
+  bool freshProbe = false;
+
   RexSpider({required this.name, required this.api, required this.code});
 
   // bridge 按模块链接共享：Widget.storage（登录态/代理设置等）
@@ -41,6 +44,23 @@ class RexSpider implements Spider {
 
   Map<String, dynamic>? _meta;
   SourceConfig? _cfg;
+
+  // 结果缓存（此前 Rex 无结果缓存且 meta 每页重跑插件）：meta
+  // 按模块静态常驻，首页/分类 5 分钟、详情常驻、播放 10 分钟，
+  // 在途去重。键带 api+代码长度，覆盖更新换代码自动失效。
+  static final _metaCache = <String, Map<String, dynamic>>{};
+  static final _homeCache =
+      <String, ({List<Category> cats, List<Vod> vods, DateTime at})>{};
+  static final _homeInFlight =
+      <String, Future<(List<Category>, List<Vod>)>>{};
+  static final _catCache = <String, ({List<Vod> vods, DateTime at})>{};
+  static final _catInFlight = <String, Future<List<Vod>>>{};
+  static final _detailCache = <String, Vod>{};
+  static final _playCache =
+      <String, ({String url, Map<String, String> headers, DateTime at})>{};
+  static final _playInFlight =
+      <String, Future<({String url, bool parse, Map<String, String> headers})>>{};
+  String get _ck => '$api|${code.length}';
 
   static bool isRexEnc(String text) =>
       text.trimLeft().startsWith('REXENC') ||
@@ -580,11 +600,19 @@ HtmlDocument.prototype.dispose = function() {};
       trailer.writeln(
           'try { __rexFns[${jsonEncode(n)}] = $n; } catch (e) {}');
     }
+    // 超时分级：meta 20 秒、详情/播放 25 秒、列表/搜索 30 秒。
+    final secs = method == 'meta'
+        ? 20
+        : (method == 'loadDetail' || method == 'loadResource')
+            ? 25
+            : 30;
     final result = await _bridge
         .call(
           bootstrap: _bootstrap,
           pluginCode: '$code$trailer',
           method: method,
+          reuseRuntime: true,
+          timeout: Duration(seconds: secs),
           guard: PluginGuardContext(key: api, name: name),
           args: {
             'arg': arg,
@@ -596,8 +624,9 @@ HtmlDocument.prototype.dispose = function() {};
             },
           },
         )
-        .timeout(const Duration(seconds: 60),
-            onTimeout: () => throw Exception('Rex 模块 $method 响应超时（60 秒）'));
+        .timeout(Duration(seconds: secs),
+            onTimeout: () =>
+                throw Exception('Rex 模块 $method 响应超时（$secs 秒）'));
     if (cfg.debug) {
       SourceDebugLog.add(api, '$method 返回 ${SourceDebugLog.clip('$result')}');
     }
@@ -606,9 +635,11 @@ HtmlDocument.prototype.dispose = function() {};
 
   Future<Map<String, dynamic>> meta() async {
     if (_meta != null) return _meta!;
+    final hit = _metaCache[_ck];
+    if (hit != null) return _meta = hit;
     final r = await _invoke('meta', null);
     if (r is! Map) throw Exception('Rex 模块缺少 WidgetMetadata');
-    return _meta = r.cast<String, dynamic>();
+    return _meta = _metaCache[_ck] = r.cast<String, dynamic>();
   }
 
   List<Map<String, dynamic>> get _modules {
@@ -700,7 +731,27 @@ HtmlDocument.prototype.dispose = function() {};
   /// 首页：modules 作分类（推荐/榜单/各分类），第一个模块的
   /// 列表作首页内容；无 modules 时退回 loadCategory 约定函数。
   @override
-  Future<(List<Category>, List<Vod>)> home() async {
+  Future<(List<Category>, List<Vod>)> home() {
+    final hit = freshProbe ? null : _homeCache[_ck];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
+      return Future.value((hit.cats, hit.vods));
+    }
+    return _homeInFlight.putIfAbsent(_ck, () async {
+      try {
+        final result = await _homeInner();
+        if (result.$2.isNotEmpty) {
+          _homeCache[_ck] =
+              (cats: result.$1, vods: result.$2, at: DateTime.now());
+        }
+        return result;
+      } finally {
+        _homeInFlight.remove(_ck);
+      }
+    });
+  }
+
+  Future<(List<Category>, List<Vod>)> _homeInner() async {
     await meta();
     final modules = _modules;
     final cats = [
@@ -720,7 +771,25 @@ HtmlDocument.prototype.dispose = function() {};
   }
 
   @override
-  Future<List<Vod>> category(String typeId, int page) async {
+  Future<List<Vod>> category(String typeId, int page) {
+    final key = '$_ck|$typeId|$page';
+    final hit = freshProbe ? null : _catCache[key];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
+      return Future.value(hit.vods);
+    }
+    return _catInFlight.putIfAbsent(key, () async {
+      try {
+        final vods = await _categoryInner(typeId, page);
+        if (vods.isNotEmpty) _catCache[key] = (vods: vods, at: DateTime.now());
+        return vods;
+      } finally {
+        _catInFlight.remove(key);
+      }
+    });
+  }
+
+  Future<List<Vod>> _categoryInner(String typeId, int page) async {
     await meta();
     final module = _modules.firstWhere(
       (m) => '${m['id'] ?? m['functionName']}' == typeId,
@@ -747,6 +816,8 @@ HtmlDocument.prototype.dispose = function() {};
   /// backdropPaths → 剧照，videoUrl 直达时作单集。
   @override
   Future<Vod?> detail(String id) async {
+    final cached = freshProbe ? null : _detailCache['$_ck|$id'];
+    if (cached != null) return cached;
     await meta();
     final r = await _invoke('loadDetail', id, fnNames: _fnNames);
     if (r is! Map) return null;
@@ -772,7 +843,7 @@ HtmlDocument.prototype.dispose = function() {};
       for (final p in (m['peoples'] as List?) ?? [])
         if (p is Map) '${p['title'] ?? ''}'
     ].where((s) => s.isNotEmpty).join(' ');
-    return Vod(
+    final vod = Vod(
       id: id,
       name: '${m['title'] ?? ''}',
       pic: '${m['posterPath'] ?? m['coverUrl'] ?? m['backdropPath'] ?? ''}',
@@ -786,6 +857,8 @@ HtmlDocument.prototype.dispose = function() {};
       playUrl: eps.isEmpty ? null : eps.join('#'),
       backdrops: backdrops,
     );
+    if (eps.isNotEmpty || backdrops.isNotEmpty) _detailCache['$_ck|$id'] = vod;
+    return vod;
   }
 
   /// 播放：loadResource({link}) 返回线路数组，取第一条可用 url；
@@ -793,7 +866,26 @@ HtmlDocument.prototype.dispose = function() {};
   /// loadResource，拿不到再把 id 本身当直链试。
   @override
   Future<({String url, bool parse, Map<String, String> headers})> play(
-      String flag, String id) async {
+      String flag, String id) {
+    final key = '$_ck|$id';
+    final hit = _playCache[key];
+    if (hit != null &&
+        DateTime.now().difference(hit.at) < const Duration(minutes: 10)) {
+      return Future.value((url: hit.url, parse: false, headers: hit.headers));
+    }
+    return _playInFlight.putIfAbsent(key, () async {
+      try {
+        final r = await _playInner(id);
+        _playCache[key] = (url: r.url, headers: r.headers, at: DateTime.now());
+        return r;
+      } finally {
+        _playInFlight.remove(key);
+      }
+    });
+  }
+
+  Future<({String url, bool parse, Map<String, String> headers})> _playInner(
+      String id) async {
     await meta();
     final link = Uri.decodeComponent(id);
     dynamic r;

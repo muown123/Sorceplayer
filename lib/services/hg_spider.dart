@@ -36,6 +36,9 @@ class HgSpider implements Spider {
       <String, ({List<Vod> vods, DateTime at})>{};
   static final _catInFlight = <String, Future<List<Vod>>>{};
 
+  /// 检测探针：绕过结果缓存走真实请求，缓存不掩盖失效。
+  bool freshProbe = false;
+
   HgSpider({required this.name, required this.manifest, required this.code});
 
   factory HgSpider.fromExt(String ext) {
@@ -114,12 +117,17 @@ function __call(method, args){ return module.exports[method](args); }
 ''';
   }
 
-  Future<dynamic> _invoke(String method, Map<String, dynamic> args) =>
-      _bridge
+  // 超时分级：列表类 30 秒、详情/播放 25 秒快速失败切线路，
+  // 不再一律 45 秒干等（桥内单请求另有 30 秒下限兜底慢站）。
+  Future<dynamic> _invoke(String method, Map<String, dynamic> args) {
+    final secs = (method == 'detail' || method == 'playback') ? 25 : 30;
+    return _bridge
           .call(
               bootstrap: _bootstrap,
               pluginCode: code,
               method: method,
+              reuseRuntime: true,
+              timeout: Duration(seconds: secs),
               args: args,
               guard: PluginGuardContext(
                 key: '${manifest['id'] ?? name}',
@@ -127,9 +135,10 @@ function __call(method, args){ return module.exports[method](args); }
                 declaredDomains: PluginGuard.domainsFromManifest(manifest),
                 cloudflare: PluginGuard.cloudflareFromManifest(manifest),
               ))
-          .timeout(const Duration(seconds: 45),
+          .timeout(Duration(seconds: secs),
               onTimeout: () =>
-                  throw Exception('插件 $method 响应超时（45 秒）'));
+                  throw Exception('插件 $method 响应超时（$secs 秒）'));
+  }
 
   List<Category> get _cats {
     final catalog = (manifest['catalog'] ?? {}) as Map;
@@ -206,7 +215,7 @@ function __call(method, args){ return module.exports[method](args); }
   Future<(List<Category>, List<Vod>)> home() async {
     await CoverProxy.ensureStarted();
     final key = '${manifest['id'] ?? name}';
-    final hit = _homeCache[key];
+    final hit = freshProbe ? null : _homeCache[key];
     if (hit != null &&
         DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
       return (hit.cats, hit.vods);
@@ -215,8 +224,10 @@ function __call(method, args){ return module.exports[method](args); }
       try {
         final r = await _invoke('home', {'page': 1, 'size': 24});
         final result = (_cats, _items(r));
-        _homeCache[key] =
-            (cats: result.$1, vods: result.$2, at: DateTime.now());
+        if (result.$2.isNotEmpty) {
+          _homeCache[key] =
+              (cats: result.$1, vods: result.$2, at: DateTime.now());
+        }
         return result;
       } finally {
         _homeInFlight.remove(key);
@@ -228,7 +239,7 @@ function __call(method, args){ return module.exports[method](args); }
   Future<List<Vod>> category(String typeId, int page) async {
     await CoverProxy.ensureStarted();
     final key = '${manifest['id'] ?? name}|$typeId|$page';
-    final hit = _catCache[key];
+    final hit = freshProbe ? null : _catCache[key];
     if (hit != null &&
         DateTime.now().difference(hit.at) < const Duration(minutes: 5)) {
       return hit.vods;
@@ -238,7 +249,7 @@ function __call(method, args){ return module.exports[method](args); }
         final r = await _invoke(
             'category', {'cate': typeId, 'page': page, 'size': 24});
         final vods = _items(r);
-        _catCache[key] = (vods: vods, at: DateTime.now());
+        if (vods.isNotEmpty) _catCache[key] = (vods: vods, at: DateTime.now());
         return vods;
       } finally {
         _catInFlight.remove(key);
@@ -257,7 +268,7 @@ function __call(method, args){ return module.exports[method](args); }
   @override
   Future<Vod?> detail(String id) async {
     await CoverProxy.ensureStarted();
-    final cached = _detailCache[id];
+    final cached = freshProbe ? null : _detailCache[id];
     if (cached != null) return cached;
     final r = await _invoke('detail', {'id': int.tryParse(id) ?? id});
     if (r is! Map) return null;
@@ -294,7 +305,7 @@ function __call(method, args){ return module.exports[method](args); }
       playFrom: '播放',
       playUrl: eps,
     );
-    _detailCache[id] = vod;
+    if (eps.isNotEmpty) _detailCache[id] = vod;
     return vod;
   }
 

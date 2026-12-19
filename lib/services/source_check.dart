@@ -4,9 +4,21 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import 'hg_spider.dart';
+import 'idj_spider.dart';
+import 'jar_hint.dart';
+import 'rex_spider.dart';
+import 'jar_spider.dart';
 import 'plugin_guard.dart';
 import 'source_router.dart';
 import 'tvbox.dart';
+
+/// 深查判定失败（已写明原因），与异常分类分开。
+class _CheckFail implements Exception {
+  final String msg;
+  final bool needAction;
+  const _CheckFail(this.msg, {this.needAction = false});
+}
 
 /// 源检测状态：绿=可用，黄=需用户处理（验证/授权/登录），
 /// 红=失效/超时/报错，灰=跳过（已禁用/不支持）。
@@ -28,8 +40,8 @@ class SourceCheckResult {
       );
 }
 
-/// 订阅内源批量检测：复用打开路径（spiderForAsync/TvBox.home，
-/// 只测首页第一页）。单站 20 秒（用户规矩，不缩短），
+/// 订阅内源批量检测：复用打开路径（spiderForAsync/home→分类→详情
+/// 深查，绕结果缓存），只有分类/列表空/详情无资源都判失效。单站 20 秒（用户规矩，不缩短），
 /// CMS/直连 10 并发、JS 插件 3 并发、py 串行。
 /// 检测走 PluginGuard 探针模式：不弹新域名/真人验证窗，
 /// 命中直接标黄「需验证/需授权」，免得批量检测连环弹窗。
@@ -50,30 +62,131 @@ class SourceChecker {
         s, m,
         checkedAtMs: DateTime.now().millisecondsSinceEpoch);
     if (!enabled) return r(SourceCheckStatus.skipped, '已禁用 · 跳过检测');
-    if (_isJar(site)) {
-      return r(SourceCheckStatus.skipped, '不支持 · jar 爬虫源 iOS 无法运行');
+    if (_isJar(site) && !JarSpider.supported) {
+      return r(SourceCheckStatus.skipped, JarHint.checkMessage(site.api));
     }
     if (site.type == 13) {
       return r(SourceCheckStatus.skipped, '网页源 · 打开浏览，不检测');
     }
     final sw = Stopwatch()..start();
+    // 阶段跟踪：首页已出内容、深查超时时标黄「点开确认」，
+    // 不把慢源误判失效，也不给绿标掩盖无资源。
+    var phase = 'home';
+    var homeHadContent = false;
     try {
-      final (cats, vods) = await PluginGuard.probe(() async {
+      final msg = await PluginGuard.probe(() async {
         final spider = await spiderForAsync(site);
-        return spider != null
-            ? spider.home()
-            : TvBox.home(site);
+        // 检测与实际打开同一链路，但绕过结果缓存：
+        // 5 分钟前的首页/常驻详情缓存不能掩盖现在已无资源。
+        if (spider is HgSpider) spider.freshProbe = true;
+        if (spider is IdjSpider) spider.freshProbe = true;
+        if (spider is RexSpider) spider.freshProbe = true;
+        Future<List<Vod>> catOf(Category c) => spider != null
+            ? spider.category(c.id, 1)
+            : TvBox.category(site, c.id, 1);
+        Future<Vod?> detailOf(String id) =>
+            spider != null ? spider.detail(id) : TvBox.detail(site, id);
+
+        final (cats, homeVods) =
+            spider != null ? await spider.home() : await TvBox.home(site);
+        var vods = homeVods;
+        var from = '首页';
+        if (vods.isEmpty && cats.isEmpty) {
+          throw const _CheckFail('失效 · 首页无内容（源站可能已挂或改版）');
+        }
+        homeHadContent = vods.isNotEmpty;
+        if (vods.isEmpty) {
+          // 只有静态分类不算可用：插件常回写死分类、列表全空，
+          // 进去无资源。抽查前 3 个分类，任一有列表才继续。
+          phase = 'category';
+          var tried = 0;
+          Object? lastErr;
+          for (final c in cats.where((c) => c.id.isNotEmpty).take(3)) {
+            tried++;
+            try {
+              final list = await catOf(c);
+              if (list.isNotEmpty) {
+                vods = list;
+                from = '分类「${c.name}」';
+                break;
+              }
+            } catch (e) {
+              if (_classify(e) == SourceCheckStatus.needAction) rethrow;
+              lastErr = e;
+            }
+          }
+          if (vods.isEmpty) {
+            throw _CheckFail('失效 · 首页只有 ${cats.length} 个分类，'
+                '抽查 $tried 个分类列表均为空（进去无资源）'
+                '${lastErr == null ? '' : '，最近错误：${_short(lastErr)}'}');
+          }
+          homeHadContent = true;
+        }
+        // 详情抽查：列表有条目但点进去无选集/无播放资源同样
+        // 不算可用。RSS 文章型无播放资源，免详情抽查。
+        if (site.type != 11) {
+          phase = 'detail';
+          var tried = 0;
+          var unverified = false;
+          Object? lastErr;
+          for (final v in vods.where((v) => v.id.isNotEmpty).take(2)) {
+            tried++;
+            try {
+              final d = await detailOf(v.id);
+              if (d == null) continue;
+              final eps = d.episodes;
+              // iDuanju 详情无 lines 时会捏一个默认集占位，
+              // 那不证明有资源，只算未证实。
+              final realEps = eps
+                  .expand((g) => g.$2)
+                  .where((e) => !e.$2.contains('1%230'))
+                  .length;
+              if (realEps > 0 || d.backdrops.isNotEmpty) {
+                return '可用 · ${sw.elapsedMilliseconds}ms · '
+                    '$from ${vods.length} 条 · 详情抽查通过';
+              }
+              if (eps.isNotEmpty) unverified = true;
+            } catch (e) {
+              if (_classify(e) == SourceCheckStatus.needAction) rethrow;
+              lastErr = e;
+            }
+          }
+          if (unverified) {
+            throw const _CheckFail(
+                '需处理 · 列表有内容但详情无选集信息，点开确认能否播放',
+                needAction: true);
+          }
+          throw _CheckFail('失效 · $from有 ${vods.length} 条，'
+              '但抽查 $tried 条详情均无播放资源（进去看不了）'
+              '${lastErr == null ? '' : '，最近错误：${_short(lastErr)}'}');
+        }
+        return '可用 · ${sw.elapsedMilliseconds}ms · $from ${vods.length} 条';
       }).timeout(const Duration(seconds: 20));
       sw.stop();
-      if (cats.isNotEmpty || vods.isNotEmpty) {
-        return r(SourceCheckStatus.ok,
-            '可用 · ${sw.elapsedMilliseconds}ms · ${vods.length} 条');
-      }
-      return r(SourceCheckStatus.failed, '失效 · 首页无内容（源站可能已挂或改版）');
+      return r(SourceCheckStatus.ok, msg);
+    } on _CheckFail catch (e) {
+      sw.stop();
+      return r(
+          e.needAction
+              ? SourceCheckStatus.needAction
+              : SourceCheckStatus.failed,
+          e.msg);
     } catch (e) {
       sw.stop();
+      if ((e is TimeoutException || '$e'.contains('TimeoutException')) &&
+          phase != 'home' &&
+          homeHadContent) {
+        return r(SourceCheckStatus.needAction,
+            '需处理 · 首页有内容，但${phase == 'category' ? '分类' : '详情'}抽查 20 秒内未完成（源站慢），点开确认');
+      }
       return r(_classify(e), _describe(e));
     }
+  }
+
+  static String _short(Object e) {
+    var m = '$e'.replaceAll('Exception: ', '').trim();
+    if (m.length > 40) m = '${m.substring(0, 40)}…';
+    return m;
   }
 
   static SourceCheckStatus _classify(Object e) {
@@ -147,11 +260,14 @@ class SourceChecker {
     final cmsQ = <int>[], jsQ = <int>[], pyQ = <int>[];
     for (var i = 0; i < sites.length; i++) {
       final s = sites[i];
-      if (!enabledOf(i) || _isJar(s) || s.type == 13) {
+      if (!enabledOf(i) ||
+          (_isJar(s) && !JarSpider.supported) ||
+          s.type == 13) {
         final r = await checkOne(s, enabled: enabledOf(i));
         done++;
         onProgress(done, i, r);
-      } else if (_isPy(s)) {
+      } else if (_isPy(s) || _isJar(s)) {
+        // jar 原生引擎串行测，避免多 dex 并发加载抢资源
         pyQ.add(i);
       } else if (_isJs(s)) {
         jsQ.add(i);

@@ -1,17 +1,34 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// 封面图磁盘缓存：Image.network 只有内存缓存，重启/翻页回来
-/// 全部重下。落盘到文档目录 cover_cache/，7 天有效，文件数
-/// 超 600 时删最旧 100 个。封面与漫画正文页共用（正文走 comic_cache/，上限更大）。
+/// 全部重下。落盘到文档目录 cover_cache/，30 天有效。
 /// 本地代理地址（127.0.0.1 加密封面解密）不落盘，走原路径。
+///
+/// 2026-12-19 二轮（封面慢/不出来）：
+/// - 连接复用：专用 HttpClient，长 idle + 每主机 8 连接，网格
+///   几十张同 CDN 封面不再每张新建 TLS。
+/// - Accept 不再宣告 AVIF：Flutter 解不了 AVIF/HEIC，CDN 按
+///   Accept 回 AVIF 会下载成功却解码失败、还毒缓存 30 天。
+/// - 缓存键只认 URL（剥 api_key 等易变参数），不含请求头：
+///   插件 Cookie/Referer 每次不同曾让缓存永不命中。
+/// - 可见图优先于预载占并发路；流式下载超限/HTML 早停；
+///   网络超时不再换 Referer 空转（403/429 才换策略）。
+/// - 证书过期/自签的源站 CDN：证书错误时用放行客户端重试
+///   一次（仅图片，不涉及账号数据）。
 class CoverImage extends StatefulWidget {
   final String url;
+
+  /// 主图加载失败时再试的备用图（如集 still 404 退剧集背景图）。
+  final String fallbackUrl;
   final Map<String, String> headers;
   final double? width;
   final double? height;
@@ -29,6 +46,7 @@ class CoverImage extends StatefulWidget {
   const CoverImage({
     super.key,
     required this.url,
+    this.fallbackUrl = '',
     this.headers = const {},
     this.width,
     this.height,
@@ -36,45 +54,154 @@ class CoverImage extends StatefulWidget {
     this.cacheWidth = 360,
     required this.placeholder,
     this.cacheDirName = 'cover_cache',
-    this.maxBytes = 5 * 1024 * 1024,
-    this.maxFiles = 600,
+    this.maxBytes = 12 * 1024 * 1024,
+    this.maxFiles = 1500,
     this.showProgress = false,
   });
 
-  /// 并发预载一批图片到磁盘缓存（转发 State 静态实现）。
+  /// 并发预载一批图片到磁盘缓存（低优先级，不抢可见图并发路）。
   static void prefetchAll(
           List<({String url, Map<String, String> headers})> imgs,
-          {int concurrency = 4}) =>
-      _CoverImageState.prefetchAll(imgs, concurrency: concurrency);
+          {int concurrency = 4, String cacheDirName = 'cover_cache'}) =>
+      _CoverImageState.prefetchAll(imgs,
+          concurrency: concurrency, cacheDirName: cacheDirName);
+
+  /// 封面地址规范化：协议相对 //cdn、&amp; 实体、空格/中文
+  /// 未编码、单斜杠 http:/、引号包裹都是封面不显示的常见形态。
+  /// 相对路径若带 Referer 头，按 Referer 解析（插件封面常见）。
+  static String normalizeUrl(String raw, {String referer = ''}) {
+    var u = raw.replaceAll('&amp;', '&').trim();
+    if (u.length > 1 &&
+        ((u.startsWith('"') && u.endsWith('"')) ||
+            (u.startsWith("'") && u.endsWith("'")))) {
+      u = u.substring(1, u.length - 1).trim();
+    }
+    if (u.startsWith('//')) u = 'https:$u';
+    u = u.replaceFirstMapped(
+        RegExp(r'^(https?):/([^/])', caseSensitive: false),
+        (m) => '${m[1]!.toLowerCase()}://${m[2]}');
+    if (u.isNotEmpty &&
+        !u.startsWith('http://') &&
+        !u.startsWith('https://') &&
+        !u.startsWith('data:') &&
+        referer.startsWith('http')) {
+      try {
+        u = Uri.parse(referer).resolve(u).toString();
+      } catch (_) {}
+    }
+    if ((u.contains(' ') || u.runes.any((r) => r > 127)) &&
+        u.startsWith('http')) {
+      u = Uri.encodeFull(u);
+    }
+    return u;
+  }
 
   @override
   State<CoverImage> createState() => _CoverImageState();
 }
 
 class _CoverImageState extends State<CoverImage> {
-  static final _client = http.Client();
+  static HttpClient _makeHttp({bool insecure = false}) {
+    final c = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 6)
+      ..idleTimeout = const Duration(seconds: 45)
+      ..maxConnectionsPerHost = 8
+      ..autoUncompress = true;
+    if (insecure) {
+      c.badCertificateCallback = (_, __, ___) => true;
+    }
+    return c;
+  }
+
+  static final _client = IOClient(_makeHttp());
+  static http.Client? _insecureClient;
+  static http.Client get _insecure =>
+      _insecureClient ??= IOClient(_makeHttp(insecure: true));
+
   static final _inflight = <String, Future<File?>>{};
   static final _prunedDirs = <String>{};
 
-  /// 预下载到磁盘缓存（并发由调用方控制），失败静默。
-  static Future<void> prefetch(String url, Map<String,String> headers,
-      {String cacheDirName='comic_cache', int maxBytes=25*1024*1024, int maxFiles=2000}) async {
-    if (!url.startsWith('http') || url.contains('127.0.0.1')) return;
-    final h = headers.entries.map((e) => '${e.key}:${e.value}').join('|');
-    final key = sha256.convert('$url|$h'.codeUnits).toString();
-    await _fetch(key, url, headers, cacheDirName, maxBytes, maxFiles);
+  /// 网络并发上限 8 路；可见图（高优先）插队到预载前面，
+  /// 预载不再把首屏封面堵在队列后。
+  static int _netActive = 0;
+  static final _netWaiters = <(Completer<void>, bool)>[]; // (等待者, 高优先)
+  static Future<void> _acquireNet({required bool high}) async {
+    if (_netActive < 8) {
+      _netActive++;
+      return;
+    }
+    final c = Completer<void>();
+    if (high) {
+      final idx = _netWaiters.indexWhere((w) => !w.$2);
+      if (idx < 0) {
+        _netWaiters.add((c, high));
+      } else {
+        _netWaiters.insert(idx, (c, high));
+      }
+    } else {
+      _netWaiters.add((c, high));
+    }
+    await c.future;
   }
 
-  /// 并发预载一批图片（默认 4 并发），不阻塞 UI。
-  static void prefetchAll(List<({String url, Map<String,String> headers})> imgs,
-      {int concurrency = 4}) {
+  static void _releaseNet() {
+    if (_netWaiters.isNotEmpty) {
+      _netWaiters.removeAt(0).$1.complete();
+    } else if (_netActive > 0) {
+      _netActive--;
+    }
+  }
+
+  /// 失败负缓存 2 分钟：滚动回收重建的格子不再对死图反复请求。
+  /// 手动点按重试会清掉（旧实现重试被负缓存挡住、点了没反应）。
+  static final _failedUntil = <String, DateTime>{};
+  static Future<Directory>? _docsDir;
+
+  /// 缓存键：只认 URL 本身，剥掉易变鉴权参数（Emby api_key
+  /// 每次登录都变、签名 URL 每会话变），请求头不进键。
+  static String cacheKey(String url) {
+    var u = url;
+    final uri = Uri.tryParse(url);
+    if (uri != null && uri.queryParameters.isNotEmpty) {
+      const volatile = {
+        'api_key', 'apikey', 'x-amz-signature', 'x-amz-date',
+        'x-amz-expires', 'signature', 'expires',
+      };
+      final kept = Map<String, String>.from(uri.queryParameters)
+        ..removeWhere((k, _) => volatile.contains(k.toLowerCase()));
+      u = uri.replace(queryParameters: kept).toString();
+    }
+    return sha256.convert(utf8.encode(u)).toString();
+  }
+
+  static String _refererOf(Map<String, String> headers) => headers.entries
+      .where((e) => e.key.toLowerCase() == 'referer')
+      .map((e) => e.value)
+      .firstOrNull ??
+      '';
+
+  /// 预下载到磁盘缓存，失败静默。低优先级。
+  static Future<void> prefetch(String rawUrl, Map<String, String> headers,
+      {String cacheDirName = 'cover_cache',
+      int maxBytes = 12 * 1024 * 1024,
+      int maxFiles = 1500}) async {
+    final url = CoverImage.normalizeUrl(rawUrl, referer: _refererOf(headers));
+    if (!url.startsWith('http') || url.contains('127.0.0.1')) return;
+    await _fetch(cacheKey(url), url, headers, cacheDirName, maxBytes,
+        maxFiles,
+        high: false);
+  }
+
+  static void prefetchAll(List<({String url, Map<String, String> headers})> imgs,
+      {int concurrency = 4, String cacheDirName = 'cover_cache'}) {
     var i = 0;
     Future<void> worker() async {
       while (i < imgs.length) {
         final img = imgs[i++];
-        await prefetch(img.url, img.headers);
+        await prefetch(img.url, img.headers, cacheDirName: cacheDirName);
       }
     }
+
     for (var w = 0; w < concurrency && w < imgs.length; w++) {
       unawaited(worker());
     }
@@ -82,16 +209,20 @@ class _CoverImageState extends State<CoverImage> {
 
   File? _file;
   bool _failed = false;
+  bool _triedFallback = false;
+
+  String get _url => CoverImage.normalizeUrl(
+      _triedFallback && widget.fallbackUrl.isNotEmpty
+          ? widget.fallbackUrl
+          : widget.url,
+      referer: _refererOf(widget.headers));
 
   bool get _cacheable =>
-      widget.url.startsWith('http') &&
-      !widget.url.contains('127.0.0.1') &&
-      !widget.url.contains('localhost');
+      _url.startsWith('http') &&
+      !_url.contains('127.0.0.1') &&
+      !_url.contains('localhost');
 
-  String get _key {
-    final h = widget.headers.entries.map((e) => '${e.key}:${e.value}').join('|');
-    return sha256.convert('${widget.url}|$h'.codeUnits).toString();
-  }
+  String get _key => cacheKey(_url);
 
   @override
   void initState() {
@@ -102,117 +233,202 @@ class _CoverImageState extends State<CoverImage> {
   @override
   void didUpdateWidget(CoverImage old) {
     super.didUpdateWidget(old);
-    if (old.url != widget.url) {
+    if (old.url != widget.url || old.fallbackUrl != widget.fallbackUrl) {
       _file = null;
       _failed = false;
+      _triedFallback = false;
       if (_cacheable) _load();
     }
   }
 
-  Future<void> _load() async {
-    final f = await _fetch(_key, widget.url, widget.headers, widget.cacheDirName, widget.maxBytes, widget.maxFiles);
+  Future<void> _load({bool force = false}) async {
+    if (force) _failedUntil.remove(_key);
+    final f = await _fetch(_key, _url, widget.headers, widget.cacheDirName,
+        widget.maxBytes, widget.maxFiles,
+        high: true);
     if (!mounted) return;
+    if (f == null &&
+        !_triedFallback &&
+        widget.fallbackUrl.isNotEmpty &&
+        widget.fallbackUrl != widget.url) {
+      _triedFallback = true;
+      if (_cacheable) {
+        await _load();
+        return;
+      }
+    }
     setState(() {
       _file = f;
       _failed = f == null;
     });
   }
 
-  /// 图片魔数校验：不少 CDN 原图返回 application/octet-stream
-  /// （FoamGirl cdn 原图实测），只看 Content-Type 会把真图拒掉
-  /// 一直转圈；WAF 的 HTML 拦截页魔数对不上，照样挡住。
+  /// 可解码图片魔数：JPEG/PNG/GIF/WebP/BMP。AVIF/HEIC（ftyp）
+  /// Flutter 解不了，判失败走备用图，不再缓存毒图。
+  /// WAF 的 HTML 拦截页魔数对不上，照样挡住。
   static bool _isImageBytes(List<int> b) {
     if (b.length < 12) return false;
     if (b[0] == 0xFF && b[1] == 0xD8) return true; // JPEG
-    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return true; // PNG
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) {
+      return true; // PNG
+    }
     if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) return true; // GIF
     if (b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
-        b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) return true; // WebP
+        b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
+      return true; // WebP
+    }
     if (b[0] == 0x42 && b[1] == 0x4D) return true; // BMP
-    // AVIF/HEIC: ftyp 盒
-    if (b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70) return true;
     return false;
+  }
+
+  /// 流式拉一张图：超限或头 12 字节不是图片立刻断开，
+  /// 不把几 MB 的 HTML/大图整份下完才判失败。
+  static Future<Uint8List?> _download(
+      http.Client client, String url, Map<String, String> hdrs,
+      int maxBytes) async {
+    final req = http.Request('GET', Uri.parse(url))..headers.addAll(hdrs);
+    final resp = await client.send(req).timeout(const Duration(seconds: 8));
+    if (resp.statusCode != 200) {
+      unawaited(resp.stream.drain<void>().catchError((_) {}));
+      throw _HttpStatus(resp.statusCode);
+    }
+    final buf = BytesBuilder(copy: false);
+    final head = <int>[];
+    await for (final chunk
+        in resp.stream.timeout(const Duration(seconds: 10))) {
+      if (head.length < 12) {
+        head.addAll(chunk.take(12 - head.length));
+        if (head.length >= 12 && !_isImageBytes(head)) return null;
+      }
+      buf.add(chunk);
+      if (buf.length > maxBytes) return null;
+    }
+    final bytes = buf.toBytes();
+    if (bytes.isEmpty || !_isImageBytes(bytes)) return null;
+    return bytes;
   }
 
   static Future<File?> _fetch(String key, String url,
       Map<String, String> headers, String cacheDirName, int maxBytes,
-      int maxFiles) {
-    return _inflight.putIfAbsent(key, () async {
+      int maxFiles,
+      {required bool high}) {
+    final failUntil = _failedUntil[key];
+    if (failUntil != null && DateTime.now().isBefore(failUntil)) {
+      return Future<File?>.value(null);
+    }
+    final running = _inflight[key];
+    if (running != null) return running;
+    final fut = () async {
+      var acquired = false;
       try {
-        final dir = await getApplicationDocumentsDirectory();
+        final dir = await (_docsDir ??= getApplicationDocumentsDirectory());
         final cacheDir = Directory('${dir.path}/$cacheDirName');
         final file = File('${cacheDir.path}/$key.img');
-        if (await file.exists()) {
-          final age = DateTime.now().difference(await file.lastModified());
-          if (age < const Duration(days: 7) && await file.length() > 0) {
-            return file;
+        final stat = await file.stat();
+        if (stat.type == FileSystemEntityType.file &&
+            stat.size > 0 &&
+            DateTime.now().difference(stat.modified) <
+                const Duration(days: 30)) {
+          return file;
+        }
+        await _acquireNet(high: high);
+        acquired = true;
+        // 防盗链策略：源给的/站点 Referer → 图片域名根 → 无。
+        // 只有 403/429 才换策略；超时/断网换 Referer 没用，
+        // 旧实现同图空转 3 轮×8 秒，表现为封面一直不出来。
+        final givenReferer = _refererOf(headers);
+        final imgUri = Uri.tryParse(url);
+        final originReferer = (imgUri != null && imgUri.host.isNotEmpty)
+            ? '${imgUri.scheme}://${imgUri.host}/'
+            : '';
+        final referers = <String>[
+          givenReferer.isNotEmpty ? givenReferer : originReferer,
+          if (givenReferer.isNotEmpty && givenReferer != originReferer)
+            originReferer,
+          '',
+        ];
+        // http 图失败再试 https 同址（不少站 http 已关、只剩 https）。
+        final urls = <String>[
+          url,
+          if (url.startsWith('http://'))
+            'https://${url.substring('http://'.length)}',
+        ];
+        Uint8List? bytes;
+        outer:
+        for (final u in urls) {
+          for (final ref in referers) {
+            final hdrs = <String, String>{
+              'User-Agent':
+                  'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36',
+              // 不宣告 AVIF：解不了（见类注释）。
+              'Accept': 'image/webp,image/jpeg,image/png,image/*;q=0.8',
+              ...headers,
+            };
+            hdrs.removeWhere((k, _) => k.toLowerCase() == 'referer');
+            if (ref.isNotEmpty) hdrs['Referer'] = ref;
+            try {
+              bytes = await _download(_client, u, hdrs, maxBytes);
+              if (bytes != null) break outer;
+              break; // 200 但不是图/超限：换 Referer 也没用
+            } on _HttpStatus catch (e) {
+              if (e.code == 403 || e.code == 429) continue;
+              if (e.code >= 500) {
+                await Future<void>.delayed(
+                    const Duration(milliseconds: 300));
+                try {
+                  bytes = await _download(_client, u, hdrs, maxBytes);
+                  if (bytes != null) break outer;
+                } catch (_) {}
+              }
+              break;
+            } on HandshakeException {
+              // 源站证书过期/自签：仅图片放行重试一次。
+              try {
+                bytes = await _download(_insecure, u, hdrs, maxBytes);
+                if (bytes != null) break outer;
+              } catch (_) {}
+              break;
+            } catch (_) {
+              // 超时/断网：不再换 Referer 空转；http 址还有 https 可试。
+              break;
+            }
           }
         }
-        // 防盗链：源没给 Referer 时补图片域名根作 Referer。
-        final hdrs = <String, String>{
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36',
-          'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
-          ...headers,
-        };
-        if (!hdrs.keys.any((k) => k.toLowerCase() == 'referer')) {
-          final u = Uri.tryParse(url);
-          if (u != null && u.host.isNotEmpty) {
-            hdrs['Referer'] = '${u.scheme}://${u.host}/';
-          }
-        }
-        http.Response? resp;
-        for (var attempt = 0; attempt < 3; attempt++) {
-          try {
-            resp = await _client
-                .get(Uri.parse(url), headers: hdrs)
-                .timeout(const Duration(seconds: 20));
-            if (resp.statusCode == 200) break;
-            // 403 多为 WAF 偶发，值得重试；其余 4xx 直接放弃。
-            if (resp.statusCode < 500 && resp.statusCode != 429 && resp.statusCode != 403) break;
-          } catch (_) {
-            if (attempt == 2) rethrow;
-          }
-          await Future<void>.delayed(
-              Duration(milliseconds: 400 * (attempt + 1)));
-        }
-        if (resp == null) return null;
-        final type = resp.headers['content-type'] ?? '';
-        // 防把 WAF 的 HTML 拦截页当封面缓存下来：octet-stream
-        // 允许（FoamGirl 原图），但必须过图片魔数校验。
-        if (resp.statusCode != 200 ||
-            resp.bodyBytes.isEmpty ||
-            resp.bodyBytes.length > maxBytes ||
-            (type.isNotEmpty &&
-                !type.startsWith('image/') &&
-                !type.contains('octet-stream')) ||
-            !_isImageBytes(resp.bodyBytes)) {
+        if (bytes == null) {
+          _failedUntil[key] =
+              DateTime.now().add(const Duration(minutes: 2));
           return null;
         }
+        _failedUntil.remove(key);
         await cacheDir.create(recursive: true);
-        await file.writeAsBytes(resp.bodyBytes, flush: false);
+        await file.writeAsBytes(bytes, flush: false);
         unawaited(_prune(cacheDir, maxFiles));
         return file;
       } catch (_) {
+        _failedUntil[key] = DateTime.now().add(const Duration(minutes: 2));
         return null;
       } finally {
+        if (acquired) _releaseNet();
         _inflight.remove(key);
       }
-    });
+    }();
+    _inflight[key] = fut;
+    return fut;
   }
 
   static Future<void> _prune(Directory dir, int maxFiles) async {
     if (_prunedDirs.contains(dir.path)) return;
     _prunedDirs.add(dir.path);
     try {
-      final files = await dir.list().where((e) => e is File).cast<File>().toList();
+      final files =
+          await dir.list().where((e) => e is File).cast<File>().toList();
       if (files.length <= maxFiles) return;
       final stats = <(File, DateTime)>[];
       for (final f in files) {
-        stats.add((f, await f.lastModified()));
+        stats.add((f, (await f.stat()).modified));
       }
       stats.sort((a, b) => a.$2.compareTo(b.$2));
-      for (final (f, _) in stats.take(stats.length - maxFiles + 100)) {
+      for (final (f, _) in stats.take(stats.length - maxFiles + 200)) {
         try {
           await f.delete();
         } catch (_) {}
@@ -224,18 +440,19 @@ class _CoverImageState extends State<CoverImage> {
   Widget build(BuildContext context) {
     if (!_cacheable) {
       return Image.network(
-        widget.url,
+        _url,
         headers: widget.headers.isEmpty ? null : widget.headers,
         width: widget.width,
         height: widget.height,
         fit: widget.fit,
         cacheWidth: widget.cacheWidth,
+        filterQuality:
+            widget.cacheWidth <= 400 ? FilterQuality.low : FilterQuality.medium,
         errorBuilder: (_, __, ___) => widget.placeholder,
       );
     }
     final f = _file;
     if (f == null) {
-      // 加载中占位；失败不再无限转圈——阅读页给点按重试。
       if (_failed && widget.showProgress) {
         return SizedBox(
           width: widget.width,
@@ -244,7 +461,7 @@ class _CoverImageState extends State<CoverImage> {
             child: TextButton.icon(
               onPressed: () {
                 setState(() => _failed = false);
-                _load();
+                _load(force: true);
               },
               icon: const Icon(Icons.refresh),
               label: const Text('图片加载失败，点按重试'),
@@ -268,7 +485,23 @@ class _CoverImageState extends State<CoverImage> {
       height: widget.height,
       fit: widget.fit,
       cacheWidth: widget.cacheWidth,
-      errorBuilder: (_, __, ___) => widget.placeholder,
+      filterQuality:
+          widget.cacheWidth <= 400 ? FilterQuality.low : FilterQuality.medium,
+      frameBuilder: (ctx, child, frame, wasSync) {
+        if (wasSync || frame != null) return child;
+        return widget.placeholder;
+      },
+      errorBuilder: (_, __, ___) {
+        // 缓存文件损坏/不可解码：删掉并负缓存，别每次进页都解毒图。
+        unawaited(f.delete().catchError((_) => f));
+        _failedUntil[_key] = DateTime.now().add(const Duration(minutes: 2));
+        return widget.placeholder;
+      },
     );
   }
+}
+
+class _HttpStatus implements Exception {
+  final int code;
+  const _HttpStatus(this.code);
 }

@@ -439,10 +439,11 @@ class EmbySpider implements Spider {
   }
 
   String _image(String itemId, String type, SourceConfig cfg,
-      {int maxWidth = 400, int quality = 82}) {
+      {int maxWidth = 400, int quality = 82, String tag = ''}) {
     if (itemId.isEmpty) return '';
     return '$_base/Items/$itemId/Images/$type'
-        '?maxWidth=$maxWidth&quality=$quality&api_key=${cfg.token}';
+        '?maxWidth=$maxWidth&quality=$quality'
+        '${tag.isEmpty ? '' : '&tag=$tag'}&api_key=${cfg.token}';
   }
 
   Vod _toVod(Map m, SourceConfig cfg) {
@@ -632,10 +633,10 @@ class EmbySpider implements Spider {
         query: {'userId': cfg.userId},
         body: {
           'UserId': cfg.userId,
-          // 40Mbps：120M 会让服务器对云盘/远程源也按超高码率决策，
-          // 起播拉取慢且易卡；40M 覆盖绝大多数 1080p/常规 4K 直放，
-          // 超出部分服务器转码或由候选链低码率档兜底。
-          'MaxStreamingBitrate': 40000000,
+          // 优先最高画质：120Mbps 上限不主动压画质（原画直放/
+          // 高码率转码），卡顿时用户可在画质菜单切低档，
+          // 候选链低码率档仍作起播失败兜底。
+          'MaxStreamingBitrate': 120000000,
           'EnableDirectPlay': true,
           'EnableDirectStream': true,
           'EnableTranscoding': true,
@@ -649,7 +650,7 @@ class EmbySpider implements Spider {
           'SubtitleStreamIndex': -1,
           'DeviceProfile': {
             'Name': 'Sorce iOS',
-            'MaxStreamingBitrate': 40000000,
+            'MaxStreamingBitrate': 120000000,
             'DirectPlayProfiles': [
               {
                 'Container': 'mp4,mov,m4v',
@@ -819,8 +820,16 @@ class EmbySpider implements Spider {
 
     /// 低码率转码档：改写已有同名参数（TranscodingUrl 里可能
     /// 已带 VideoBitrate 等），没有则追加；其余参数原样保留。
+    var sessionSeq = 0;
+    String freshSession() =>
+        'sorce-${DateTime.now().millisecondsSinceEpoch}-${sessionSeq++}';
+
+    /// 低码率档必须换新 PlaySessionId：同会话改码率参数，
+    /// 服务器按旧会话参数校验直接回 400（候选1/2 首分片
+    /// 双双 HTTP 400 的根源之一）。
     String lowTranscode(String transcode) {
-      var u = setQueryParam(transcode, 'VideoBitrate', '8000000');
+      var u = setQueryParam(transcode, 'PlaySessionId', freshSession());
+      u = setQueryParam(u, 'VideoBitrate', '8000000');
       u = setQueryParam(u, 'AudioBitrate', '128000');
       u = setQueryParam(u, 'MaxWidth', '1920');
       return u;
@@ -852,7 +861,7 @@ class EmbySpider implements Spider {
 
       // 评估全部 MediaSources：cls 0=干净直放 1=hevc 高规格
       // （转码优先）2=只能转码；同 cls 内优先有转码兜底、
-      // 分辨率接近 1080p（起播快）、码率高的版本。
+      // 分辨率/码率最高的版本（优先最高画质）。
       ({
         Map<String, dynamic> src,
         int cls,
@@ -934,17 +943,12 @@ class EmbySpider implements Spider {
             !h264TenBit &&
             (!supportsKnown || supportsDirect);
         final cls = !directPossible ? 2 : (hevcRisk ? 1 : 0);
-        final resPenalty = height <= 0
-            ? 10000
-            : height > 1080
-                ? 1000 + (height - 1080)
-                : 1080 - height;
         final bitrate = (m['Bitrate'] as num?)?.toInt() ?? 0;
         final bitrateScore =
-            bitrate <= 0 ? 0 : (bitrate ~/ 10000).clamp(0, 4000).toInt();
+            bitrate <= 0 ? 0 : (bitrate ~/ 10000).clamp(0, 20000).toInt();
         final score = cls * 1000000000000 +
-            (supportsTranscoding ? 0 : 100000000000) +
-            resPenalty * 1000000 -
+            (supportsTranscoding ? 0 : 100000000000) -
+            height.clamp(0, 4320) * 100000 -
             bitrateScore;
         final cand = (
           src: m,
@@ -973,8 +977,26 @@ class EmbySpider implements Spider {
 
       final direct =
           directUrl.isNotEmpty ? withKey(directUrl) : staticDirect();
+      String ensureTranscodeParams(String u) {
+        // 服务器 TranscodingUrl 偶缺 DeviceId/PlaySessionId，
+        // 缺了分片请求会被判 400；已有参数一律不改动。
+        final q = Uri.tryParse(u)?.queryParameters ?? const {};
+        var out = u;
+        if ((q['DeviceId'] ?? '').isEmpty) {
+          out = setQueryParam(out, 'DeviceId', 'sorce-player');
+        }
+        if ((q['PlaySessionId'] ?? '').isEmpty) {
+          out = setQueryParam(out, 'PlaySessionId',
+              playSessionId.isNotEmpty ? playSessionId : freshSession());
+        }
+        if ((q['MediaSourceId'] ?? '').isEmpty && msId.isNotEmpty) {
+          out = setQueryParam(out, 'MediaSourceId', msId);
+        }
+        return out;
+      }
+
       final transcode = transcodingUrl.isNotEmpty
-          ? withKey(transcodingUrl)
+          ? ensureTranscodeParams(withKey(transcodingUrl))
           : transcodeUrl(msId, playSessionId);
       final low = lowTranscode(transcode);
       final List<({String url, String kind})> ordered;
@@ -1033,7 +1055,7 @@ class EmbySpider implements Spider {
   /// 不再让播放器对着死地址转圈到超时。
   /// m3u8 总预算约 20 秒（转码冷启动/云盘拉取要等）：校验
   /// #EXTM3U，master 跟进 variant，variant 暂无分片时预算内
-  /// 重试，并对首分片做 Range 探测预热转码。
+  /// 重试；不探测首分片（Range 会招 400 且取消会杀转码会话）。
   /// 非 m3u8 流式 GET Range bytes=0-65535、约 10 秒，
   /// 读到响应头即取消 body，不下载整片。
   /// 向服务器报播放会话（Playing/Stopped），stopped 时顺带
@@ -1168,8 +1190,8 @@ class EmbySpider implements Spider {
         if (mediaLines.isEmpty) {
           // 转码刚启动 variant 可能暂时无分片：预算内等一等重试，
           // 而不是立刻判死切低码率档从头再等。
-          if (emptyRetries < 2 &&
-              remaining() > const Duration(seconds: 5)) {
+          if (emptyRetries < 8 &&
+              remaining() > const Duration(seconds: 4)) {
             emptyRetries++;
             await Future<void>.delayed(const Duration(seconds: 2));
             continue;
@@ -1177,31 +1199,11 @@ class EmbySpider implements Spider {
           return '转码播放列表暂无分片'
               '（转码未产出首片，源文件拉取太慢或转码失败）';
         }
-        // 首分片 Range 探测：确认分片真能出数据，并预热转码，
-        // 播放器随后拉同一分片可直接命中。预算不足则跳过，
-        // 播放列表本身已验证可播。
-        if (remaining() > const Duration(milliseconds: 1500)) {
-          final seg = current.resolve(mediaLines.first);
-          final segTimeout = remaining() < const Duration(seconds: 8)
-              ? remaining()
-              : const Duration(seconds: 8);
-          try {
-            final sr =
-                await _probeHeaders(seg, headers, segTimeout, range: true);
-            if (sr.status != 200 && sr.status != 206) {
-              return '转码首分片获取失败（HTTP ${sr.status}），'
-                  '转码可能已中断';
-            }
-            final sct = sr.contentType;
-            if (sct.contains('text/html') ||
-                sct.contains('application/json')) {
-              return '转码首分片返回的是网页/接口数据而非视频分片';
-            }
-          } on TimeoutException {
-            return '转码首分片探测超时，转码产出太慢'
-                '（云盘拉取慢或服务器性能不足）';
-          }
-        }
+        // 不探测首分片：Emby/Jellyfin 分片端点对 Range 请求
+        // 回 HTTP 400，且探测后取消 body 会让服务器杀掉转码
+        // 会话（ffmpeg 被断开回收），播放器随后拉分片必失败。
+        // 播放列表已有分片即视为可播，分片真拉不到由播放器
+        // 报错后自动切下一候选。
         return null;
       }
     } on TimeoutException {
@@ -1332,12 +1334,21 @@ class EmbySpider implements Spider {
       ));
     }
     final ticks = (m['RunTimeTicks'] as num?)?.toInt() ?? 0;
+    // 集的 still 图在 Primary；Backdrop 多数集没有，无条件拼
+    // Backdrop URL 会 404，集卡优先取它就全是占位图。
+    // 只在服务器给了 tag 时才拼对应图，并带 tag 防缓存串图。
+    final imageTags = (m['ImageTags'] as Map?) ?? const {};
+    final primaryTag = '${imageTags['Primary'] ?? ''}';
+    final backdropTags = (m['BackdropImageTags'] as List?) ?? const [];
     return EmbyItem(
       id: id,
       name: '${m['Name'] ?? ''}',
       type: '${m['Type'] ?? ''}',
-      poster: _image(id, 'Primary', cfg, maxWidth: 400),
-      backdrop: _image(id, 'Backdrop', cfg, maxWidth: 960),
+      poster: _image(id, 'Primary', cfg, maxWidth: 640, tag: primaryTag),
+      backdrop: backdropTags.isEmpty
+          ? ''
+          : _image(id, 'Backdrop', cfg,
+              maxWidth: 960, tag: '${backdropTags.first}'),
       overview: '${m['Overview'] ?? ''}',
       year: (m['ProductionYear'] as num?)?.toInt(),
       rating: (m['CommunityRating'] as num?)?.toDouble() ?? 0,
@@ -1391,6 +1402,29 @@ class EmbySpider implements Spider {
         .get(Uri.parse('$base/System/Info/Public'))
         .timeout(const Duration(seconds: 4))
         .then((_) {}, onError: (_) {});
+  }
+
+  /// 在线探测（资源库卡片绿/红点）：主线路不通再试备用线路，
+  /// 任一线路 /System/Info/Public 回 200 即在线。
+  static Future<bool> probeOnline(String server) async {
+    final base = server.trim().replaceAll(RegExp(r'/+$'), '');
+    if (base.isEmpty) return false;
+    final cfg = await SourceConfigs.load(base);
+    final lines = [
+      base,
+      ...cfg.backupServers
+          .map((e) => e.trim().replaceAll(RegExp(r'/+$'), ''))
+          .where((e) => e.isNotEmpty && e != base),
+    ];
+    for (final line in lines) {
+      try {
+        final resp = await _client
+            .get(Uri.parse('$line/System/Info/Public'))
+            .timeout(const Duration(seconds: 5));
+        if (resp.statusCode == 200) return true;
+      } catch (_) {}
+    }
+    return false;
   }
 
   List<EmbyLibrary> _parseLibs(dynamic views) {
@@ -1720,6 +1754,17 @@ class EmbySpider implements Spider {
         for (final st in (m['MediaStreams'] as List?) ?? const []) {
           if (st is! Map) continue;
           final j = st.cast<String, dynamic>();
+          final type = '${j['Type'] ?? ''}';
+          // 内嵌封面/附件/数据轨不是可播轨，不进媒体信息
+          if (type != 'Video' && type != 'Audio' && type != 'Subtitle') {
+            continue;
+          }
+          // 90000 这类是时基不是帧率：只认 1~240 的真实帧率，
+          // Average 异常时退 Real，都异常给 0（界面不显示）。
+          double saneFps(double v) => (v >= 1 && v <= 240) ? v : 0;
+          final fps = saneFps(asDouble(j['AverageFrameRate'])) > 0
+              ? saneFps(asDouble(j['AverageFrameRate']))
+              : saneFps(asDouble(j['RealFrameRate']));
           streams.add(EmbyStreamInfo(
             type: '${j['Type'] ?? ''}',
             codec: '${j['Codec'] ?? ''}',
@@ -1729,10 +1774,7 @@ class EmbySpider implements Spider {
             width: asInt(j['Width']),
             height: asInt(j['Height']),
             bitrate: asInt(j['BitRate']),
-            // Emby 给 AverageFrameRate，Jellyfin 也有 RealFrameRate
-            frameRate: asDouble(j['AverageFrameRate']) > 0
-                ? asDouble(j['AverageFrameRate'])
-                : asDouble(j['RealFrameRate']),
+            frameRate: fps,
             bitDepth: asInt(j['BitDepth']),
             colorSpace: '${j['ColorSpace'] ?? ''}',
             colorTransfer: '${j['ColorTransfer'] ?? ''}',

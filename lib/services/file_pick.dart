@@ -52,7 +52,8 @@ class FilePick {
         allowMultiple: allowMultiple,
       );
     }
-    if (allowedExtensions != null && result != null) {
+    // 批量多选时不因一个不支持的文件整批失败，调用方逐个过滤汇总。
+    if (allowedExtensions != null && result != null && !allowMultiple) {
       for (final f in result.files) {
         final ext = f.name.contains('.')
             ? f.name.split('.').last.toLowerCase()
