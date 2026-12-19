@@ -61,6 +61,8 @@ dependencies:
   # 扫码添加：扫 sorce:// 专用链接/订阅链接二维码（相机权限
   # 注入见 扫码注入说明.md；iOS/Android 实现，Windows 无）
   mobile_scanner: ^6.0.2
+  # 观看页顶栏电量显示
+  battery_plus: ^6.2.2
 
 dev_dependencies:
   flutter_test:
