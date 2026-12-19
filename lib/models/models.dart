@@ -1,5 +1,7 @@
 /// 数据模型：订阅、站点、分类、影片、直播频道。
 
+import '../services/ad_block.dart';
+
 class Subscription {
   final String name;
   final String url;
@@ -78,18 +80,88 @@ class EmbyServer {
   final String name;
   final String server; // http(s)://host[:port][/path]，无尾斜杠
   final String remark;
-  const EmbyServer({required this.name, required this.server, this.remark = ''});
-  EmbyServer copyWith({String? name, String? server, String? remark}) =>
+
+  /// 卡片右上图标：emoji/单字，空=默认播放图标。
+  final String icon;
+
+  /// 卡片色调 ARGB，0=按服务器地址自动配色。
+  final int color;
+
+  /// 本地锁 PIN 的 sha256（带服务器地址作盐），空=未加密。
+  final String lockHash;
+
+  /// 上次在本机播放该服内容的时间（毫秒），0=没播过。
+  final int lastPlayedAtMs;
+
+  /// 电影/节目总数缓存（真实统计），-1=还没拉到。
+  final int movieCount;
+  final int seriesCount;
+  final int countsAtMs;
+
+  const EmbyServer({
+    required this.name,
+    required this.server,
+    this.remark = '',
+    this.icon = '',
+    this.color = 0,
+    this.lockHash = '',
+    this.lastPlayedAtMs = 0,
+    this.movieCount = -1,
+    this.seriesCount = -1,
+    this.countsAtMs = 0,
+  });
+
+  bool get locked => lockHash.isNotEmpty;
+
+  EmbyServer copyWith({
+    String? name,
+    String? server,
+    String? remark,
+    String? icon,
+    int? color,
+    String? lockHash,
+    int? lastPlayedAtMs,
+    int? movieCount,
+    int? seriesCount,
+    int? countsAtMs,
+  }) =>
       EmbyServer(
-          name: name ?? this.name,
-          server: server ?? this.server,
-          remark: remark ?? this.remark);
-  Map<String, dynamic> toJson() =>
-      {'name': name, 'server': server, 'remark': remark};
+        name: name ?? this.name,
+        server: server ?? this.server,
+        remark: remark ?? this.remark,
+        icon: icon ?? this.icon,
+        color: color ?? this.color,
+        lockHash: lockHash ?? this.lockHash,
+        lastPlayedAtMs: lastPlayedAtMs ?? this.lastPlayedAtMs,
+        movieCount: movieCount ?? this.movieCount,
+        seriesCount: seriesCount ?? this.seriesCount,
+        countsAtMs: countsAtMs ?? this.countsAtMs,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'server': server,
+        'remark': remark,
+        'icon': icon,
+        'color': color,
+        'lockHash': lockHash,
+        'lastPlayedAtMs': lastPlayedAtMs,
+        'movieCount': movieCount,
+        'seriesCount': seriesCount,
+        'countsAtMs': countsAtMs,
+      };
+
   factory EmbyServer.fromJson(Map<String, dynamic> j) => EmbyServer(
         name: '${j['name'] ?? ''}',
         server: '${j['server'] ?? ''}'.replaceAll(RegExp(r'/+$'), ''),
         remark: '${j['remark'] ?? ''}',
+        icon: '${j['icon'] ?? ''}',
+        color: (j['color'] as num?)?.toInt() ?? 0,
+        lockHash: '${j['lockHash'] ?? ''}',
+        lastPlayedAtMs: (j['lastPlayedAtMs'] as num?)?.toInt() ?? 0,
+        movieCount: (j['movieCount'] as num?)?.toInt() ?? -1,
+        seriesCount: (j['seriesCount'] as num?)?.toInt() ?? -1,
+        countsAtMs: (j['countsAtMs'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -106,6 +178,10 @@ class Site {
   final bool quickSearch;
   final String version;
 
+  /// Jar 爬虫包地址（订阅顶层 spider 或站点 jar 字段，
+  /// 格式 url 或 url;md5）。仅安卓 jar 引擎用，空=无。
+  final String jar;
+
   const Site({
     required this.key,
     required this.name,
@@ -115,6 +191,7 @@ class Site {
     this.searchable = true,
     this.quickSearch = false,
     this.version = '',
+    this.jar = '',
   });
 
   factory Site.fromJson(Map<String, dynamic> j) => Site(
@@ -126,6 +203,7 @@ class Site {
         searchable: j['searchable'] != 0 && j['searchable'] != false,
         quickSearch: j['quickSearch'] == 1 || j['quickSearch'] == true,
         version: '${j['version'] ?? ''}',
+        jar: '${j['jar'] ?? ''}',
       );
 
   /// 收藏里存站点快照，凭它能直接重开详情，不依赖订阅还在。
@@ -138,6 +216,7 @@ class Site {
         'searchable': searchable ? 1 : 0,
         'quickSearch': quickSearch ? 1 : 0,
         'version': version,
+        'jar': jar,
       };
 }
 
@@ -190,7 +269,7 @@ class Vod {
   factory Vod.fromJson(Map<String, dynamic> j) => Vod(
         id: '${j['vod_id'] ?? ''}',
         name: (j['vod_name'] ?? '') as String,
-        pic: (j['vod_pic'] ?? '') as String,
+        pic: '${j['vod_pic'] ?? j['vod_pic_thumb'] ?? j['pic'] ?? ''}'.trim(),
         remarks: (j['vod_remarks'] ?? '') as String,
         year: j['vod_year']?.toString(),
         area: j['vod_area']?.toString(),
@@ -218,7 +297,9 @@ class Vod {
         result.add((i < froms.length ? froms[i] : '线路${i + 1}', eps));
       }
     }
-    return result;
+    // 插件/CMS 返回的广告线路与广告集过滤（开关默认开，
+    // 过滤后为空时 AdBlock 内部原样返回，不删空正片）
+    return AdBlock.filterLines(result);
   }
 }
 
