@@ -158,7 +158,7 @@ class _SearchPageState extends State<SearchPage> {
         _results.fold<int>(0, (sum, r) => sum + r.vods.length);
     return Scaffold(
       appBar: AppBar(
-        title: const Text('聚合搜索'),
+        title: const Text('搜索'),
         actions: [
           if (_searching)
             TextButton(onPressed: _cancel, child: const Text('取消')),
