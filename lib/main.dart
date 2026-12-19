@@ -1,8 +1,10 @@
+import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
 
 import 'screens/shell_page.dart';
 import 'services/app_settings.dart';
 import 'services/deep_link.dart';
+import 'services/local_files.dart';
 import 'services/plugin_guard.dart';
 
 Future<void> main() async {
@@ -12,6 +14,7 @@ Future<void> main() async {
   // CoverImage 磁盘缓存，命中率不降、内存更稳。
   PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
   PaintingBinding.instance.imageCache.maximumSize = 400;
+  await LocalFiles.init();
   await AppSettings.load();
   runApp(const SorceApp());
   // sorce:// 专用链接：冷启动链接等首帧 Navigator 就绪再处理
@@ -44,6 +47,20 @@ class SorceApp extends StatelessWidget {
         brightness: brightness,
         colorScheme: scheme,
         useMaterial3: true,
+        // iPhone 式左滑返回：全平台统一 Cupertino 转场，
+        // 左边缘起滑返回上一页（跟手、可中途取消）。
+        // 只认边缘起滑，不抢横滑列表/轮播的手势；
+        // 播放器/阅读器页在 _SwipeBackTransitionsBuilder 里排除。
+        pageTransitionsTheme: const PageTransitionsTheme(
+          builders: {
+            TargetPlatform.android: _SwipeBackTransitionsBuilder(),
+            TargetPlatform.iOS: _SwipeBackTransitionsBuilder(),
+            TargetPlatform.macOS: _SwipeBackTransitionsBuilder(),
+            TargetPlatform.windows: _SwipeBackTransitionsBuilder(),
+            TargetPlatform.linux: _SwipeBackTransitionsBuilder(),
+            TargetPlatform.fuchsia: _SwipeBackTransitionsBuilder(),
+          },
+        ),
         chipTheme: ChipThemeData(
           backgroundColor: dark
               ? Colors.white.withValues(alpha: 0.10)
@@ -135,6 +152,58 @@ class SorceApp extends StatelessWidget {
         },
         home: const ShellPage(),
       ),
+    );
+  }
+}
+
+/// 全局左滑返回转场。
+///
+/// 普通页走 Cupertino 转场：左边缘（约 20dp）起滑跟手返回，
+/// 松手按速度/位置决定返回或弹回，和 iPhone 原生一致；
+/// 非边缘起滑不触发，横滑列表、轮播、分类条不受影响。
+///
+/// 播放器/漫画阅读器/图片查看/小说阅读页整屏都是自己的手势
+/// （拖进度、亮度音量、翻页、缩放），边缘返回容易误触退出，
+/// 这几页只做右滑入场动画，不挂返回手势，返回走页内按钮。
+/// 按 child 的类型名判断：这些页在各处都是直接 push 的，
+/// child 即页面本身。
+class _SwipeBackTransitionsBuilder extends PageTransitionsBuilder {
+  const _SwipeBackTransitionsBuilder();
+
+  static const _noGesturePages = {
+    'PlayerPage',
+    'ComicReaderPage',
+    'ComicImageViewerPage',
+    'NovelReaderPage',
+  };
+
+  @override
+  Widget buildTransitions(
+    PageRoute<dynamic> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (_noGesturePages.contains(child.runtimeType.toString())) {
+      return SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(1, 0),
+          end: Offset.zero,
+        ).animate(CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutCubic,
+          reverseCurve: Curves.easeInCubic,
+        )),
+        child: child,
+      );
+    }
+    return const CupertinoPageTransitionsBuilder().buildTransitions(
+      route,
+      context,
+      animation,
+      secondaryAnimation,
+      child,
     );
   }
 }
