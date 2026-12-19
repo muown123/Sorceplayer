@@ -26,6 +26,9 @@ class CoverImage extends StatefulWidget {
   final int maxFiles;
   final bool showProgress;
 
+  static void prefetchAll(List<({String url, Map<String, String> headers})> imgs) =>
+      _CoverImageState.prefetchAll(imgs);
+
   const CoverImage({
     super.key,
     required this.url,
