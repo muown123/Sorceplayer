@@ -26,9 +26,6 @@ class CoverImage extends StatefulWidget {
   final int maxFiles;
   final bool showProgress;
 
-  static void prefetchAll(List<({String url, Map<String, String> headers})> imgs) =>
-      _CoverImageState.prefetchAll(imgs);
-
   const CoverImage({
     super.key,
     required this.url,
@@ -78,6 +75,7 @@ class _CoverImageState extends State<CoverImage> {
   }
 
   File? _file;
+  bool _failed = false;
 
   bool get _cacheable =>
       widget.url.startsWith('http') &&
@@ -100,6 +98,7 @@ class _CoverImageState extends State<CoverImage> {
     super.didUpdateWidget(old);
     if (old.url != widget.url) {
       _file = null;
+      _failed = false;
       if (_cacheable) _load();
     }
   }
@@ -107,7 +106,26 @@ class _CoverImageState extends State<CoverImage> {
   Future<void> _load() async {
     final f = await _fetch(_key, widget.url, widget.headers, widget.cacheDirName, widget.maxBytes, widget.maxFiles);
     if (!mounted) return;
-    setState(() => _file = f);
+    setState(() {
+      _file = f;
+      _failed = f == null;
+    });
+  }
+
+  /// 图片魔数校验：不少 CDN 原图返回 application/octet-stream
+  /// （FoamGirl cdn 原图实测），只看 Content-Type 会把真图拒掉
+  /// 一直转圈；WAF 的 HTML 拦截页魔数对不上，照样挡住。
+  static bool _isImageBytes(List<int> b) {
+    if (b.length < 12) return false;
+    if (b[0] == 0xFF && b[1] == 0xD8) return true; // JPEG
+    if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return true; // PNG
+    if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46) return true; // GIF
+    if (b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46 &&
+        b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) return true; // WebP
+    if (b[0] == 0x42 && b[1] == 0x4D) return true; // BMP
+    // AVIF/HEIC: ftyp 盒
+    if (b[4] == 0x66 && b[5] == 0x74 && b[6] == 0x79 && b[7] == 0x70) return true;
+    return false;
   }
 
   static Future<File?> _fetch(String key, String url,
@@ -144,7 +162,8 @@ class _CoverImageState extends State<CoverImage> {
                 .get(Uri.parse(url), headers: hdrs)
                 .timeout(const Duration(seconds: 20));
             if (resp.statusCode == 200) break;
-            if (resp.statusCode < 500 && resp.statusCode != 429) break;
+            // 403 多为 WAF 偶发，值得重试；其余 4xx 直接放弃。
+            if (resp.statusCode < 500 && resp.statusCode != 429 && resp.statusCode != 403) break;
           } catch (_) {
             if (attempt == 2) rethrow;
           }
@@ -153,11 +172,15 @@ class _CoverImageState extends State<CoverImage> {
         }
         if (resp == null) return null;
         final type = resp.headers['content-type'] ?? '';
-        // 防把 WAF 的 HTML 拦截页当封面缓存下来。
+        // 防把 WAF 的 HTML 拦截页当封面缓存下来：octet-stream
+        // 允许（FoamGirl 原图），但必须过图片魔数校验。
         if (resp.statusCode != 200 ||
             resp.bodyBytes.isEmpty ||
             resp.bodyBytes.length > maxBytes ||
-            (type.isNotEmpty && !type.startsWith('image/'))) {
+            (type.isNotEmpty &&
+                !type.startsWith('image/') &&
+                !type.contains('octet-stream')) ||
+            !_isImageBytes(resp.bodyBytes)) {
           return null;
         }
         await cacheDir.create(recursive: true);
@@ -206,11 +229,27 @@ class _CoverImageState extends State<CoverImage> {
     }
     final f = _file;
     if (f == null) {
-      // 加载中/失败都先占位，避免网格跳动；失败不再重试刷屏。
+      // 加载中占位；失败不再无限转圈——阅读页给点按重试。
+      if (_failed && widget.showProgress) {
+        return SizedBox(
+          width: widget.width,
+          height: 240,
+          child: Center(
+            child: TextButton.icon(
+              onPressed: () {
+                setState(() => _failed = false);
+                _load();
+              },
+              icon: const Icon(Icons.refresh),
+              label: const Text('图片加载失败，点按重试'),
+            ),
+          ),
+        );
+      }
       return SizedBox(
         width: widget.width,
         height: widget.height,
-        child: widget.showProgress
+        child: widget.showProgress && !_failed
             ? const SizedBox(
                 height: 240,
                 child: Center(child: CircularProgressIndicator()))

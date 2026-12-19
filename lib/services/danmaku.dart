@@ -109,8 +109,9 @@ prefs.setBool('${_prefix}skipShortVideo', skipShortVideo),
 ]);
 } catch (_) {
 // 存失败不打扰播放，下次改动再存
-    }
-  }
+}
+}
+}
 
 /// 恢复默认设置：清掉全部 danmaku_ 配置（含自定义 API 与屏蔽词），
 /// 搜索记录/手动映射/本地导入不在此列。
