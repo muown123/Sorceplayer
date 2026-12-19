@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'screens/shell_page.dart';
 import 'services/app_settings.dart';
+import 'services/deep_link.dart';
 import 'services/plugin_guard.dart';
 
 Future<void> main() async {
@@ -13,6 +14,8 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache.maximumSize = 400;
   await AppSettings.load();
   runApp(const SorceApp());
+  // sorce:// 专用链接：冷启动链接等首帧 Navigator 就绪再处理
+  WidgetsBinding.instance.addPostFrameCallback((_) => DeepLink.init());
 }
 
 class SorceApp extends StatelessWidget {
@@ -120,7 +123,14 @@ class SorceApp extends StatelessWidget {
               textScaler: mq.textScaler.clamp(
                   minScaleFactor: 0.9, maxScaleFactor: 1.3),
             ),
-            child: child ?? const SizedBox.shrink(),
+            // 隐藏保活真人验证 WebView（静默通道）：验证一次后
+            // 同根域名后续请求走它同源 fetch，不再反复弹窗。
+            child: Stack(
+              children: [
+                child ?? const SizedBox.shrink(),
+                PluginGuard.hiddenWebViews(),
+              ],
+            ),
           );
         },
         home: const ShellPage(),
