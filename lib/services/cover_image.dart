@@ -8,7 +8,7 @@ import 'package:path_provider/path_provider.dart';
 
 /// 封面图磁盘缓存：Image.network 只有内存缓存，重启/翻页回来
 /// 全部重下。落盘到文档目录 cover_cache/，7 天有效，文件数
-/// 超 600 时删最旧 100 个。只用于封面/海报，不用于漫画正文页。
+/// 超 600 时删最旧 100 个。封面与漫画正文页共用（正文走 comic_cache/，上限更大）。
 /// 本地代理地址（127.0.0.1 加密封面解密）不落盘，走原路径。
 class CoverImage extends StatefulWidget {
   final String url;
@@ -21,6 +21,10 @@ class CoverImage extends StatefulWidget {
   /// 不把原图整张解进内存，滚动明显更顺。
   final int cacheWidth;
   final Widget placeholder;
+  final String cacheDirName;
+  final int maxBytes;
+  final int maxFiles;
+  final bool showProgress;
 
   const CoverImage({
     super.key,
@@ -31,6 +35,10 @@ class CoverImage extends StatefulWidget {
     this.fit = BoxFit.cover,
     this.cacheWidth = 360,
     required this.placeholder,
+    this.cacheDirName = 'cover_cache',
+    this.maxBytes = 5 * 1024 * 1024,
+    this.maxFiles = 600,
+    this.showProgress = false,
   });
 
   @override
@@ -40,7 +48,31 @@ class CoverImage extends StatefulWidget {
 class _CoverImageState extends State<CoverImage> {
   static final _client = http.Client();
   static final _inflight = <String, Future<File?>>{};
-  static bool _pruned = false;
+  static final _prunedDirs = <String>{};
+
+  /// 预下载到磁盘缓存（并发由调用方控制），失败静默。
+  static Future<void> prefetch(String url, Map<String,String> headers,
+      {String cacheDirName='comic_cache', int maxBytes=25*1024*1024, int maxFiles=2000}) async {
+    if (!url.startsWith('http') || url.contains('127.0.0.1')) return;
+    final h = headers.entries.map((e) => '${e.key}:${e.value}').join('|');
+    final key = sha256.convert('$url|$h'.codeUnits).toString();
+    await _fetch(key, url, headers, cacheDirName, maxBytes, maxFiles);
+  }
+
+  /// 并发预载一批图片（默认 4 并发），不阻塞 UI。
+  static void prefetchAll(List<({String url, Map<String,String> headers})> imgs,
+      {int concurrency = 4}) {
+    var i = 0;
+    Future<void> worker() async {
+      while (i < imgs.length) {
+        final img = imgs[i++];
+        await prefetch(img.url, img.headers);
+      }
+    }
+    for (var w = 0; w < concurrency && w < imgs.length; w++) {
+      unawaited(worker());
+    }
+  }
 
   File? _file;
 
@@ -70,17 +102,18 @@ class _CoverImageState extends State<CoverImage> {
   }
 
   Future<void> _load() async {
-    final f = await _fetch(_key, widget.url, widget.headers);
+    final f = await _fetch(_key, widget.url, widget.headers, widget.cacheDirName, widget.maxBytes, widget.maxFiles);
     if (!mounted) return;
     setState(() => _file = f);
   }
 
-  static Future<File?> _fetch(
-      String key, String url, Map<String, String> headers) {
+  static Future<File?> _fetch(String key, String url,
+      Map<String, String> headers, String cacheDirName, int maxBytes,
+      int maxFiles) {
     return _inflight.putIfAbsent(key, () async {
       try {
         final dir = await getApplicationDocumentsDirectory();
-        final cacheDir = Directory('${dir.path}/cover_cache');
+        final cacheDir = Directory('${dir.path}/$cacheDirName');
         final file = File('${cacheDir.path}/$key.img');
         if (await file.exists()) {
           final age = DateTime.now().difference(await file.lastModified());
@@ -88,24 +121,45 @@ class _CoverImageState extends State<CoverImage> {
             return file;
           }
         }
-        final resp = await _client
-            .get(Uri.parse(url), headers: {
-              'User-Agent':
-                  'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36',
-              ...headers,
-            })
-            .timeout(const Duration(seconds: 15));
+        // 防盗链：源没给 Referer 时补图片域名根作 Referer。
+        final hdrs = <String, String>{
+          'User-Agent':
+              'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36',
+          'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
+          ...headers,
+        };
+        if (!hdrs.keys.any((k) => k.toLowerCase() == 'referer')) {
+          final u = Uri.tryParse(url);
+          if (u != null && u.host.isNotEmpty) {
+            hdrs['Referer'] = '${u.scheme}://${u.host}/';
+          }
+        }
+        http.Response? resp;
+        for (var attempt = 0; attempt < 3; attempt++) {
+          try {
+            resp = await _client
+                .get(Uri.parse(url), headers: hdrs)
+                .timeout(const Duration(seconds: 20));
+            if (resp.statusCode == 200) break;
+            if (resp.statusCode < 500 && resp.statusCode != 429) break;
+          } catch (_) {
+            if (attempt == 2) rethrow;
+          }
+          await Future<void>.delayed(
+              Duration(milliseconds: 400 * (attempt + 1)));
+        }
+        if (resp == null) return null;
         final type = resp.headers['content-type'] ?? '';
         // 防把 WAF 的 HTML 拦截页当封面缓存下来。
         if (resp.statusCode != 200 ||
             resp.bodyBytes.isEmpty ||
-            resp.bodyBytes.length > 5 * 1024 * 1024 ||
+            resp.bodyBytes.length > maxBytes ||
             (type.isNotEmpty && !type.startsWith('image/'))) {
           return null;
         }
         await cacheDir.create(recursive: true);
         await file.writeAsBytes(resp.bodyBytes, flush: false);
-        unawaited(_prune(cacheDir));
+        unawaited(_prune(cacheDir, maxFiles));
         return file;
       } catch (_) {
         return null;
@@ -115,18 +169,18 @@ class _CoverImageState extends State<CoverImage> {
     });
   }
 
-  static Future<void> _prune(Directory dir) async {
-    if (_pruned) return;
-    _pruned = true;
+  static Future<void> _prune(Directory dir, int maxFiles) async {
+    if (_prunedDirs.contains(dir.path)) return;
+    _prunedDirs.add(dir.path);
     try {
       final files = await dir.list().where((e) => e is File).cast<File>().toList();
-      if (files.length <= 600) return;
+      if (files.length <= maxFiles) return;
       final stats = <(File, DateTime)>[];
       for (final f in files) {
         stats.add((f, await f.lastModified()));
       }
       stats.sort((a, b) => a.$2.compareTo(b.$2));
-      for (final (f, _) in stats.take(100)) {
+      for (final (f, _) in stats.take(stats.length - maxFiles + 100)) {
         try {
           await f.delete();
         } catch (_) {}
@@ -153,7 +207,11 @@ class _CoverImageState extends State<CoverImage> {
       return SizedBox(
         width: widget.width,
         height: widget.height,
-        child: widget.placeholder,
+        child: widget.showProgress
+            ? const SizedBox(
+                height: 240,
+                child: Center(child: CircularProgressIndicator()))
+            : widget.placeholder,
       );
     }
     return Image.file(
