@@ -1,13 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:file_picker/file_picker.dart' show FileType;
+import 'package:file_picker/file_picker.dart' show FilePickerResult, FileType;
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
+import '../widgets/confirm_delete.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
+import '../services/deep_link.dart';
 import '../services/file_pick.dart';
 import '../services/emby_spider.dart';
 import '../services/source_router.dart';
@@ -18,13 +20,17 @@ import '../services/zip_import.dart';
 import '../services/tvbox.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
+import 'emby_add_page.dart';
 import 'group_picker.dart';
+import 'html_page.dart';
 import 'live_page.dart';
+import 'local_media_page.dart';
 import 'media_pages.dart';
 import 'name_remark_dialog.dart';
 import 'settings_page.dart';
 import 'source_config_page.dart';
 import 'player_page.dart';
+import 'scan_page.dart';
 import 'search_page.dart';
 import 'site_page.dart';
 
@@ -48,6 +54,16 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     _load();
+    // sorce:// 专用链接添加源后刷新列表（本页 IndexedStack 保活）
+    DeepLink.revision.addListener(_onDeepLinkAdded);
+  }
+
+  void _onDeepLinkAdded() => _load();
+
+  @override
+  void dispose() {
+    DeepLink.revision.removeListener(_onDeepLinkAdded);
+    super.dispose();
   }
 
   Future<void> _load() async {
@@ -263,6 +279,24 @@ class _HomePageState extends State<HomePage> {
         _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
         return;
       }
+      if (detected.format == 'rexenc') {
+        // REXENC：AES-256-GCM，内容密钥被 Rex 主密钥包裹，
+        // Sorce 无主密钥无法解密，添加时就说清，不存进去点开才报错。
+        _toast('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，请添加明文版 .js 链接');
+        return;
+      }
+      if (detected.format == 'rex' && !asked.userNamed) {
+        // Rex 明文模块链接：用 WidgetMetadata.title 自动命名
+        final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
+            .firstMatch(text)
+            ?.group(1);
+        if (title != null && title.isNotEmpty) {
+          await _saveSub(asked.copyWith(name: title));
+          await _load();
+          _toast('已添加 Rex 模块「$title」');
+          return;
+        }
+      }
       if (detected.target == 'live') {
         await _saveLive(asked);
         _toast('已导入${detected.label}，到直播源打开');
@@ -315,6 +349,12 @@ class _HomePageState extends State<HomePage> {
               onTap: () => Navigator.pop(ctx, 'sub'),
             ),
             ListTile(
+              leading: const Icon(Icons.qr_code_scanner),
+              title: const Text('扫码添加'),
+              subtitle: const Text('扫 sorce:// 专用链接或订阅链接二维码'),
+              onTap: () => Navigator.pop(ctx, 'scan'),
+            ),
+            ListTile(
               leading: const Icon(Icons.file_upload_outlined),
               title: const Text('导入文件'),
               subtitle: const Text(
@@ -328,6 +368,12 @@ class _HomePageState extends State<HomePage> {
               onTap: () => Navigator.pop(ctx, 'dbfolder'),
             ),
             ListTile(
+              leading: const Icon(Icons.language_outlined),
+              title: const Text('打开网页 / HTML'),
+              subtitle: const Text('粘贴网页链接在 App 内浏览，可提取视频/图片'),
+              onTap: () => Navigator.pop(ctx, 'html'),
+            ),
+            ListTile(
               leading: const Icon(Icons.dns_outlined),
               title: const Text('添加 Emby / Jellyfin 服务器'),
               subtitle: const Text('服务器地址 + 账号密码登录'),
@@ -338,9 +384,23 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (v == 'sub') await _addSubscription();
+    if (v == 'scan' && mounted) {
+      await Navigator.push(
+          context, MaterialPageRoute(builder: (_) => const ScanPage()));
+    }
     if (v == 'pyfile') await _importFile();
     if (v == 'dbfolder') await _importDbFolder();
     if (v == 'emby') await _addEmby();
+    if (v == 'html') {
+      final asked = await _askSource('打开网页 / HTML', '粘贴网页链接');
+      if (asked != null && mounted) {
+        await Navigator.push(
+            context,
+            MaterialPageRoute(
+                builder: (_) => HtmlPage(
+                    title: asked.name, url: TvBox.normalizeUrl(asked.url))));
+      }
+    }
   }
 
   Future<void> _saveSub(Subscription sub) async {
@@ -505,14 +565,20 @@ class _HomePageState extends State<HomePage> {
   Future<void> _importFile() async {
     // withData:false —— 1.1GB 数据库 zip/db 不能整文件读进内存，
     // 大文件走路径流式复制/解压，小源文件才读字节识别。
-    final result = await FilePick.pick(
-      type: FileType.custom,
-      allowedExtensions: [
-        'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3',
-        'zip'
-      ],
-      withData: false,
-    );
+    FilePickerResult? result;
+    try {
+      result = await FilePick.pick(
+        type: FileType.custom,
+        allowedExtensions: [
+          'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3', 'html', 'htm',
+          'zip'
+        ],
+        withData: false,
+      );
+    } catch (e) {
+      _toast('$e'.replaceFirst('Exception: ', ''));
+      return;
+    }
     final f = result?.files.single;
     if (f == null) return;
     try {
@@ -744,84 +810,38 @@ class _HomePageState extends State<HomePage> {
         : '已识别${detected.label}并保存，引擎待接入');
   }
 
-  /// 添加 Emby/Jellyfin 服务器：地址+账号密码，登录成功存 token
-  /// 到源配置，订阅条目 url 形如 emby://http://host:8096。
+  /// 添加 Emby/Jellyfin 服务器：独立添加页（主机/路径/端口/HTTPS/
+  /// 备用线路，剪贴板地址自动填），登录成功存 token 到源配置，
+  /// 订阅条目 url 形如 emby://https://host。
   Future<void> _addEmby() async {
-    final nameCtl = TextEditingController();
-    final serverCtl = TextEditingController();
-    final userCtl = TextEditingController();
-    final passCtl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('添加 Emby / Jellyfin 服务器'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: nameCtl,
-                decoration:
-                    const InputDecoration(labelText: '名称（可空）'),
-              ),
-              TextField(
-                controller: serverCtl,
-                decoration: const InputDecoration(
-                    labelText: '服务器地址',
-                    hintText: 'http://192.168.1.10:8096'),
-                keyboardType: TextInputType.url,
-              ),
-              TextField(
-                controller: userCtl,
-                decoration: const InputDecoration(labelText: '用户名'),
-              ),
-              TextField(
-                controller: passCtl,
-                obscureText: true,
-                decoration: const InputDecoration(labelText: '密码'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('登录并添加')),
-        ],
-      ),
+    final r = await Navigator.push<EmbyAddResult>(
+      context,
+      MaterialPageRoute(builder: (_) => const EmbyAddPage()),
     );
-    if (ok != true || !mounted) return;
-    var server = serverCtl.text.trim().replaceAll(RegExp(r'/+$'), '');
-    if (server.isEmpty || userCtl.text.trim().isEmpty) {
-      _toast('服务器地址和用户名不能为空');
-      return;
-    }
-    if (!server.startsWith('http://') && !server.startsWith('https://')) {
-      server = 'http://$server';
-    }
+    if (r == null || !mounted) return;
+    _toast('正在登录服务器…');
     try {
       final serverName = await EmbySpider.login(
-        server: server,
-        username: userCtl.text.trim(),
-        password: passCtl.text,
+        server: r.server,
+        username: r.username,
+        password: r.password,
+        backups: r.backups,
       );
-      final name = nameCtl.text.trim().isNotEmpty
-          ? nameCtl.text.trim()
+      final name = r.name.isNotEmpty
+          ? r.name
           : (serverName.isNotEmpty
               ? serverName
-              : (Uri.tryParse(server)?.host ?? server));
+              : (Uri.tryParse(r.server)?.host ?? r.server));
       await _saveSub(Subscription(
         name: name,
-        url: 'emby://$server',
-        userNamed: nameCtl.text.trim().isNotEmpty,
+        url: 'emby://${r.server}',
+        remark: r.remark,
+        userNamed: r.name.isNotEmpty,
       ));
       await _load();
       _toast('已添加服务器「$name」');
     } catch (e) {
-      _toast('登录失败：$e');
+      _toast('添加失败：${EmbySpider.friendlyError(e, r.server)}');
     }
   }
 
@@ -1005,6 +1025,12 @@ class _HomePageState extends State<HomePage> {
     } else if (v == 'group') {
       await _moveToGroup(i, isLive);
     } else if (v == 'delete') {
+      if (!mounted) return;
+      final ok = await confirmDelete(context,
+          title: isLive ? '删除直播源' : '删除订阅',
+          content:
+              '删除「${list[i].name}」？${isLive ? '该直播源' : '该订阅及其全部站点'}将从列表移除，之后需重新添加。');
+      if (!ok || !mounted) return;
       final next = [...list]..removeAt(i);
       setState(() {
         if (isLive) {
@@ -1081,6 +1107,11 @@ class _HomePageState extends State<HomePage> {
         if (idx >= entries.length - 1) return;
         entries.insert(idx + 1, entries.removeAt(idx));
       case 'delete':
+        if (!mounted) return;
+        final ok = await confirmDelete(context,
+            title: '删除${kind.label}源',
+            content: '删除「${entry.name}」？该${kind.label}源将从列表移除，之后需重新添加。');
+        if (!ok || !mounted) return;
         entries.removeAt(idx);
         MediaSources.invalidateCaches();
       default:
@@ -1382,6 +1413,12 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (delete && result == true && picked.isNotEmpty) {
+      if (!mounted) return;
+      final names = picked.map((i) => _subs[i].name).join('、');
+      final ok = await confirmDelete(context,
+          title: '批量删除订阅',
+          content: '删除选中的 ${picked.length} 个订阅（$names）？之后需重新添加。');
+      if (!ok || !mounted) return;
       setState(() {
         _subs = [
           for (var i = 0; i < _subs.length; i++)
@@ -1425,21 +1462,6 @@ class _HomePageState extends State<HomePage> {
     await _load();
   }
 
-  Future<void> _playLocalFile() async {
-    final result = await FilePick.pick(type: FileType.video);
-    final f = result?.files.single;
-    if (f == null || f.path == null || !mounted) return;
-    await Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => PlayerPage(
-          title: f.name,
-          url: Uri.file(f.path!).toString(),
-          record: false,
-        ),
-      ),
-    );
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -1714,25 +1736,27 @@ class _HomePageState extends State<HomePage> {
                     _sectionHead('本地文件'),
                     _grid([
                       _gridCard(Icons.smartphone, Colors.lightBlue, '本机',
-                          '我的 iPhone', () => _soon('本机文件')),
+                          '我的 iPhone', () => openLocalDevice(context)),
                       _gridCard(Icons.create_new_folder_outlined,
                           cs.onSurfaceVariant, '添加文件夹', '',
-                          () => _soon('添加文件夹')),
+                          () => addLocalFolder(context)),
                       _gridCard(Icons.play_circle, Colors.lightBlue, '播放文件',
-                          '', _playLocalFile),
+                          '', () => playLocalFile(context)),
                       _gridCard(Icons.photo_library, Colors.blue, '从照片播放',
-                          '', () => _soon('从照片播放')),
+                          '', () => playFromPhotos(context)),
+                      _gridCard(Icons.link, Colors.teal, '播放链接',
+                          'm3u8 / mp4 直链', () => playFromLink(context)),
                     ]),
                   ],
                   if (show('账户')) ...[
                     _sectionHead('账户'),
                     _grid([
                       _gridCard(Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
-                          '未登录', () => _soon('哔哩哔哩登录')),
+                          '未接入', () => _soon('哔哩哔哩登录')),
                       _gridCard(Icons.music_note, cs.onSurfaceVariant, '抖音',
-                          '未登录', () => _soon('抖音登录')),
+                          '未接入', () => _soon('抖音登录')),
                       _gridCard(Icons.person, Colors.indigoAccent, '红果短剧',
-                          '未登录', () => _soon('红果短剧登录')),
+                          '未接入', () => _soon('红果短剧登录')),
                     ]),
                   ],
                   for (final kind in MediaKind.values)
@@ -1932,7 +1956,14 @@ class _SiteListPageState extends State<_SiteListPage> {
       (pinned: false, enabled: true, name: '', remark: '');
 
   /// 显示顺序：置顶在前、禁用沉底，其余保持订阅原序。
+  /// 缓存结果：itemBuilder 每行都取 _order，98 站订阅若每行
+  /// 重排一次是 98 次排序，进页卡顿。_prefs 变化时失效。
+  List<int>? _orderCache;
+  Object? _orderPrefsRef;
   List<int> get _order {
+    if (_orderCache != null && identical(_orderPrefsRef, _prefs)) {
+      return _orderCache!;
+    }
     final idx = List.generate(widget.sites.length, (i) => i);
     int rank(int i) {
       final p = _pref(widget.sites[i]);
@@ -1943,7 +1974,8 @@ class _SiteListPageState extends State<_SiteListPage> {
       final d = rank(a) - rank(b);
       return d != 0 ? d : a - b;
     });
-    return idx;
+    _orderPrefsRef = _prefs;
+    return _orderCache = idx;
   }
 
   @override
@@ -2040,7 +2072,7 @@ class _SiteListPageState extends State<_SiteListPage> {
       if (mounted) setState(() {});
       final sw = Stopwatch()..start();
       try {
-        final spider = spiderFor(site);
+        final spider = await spiderForAsync(site);
         final (cats, vods) = spider != null
             ? await spider.home().timeout(const Duration(seconds: 20))
             : await TvBox.home(site).timeout(const Duration(seconds: 20));
@@ -2181,7 +2213,9 @@ class _SiteListPageState extends State<_SiteListPage> {
                       ? Navigator.push(
                           context,
                           MaterialPageRoute(
-                              builder: (_) => SitePage(site: site)),
+                              builder: (_) => site.type == 13
+                                  ? HtmlPage(title: site.name, url: site.api)
+                                  : SitePage(site: site)),
                         )
                       : ScaffoldMessenger.of(context).showSnackBar(
                           const SnackBar(

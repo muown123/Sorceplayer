@@ -1,10 +1,18 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models/models.dart';
 import '../services/cover_image.dart';
+import '../services/emby_spider.dart';
 import '../services/hls_proxy.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
+import '../services/tmdb.dart';
 import '../services/tvbox.dart';
 import '../widgets/responsive.dart';
 import 'player_page.dart';
@@ -26,6 +34,28 @@ class _DetailPageState extends State<DetailPage> {
   bool _fav = false;
   bool _watch = false;
 
+  /// TMDB 刮削结果（后台补全，不挡选集；失败保持 null 静默）。
+  TmdbInfo? _tmdb;
+  bool _tmdbStarted = false;
+  bool _tmdbBusy = false;
+
+  /// TMDB 相似推荐 / 预告片（匹配成功后后台拉，失败静默为空）。
+  List<TmdbInfo> _similar = const [];
+  List<TmdbVideo> _videos = const [];
+  int _tmdbExtrasFor = 0;
+
+  /// 观看状态：整部已看 / 看到第几集（本机 detail_watch_state，
+  /// 键=收藏 key）；_historyHit 为播放器写的续播历史（按片名匹配）。
+  int _watchedEp = 0;
+  bool _watchedAll = false;
+  WatchHistory? _historyHit;
+
+  /// 媒体信息展开后才探测（Emby 查 MediaSources，普通源解析
+  /// 第一集看 HLS variant/链接），不打开不花流量。
+  bool _mediaLoading = false;
+  List<({String title, List<(String, String)> rows})>? _mediaSections;
+  String? _mediaNote;
+
   Favorite get _favorite => Favorite(
         site: widget.site,
         vodId: widget.vod.id,
@@ -45,11 +75,12 @@ class _DetailPageState extends State<DetailPage> {
     Store.isInWatchlist(_favorite.key).then((v) {
       if (mounted) setState(() => _watch = v);
     });
+    _loadWatchState();
   }
 
   Future<void> _load() async {
     try {
-      final spider = spiderFor(widget.site);
+      final spider = await spiderForAsync(widget.site);
       final d = spider != null
           ? await spider.detail(widget.vod.id)
           : await TvBox.detail(widget.site, widget.vod.id);
@@ -60,13 +91,152 @@ class _DetailPageState extends State<DetailPage> {
         if (d == null) _error = '详情加载失败';
       });
       _prefetchFirstEpisode();
+      _scrapeTmdb();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error = '详情加载失败：$e';
       });
+      _scrapeTmdb();
     }
+  }
+
+  /// 详情出来后后台刮 TMDB 补评分/演员/剧照，不挡选集；
+  /// 无 key/未启用/无匹配/失败一律静默，页面照常。
+  void _scrapeTmdb() {
+    if (_tmdbStarted) return;
+    _tmdbStarted = true;
+    final vod = _detail ?? widget.vod;
+    Tmdb.scrape(vod.name, year: vod.year).then((info) {
+      if (!mounted || info == null) return;
+      setState(() => _tmdb = info);
+      _loadTmdbExtras(info);
+    }).catchError((_) {});
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /// AppBar TMDB 按钮：无 key 提示去设置填；有 key 弹候选
+  /// 列表手动选（已匹配时即重新匹配），选中刷新并更新缓存。
+  Future<void> _openTmdbMatch() async {
+    if (_tmdbBusy) return;
+    final settings = await TmdbSettings.load();
+    if (!mounted) return;
+    if (!settings.enabled) {
+      _toast('TMDB 刮削未启用，请在设置中开启');
+      return;
+    }
+    if (settings.apiKey.trim().isEmpty) {
+      _toast('请先在设置中填写 TMDB API Key');
+      return;
+    }
+    final vod = _detail ?? widget.vod;
+    final picked = await showModalBottomSheet<TmdbInfo>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(sheetCtx).size.height * 0.75,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+                child: Text(
+                  _tmdb == null
+                      ? 'TMDB 匹配：${vod.name}'
+                      : 'TMDB 重新匹配（当前：${_tmdb!.title}）',
+                  style: Theme.of(sheetCtx).textTheme.titleMedium,
+                ),
+              ),
+              Expanded(
+                child: FutureBuilder<List<TmdbInfo>>(
+                  future: Tmdb.searchCandidates(vod.name, year: vod.year),
+                  builder: (ctx, snap) {
+                    if (snap.connectionState != ConnectionState.done) {
+                      return const Center(child: CircularProgressIndicator());
+                    }
+                    final list = snap.data ?? const <TmdbInfo>[];
+                    if (list.isEmpty) {
+                      return const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Text('未找到候选：可能标题对不上或网络不通，'
+                              '可检查设置里的接口地址后重试'),
+                        ),
+                      );
+                    }
+                    return ListView.builder(
+                      itemCount: list.length,
+                      itemBuilder: (ctx, i) {
+                        final c = list[i];
+                        final meta = [
+                          if (c.year.isNotEmpty) c.year,
+                          c.mediaType == 'tv' ? '剧集' : '电影',
+                          if (c.rating > 0)
+                            '★ ${c.rating.toStringAsFixed(1)}',
+                        ].join(' · ');
+                        return ListTile(
+                          leading: c.posterUrl.isEmpty
+                              ? const SizedBox(
+                                  width: 40,
+                                  height: 56,
+                                  child: Icon(Icons.movie_outlined))
+                              : ClipRRect(
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: CoverImage(
+                                    url: c.posterUrl,
+                                    width: 40,
+                                    height: 56,
+                                    fit: BoxFit.cover,
+                                    cacheWidth: 120,
+                                    placeholder: const SizedBox(
+                                        width: 40,
+                                        height: 56,
+                                        child: Icon(Icons.movie_outlined)),
+                                  ),
+                                ),
+                          title: Text(c.title,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            [
+                              meta,
+                              if (c.overview.isNotEmpty) c.overview,
+                            ].join('\n'),
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          isThreeLine: c.overview.isNotEmpty,
+                          onTap: () => Navigator.pop(sheetCtx, c),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _tmdbBusy = true);
+    // 拉详情补全演员/剧照；详情失败就用候选简版，不白选。
+    final full = await Tmdb.detailById(picked.id, picked.mediaType);
+    final info = full ?? picked;
+    await Tmdb.cacheResult(vod.name, year: vod.year, info: info);
+    if (!mounted) return;
+    setState(() {
+      _tmdb = info;
+      _tmdbBusy = false;
+    });
+    _loadTmdbExtras(info);
+    _toast('已匹配 TMDB：${info.title}');
   }
 
   bool _isDirect(String url) =>
@@ -106,7 +276,7 @@ class _DetailPageState extends State<DetailPage> {
       return (url: hit.url, headers: hit.headers);
     }
     var headers = <String, String>{};
-    final spider = spiderFor(widget.site);
+    final spider = await spiderForAsync(widget.site);
     if (spider != null && !_isDirect(url)) {
       try {
         final r = await spider.play(line, url);
@@ -142,6 +312,619 @@ class _DetailPageState extends State<DetailPage> {
     return (url: url, headers: headers);
   }
 
+  /// TMDB 匹配成功后拉相似推荐+预告片；换了匹配对象时
+  /// 旧结果作废（按 id 校验），失败保持空、区块不显示。
+  void _loadTmdbExtras(TmdbInfo info) {
+    if (_tmdbExtrasFor == info.id) return;
+    _tmdbExtrasFor = info.id;
+    setState(() {
+      _similar = const [];
+      _videos = const [];
+    });
+    Tmdb.similar(info.id, info.mediaType).then((list) {
+      if (mounted && _tmdbExtrasFor == info.id) {
+        setState(() => _similar = list);
+      }
+    }).catchError((_) {});
+    Tmdb.videos(info.id, info.mediaType).then((list) {
+      if (mounted && _tmdbExtrasFor == info.id) {
+        setState(() => _videos = list);
+      }
+    }).catchError((_) {});
+  }
+
+  // ---------- 观看状态：已观看 / 追剧进度 / 清除进度 ----------
+
+  static const _watchStateKey = 'detail_watch_state';
+
+  Future<void> _loadWatchState() async {
+    try {
+      final list = await Store.loadJsonList(_watchStateKey);
+      for (final e in list) {
+        if ('${e['key'] ?? ''}' == _favorite.key) {
+          if (!mounted) return;
+          setState(() {
+            _watchedEp = (e['ep'] as num?)?.toInt() ?? 0;
+            _watchedAll = e['all'] == true;
+          });
+          break;
+        }
+      }
+      // 播放器历史按片名匹配（历史里没有站点快照，只有标题+集名+url）
+      final hist = await Store.loadHistory();
+      for (final h in hist) {
+        if (h.title == widget.vod.name) {
+          if (mounted) setState(() => _historyHit = h);
+          break;
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveWatchState(int ep, bool all) async {
+    setState(() {
+      _watchedEp = ep;
+      _watchedAll = all;
+    });
+    try {
+      final list = await Store.loadJsonList(_watchStateKey)
+        ..removeWhere((e) => '${e['key'] ?? ''}' == _favorite.key);
+      if (ep > 0 || all) {
+        list.insert(0, {
+          'key': _favorite.key,
+          'name': widget.vod.name,
+          'ep': ep,
+          'all': all,
+          'at': DateTime.now().millisecondsSinceEpoch,
+        });
+      }
+      await Store.saveJsonList(_watchStateKey, list.take(500).toList());
+    } catch (_) {}
+  }
+
+  int get _maxEpisodes => (_detail ?? widget.vod)
+      .episodes
+      .fold(0, (m, line) => math.max(m, line.$2.length));
+
+  Future<void> _markWatchedAll() async {
+    await _saveWatchState(_maxEpisodes, true);
+    _toast('已标记整部已观看');
+  }
+
+  /// 追剧进度编辑：拖到看到第几集（0=没看，拉满=整部看完）。
+  Future<void> _editWatchedEp() async {
+    final maxEp = _maxEpisodes;
+    if (maxEp <= 0) {
+      _toast('暂无选集，无法设置看到第几集');
+      return;
+    }
+    var value = (_watchedAll ? maxEp : _watchedEp).clamp(0, maxEp).toDouble();
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: const Text('追剧进度'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(value <= 0
+                  ? '还没开始看'
+                  : value >= maxEp
+                      ? '已看完全部 $maxEp 集'
+                      : '看到第 ${value.round()} 集 / 共 $maxEp 集'),
+              Slider(
+                value: value,
+                min: 0,
+                max: maxEp.toDouble(),
+                divisions: maxEp <= 200 ? maxEp : null,
+                onChanged: (v) => setLocal(() => value = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, value.round()),
+                child: const Text('保存')),
+          ],
+        ),
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _saveWatchState(picked, picked >= maxEp);
+    _toast(picked <= 0
+        ? '已清除追剧进度'
+        : picked >= maxEp
+            ? '已标记整部已观看'
+            : '已设为看到第 $picked 集');
+  }
+
+  /// 清除进度：本页观看状态 + 同名播放历史（续播位置）一并清。
+  /// 追剧新集基线（follow counts）不动，免得误报新集。
+  Future<void> _clearProgress() async {
+    await _saveWatchState(0, false);
+    try {
+      final hist = await Store.loadHistory();
+      for (final h in hist) {
+        if (h.title == widget.vod.name) await Store.removeHistory(h.url);
+      }
+    } catch (_) {}
+    if (mounted) setState(() => _historyHit = null);
+    _toast('已清除观看进度');
+  }
+
+  String get _watchStateLabel {
+    if (_watchedAll) return '已看完';
+    if (_watchedEp > 0) {
+      return _maxEpisodes > 0
+          ? '看到第 $_watchedEp 集 / 共 $_maxEpisodes 集'
+          : '看到第 $_watchedEp 集';
+    }
+    final h = _historyHit;
+    if (h != null && h.positionSec > 0) {
+      final pct = h.durationSec > 0
+          ? ' ${(h.progress * 100).round()}%'
+          : '';
+      return '上次看到 ${h.episode.isEmpty ? '' : '${h.episode} '}$pct'.trim();
+    }
+    return '未观看';
+  }
+
+  // ---------- 其他来源：跨源同名搜索 ----------
+
+  /// 打开跨源搜索面板。excludeCurrent=true 找同片其他来源
+  /// （排除当前站）；相似推荐点击时传 false、keyword=推荐片名。
+  void _openCrossSearch(String keyword, {required bool excludeCurrent}) {
+    final pageContext = context;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => _CrossSourceSheet(
+        keyword: keyword,
+        year: excludeCurrent ? (_detail ?? widget.vod).year : null,
+        excludeSiteId:
+            excludeCurrent ? '${widget.site.key}|${widget.site.api}' : null,
+        excludeVodKey: excludeCurrent ? _favorite.key : null,
+        onPick: (site, vod) {
+          Navigator.pop(sheetCtx);
+          Navigator.push(
+            pageContext,
+            MaterialPageRoute(
+                builder: (_) => DetailPage(site: site, vod: vod)),
+          );
+        },
+      ),
+    );
+  }
+
+  // ---------- 媒体信息 ----------
+
+  static String _fmtBytes(int bytes) {
+    if (bytes <= 0) return '未知';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    var v = bytes.toDouble();
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return '${v.toStringAsFixed(v >= 100 ? 0 : 1)} ${units[i]}';
+  }
+
+  static String _fmtBitrate(int bps) {
+    if (bps <= 0) return '未知';
+    if (bps >= 1000000) return '${(bps / 1000000).toStringAsFixed(1)} Mbps';
+    return '${(bps / 1000).round()} kbps';
+  }
+
+  static String _fmtRuntime(int sec) {
+    if (sec <= 0) return '未知';
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final s = sec % 60;
+    return h > 0 ? '$h 小时 $m 分' : (m > 0 ? '$m 分 $s 秒' : '$s 秒');
+  }
+
+  /// 展开「媒体信息」时才探测：Emby 查 MediaSources 全量；
+  /// 普通源解析第一集，HLS 看 master variant，文件直链看
+  /// 响应头大小/类型，链接里的 1080p/H265 等标注作推断显示。
+  /// 拿不到的字段一律「未知」，不编造。
+  Future<void> _loadMediaInfo() async {
+    if (_mediaLoading || _mediaSections != null) return;
+    setState(() => _mediaLoading = true);
+    final vod = _detail ?? widget.vod;
+    try {
+      if (widget.site.type == 9) {
+        final spider = await spiderForAsync(widget.site);
+        final epId = vod.episodes.isNotEmpty &&
+                vod.episodes.first.$2.isNotEmpty
+            ? vod.episodes.first.$2.first.$2
+            : vod.id;
+        final infos = spider is EmbySpider
+            ? await spider.mediaInfo(epId)
+            : const <EmbyMediaInfo>[];
+        if (!mounted) return;
+        setState(() {
+          _mediaLoading = false;
+          _mediaSections = [
+            for (var i = 0; i < infos.length; i++)
+              _embySection(infos[i], i, infos.length),
+          ];
+          _mediaNote = infos.isEmpty
+              ? '服务器未返回 MediaSources（可能未登录或该集无媒体文件），信息未知'
+              : (vod.episodes.length > 1 ||
+                      (vod.episodes.isNotEmpty &&
+                          vod.episodes.first.$2.length > 1)
+                  ? '以下为第一集的媒体信息'
+                  : null);
+        });
+        return;
+      }
+      final section = await _probeGenericMedia(vod);
+      if (!mounted) return;
+      setState(() {
+        _mediaLoading = false;
+        _mediaSections = [section.$1];
+        _mediaNote = section.$2;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _mediaLoading = false;
+        _mediaSections = const [];
+        _mediaNote = '媒体信息探测失败：$e';
+      });
+    }
+  }
+
+  ({String title, List<(String, String)> rows}) _embySection(
+      EmbyMediaInfo info, int index, int total) {
+    final rows = <(String, String)>[];
+    String orUnknown(String v) => v.trim().isEmpty ? '未知' : v.trim();
+    final videos = info.streams.where((s) => s.type == 'Video').toList();
+    final audios = info.streams.where((s) => s.type == 'Audio').toList();
+    final subs = info.streams.where((s) => s.type == 'Subtitle').toList();
+    final v = videos.isEmpty ? null : videos.first;
+    rows.add((
+      '分辨率',
+      v != null && v.width > 0 && v.height > 0
+          ? '${v.width} × ${v.height}'
+          : '未知'
+    ));
+    rows.add((
+      '视频编码',
+      v == null
+          ? '未知'
+          : orUnknown([
+              v.codec.toUpperCase(),
+              if (v.profile.isNotEmpty) v.profile,
+            ].join(' '))
+    ));
+    rows.add(('总码率', _fmtBitrate(info.bitrate)));
+    if (v != null && v.bitrate > 0) {
+      rows.add(('视频码率', _fmtBitrate(v.bitrate)));
+    }
+    rows.add((
+      '帧率',
+      v != null && v.frameRate > 0
+          ? '${v.frameRate.toStringAsFixed(v.frameRate % 1 == 0 ? 0 : 3)} fps'
+          : '未知'
+    ));
+    rows.add(('位深', v != null && v.bitDepth > 0 ? '${v.bitDepth} bit' : '未知'));
+    rows.add((
+      '色彩',
+      v == null
+          ? '未知'
+          : orUnknown([
+              if (v.videoRange.isNotEmpty) v.videoRange,
+              if (v.colorSpace.isNotEmpty) v.colorSpace,
+              if (v.colorTransfer.isNotEmpty) v.colorTransfer,
+            ].join(' / '))
+    ));
+    for (final a in audios) {
+      rows.add((
+        '音频${a.isDefault ? '（默认）' : ''}',
+        orUnknown([
+          if (a.codec.isNotEmpty) a.codec.toUpperCase(),
+          if (a.channelLayout.isNotEmpty)
+            a.channelLayout
+          else if (a.channels > 0)
+            '${a.channels} 声道',
+          if (a.bitrate > 0) _fmtBitrate(a.bitrate),
+          if (a.sampleRate > 0) '${a.sampleRate} Hz',
+          if (a.language.isNotEmpty) a.language,
+        ].join(' · '))
+      ));
+    }
+    if (audios.isEmpty) rows.add(('声道', '未知'));
+    for (final s in subs) {
+      rows.add((
+        '字幕${s.isDefault ? '（默认）' : ''}',
+        orUnknown([
+          if (s.codec.isNotEmpty) s.codec,
+          if (s.language.isNotEmpty) s.language,
+          if (s.displayTitle.isNotEmpty) s.displayTitle,
+        ].join(' · '))
+      ));
+    }
+    rows.add(('时长', _fmtRuntime(info.runtimeSec)));
+    rows.add(('文件大小', _fmtBytes(info.sizeBytes)));
+    rows.add(('容器', orUnknown(info.container.toUpperCase())));
+    rows.add(('路径', orUnknown(info.path)));
+    return (
+      title: total > 1
+          ? '版本 ${index + 1}${info.name.isNotEmpty ? '：${info.name}' : ''}'
+          : (info.name.isNotEmpty ? info.name : '媒体文件'),
+      rows: rows,
+    );
+  }
+
+  /// 普通源探测：返回（区块，备注）。只解析第一集地址并读
+  /// HLS 清单/响应头，不下载媒体本体。
+  Future<(({String title, List<(String, String)> rows}), String?)>
+      _probeGenericMedia(Vod vod) async {
+    final rows = <(String, String)>[];
+    if (vod.episodes.isEmpty || vod.episodes.first.$2.isEmpty) {
+      return (
+        (
+          title: '媒体信息',
+          rows: [('分辨率', '未知'), ('编码', '未知'), ('码率', '未知')]
+        ),
+        '暂无选集，无法探测播放链接'
+      );
+    }
+    final (line, eps) = vod.episodes.first;
+    final (epName, rawUrl) = eps.first;
+    final r = await _resolve(line, epName, rawUrl, quiet: true);
+    if (r == null) {
+      return (
+        (
+          title: '媒体信息',
+          rows: [('分辨率', '未知'), ('编码', '未知'), ('码率', '未知')]
+        ),
+        '第一集播放地址解析失败（可能需嗅探），媒体信息未知'
+      );
+    }
+    final url = r.url;
+    final uri = Uri.tryParse(url);
+    // 路径不带查询串：签名参数不展示、不外泄。
+    final displayPath = uri == null
+        ? '未知'
+        : '${uri.scheme}://${uri.host}${uri.path}';
+    final lower = url.toLowerCase();
+    // 链接标注推断（文件名里的 1080p/H265/HDR 等），明确标推断。
+    final inferred = <String>[];
+    final resToken =
+        RegExp(r'(2160|1440|1080|720|480|360)p').firstMatch(lower);
+    if (resToken != null) inferred.add('${resToken.group(1)}p');
+    if (lower.contains('4k') || lower.contains('uhd')) inferred.add('4K');
+    if (RegExp(r'hevc|h\.?265|x265').hasMatch(lower)) inferred.add('HEVC');
+    if (RegExp(r'avc|h\.?264|x264').hasMatch(lower)) inferred.add('H.264');
+    if (lower.contains('hdr')) inferred.add('HDR');
+    if (lower.contains('dolby') || lower.contains('dovi')) {
+      inferred.add('杜比视界');
+    }
+
+    String? note;
+    var gotVariant = false;
+    if (lower.contains('.m3u8')) {
+      rows.add(('容器', 'HLS（m3u8）'));
+      try {
+        final text = await _fetchTextCapped(url, r.headers);
+        final variants = _parseHlsVariants(text);
+        if (variants.isNotEmpty) {
+          gotVariant = true;
+          variants.sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
+          for (var i = 0; i < variants.length; i++) {
+            final v = variants[i];
+            rows.add((
+              variants.length > 1 ? '档位 ${i + 1}' : '分辨率',
+              [
+                if (v.resolution.isNotEmpty) v.resolution else '分辨率未知',
+                if (v.bandwidth > 0) _fmtBitrate(v.bandwidth),
+                if (v.codecs.isNotEmpty) v.codecs,
+                if (v.frameRate > 0)
+                  '${v.frameRate.toStringAsFixed(v.frameRate % 1 == 0 ? 0 : 3)} fps',
+                if (v.videoRange.isNotEmpty) v.videoRange,
+              ].join(' · ')
+            ));
+          }
+          final audio = _parseHlsAudio(text);
+          rows.add(('声道', audio.isEmpty ? '未知' : audio));
+        } else {
+          // 单档 media playlist：清单里没有分辨率/码率，别编。
+          final segSec = RegExp(r'#EXTINF:([0-9.]+)')
+              .allMatches(text)
+              .fold<double>(
+                  0, (sum, m) => sum + (double.tryParse(m.group(1)!) ?? 0));
+          if (segSec > 0) rows.add(('时长', _fmtRuntime(segSec.round())));
+          note = '单档 HLS 清单未声明分辨率/码率，以下为未知';
+        }
+      } catch (e) {
+        note = 'HLS 清单读取失败（$e），分辨率/码率未知';
+      }
+    } else {
+      final ext = uri != null && uri.path.contains('.')
+          ? uri.path.split('.').last.toUpperCase()
+          : '';
+      rows.add(('容器', ext.isEmpty ? '未知' : ext));
+      // 文件直链：Range 探 1 字节拿总大小/类型，不下本体。
+      // 流式请求只读响应头就断开：服务器忽略 Range 时
+      // 也不会把整个文件下下来。
+      final client = http.Client();
+      try {
+        final req = http.Request('GET', Uri.parse(url))
+          ..headers.addAll({...r.headers, 'Range': 'bytes=0-0'});
+        final resp =
+            await client.send(req).timeout(const Duration(seconds: 10));
+        final range = resp.headers['content-range'] ?? '';
+        final total = RegExp(r'/(\d+)\s*$').firstMatch(range);
+        final len = total != null
+            ? int.tryParse(total.group(1)!) ?? 0
+            : (resp.statusCode == 200
+                ? int.tryParse(resp.headers['content-length'] ?? '') ?? 0
+                : 0);
+        rows.add(('文件大小', _fmtBytes(len)));
+        final ctype = resp.headers['content-type'] ?? '';
+        if (ctype.isNotEmpty) rows.add(('类型', ctype.split(';').first));
+        await resp.stream.listen((_) {}).cancel();
+      } catch (_) {
+        rows.add(('文件大小', '未知'));
+      } finally {
+        client.close();
+      }
+    }
+    if (!gotVariant) {
+      rows.add(('分辨率', '未知'));
+      rows.add(('编码', '未知'));
+      rows.add(('码率', '未知'));
+      rows.add(('帧率', '未知'));
+      rows.add(('位深 / 色彩', '未知'));
+      if (!rows.any((e) => e.$1 == '声道')) rows.add(('声道', '未知'));
+    } else {
+      rows.add(('位深', '未知（HLS 清单未声明）'));
+    }
+    if (inferred.isNotEmpty) {
+      rows.add(('链接标注（推断）', inferred.join(' · ')));
+    }
+    rows.add(('路径', displayPath));
+    note ??= '普通源仅能从播放链接/HLS 清单推断，实际画质以播放为准';
+    return ((title: '第一集 · $line', rows: rows), note);
+  }
+
+  /// 读文本并截断（HLS 清单一般几 KB，上限 512KB 防异常大响应）。
+  Future<String> _fetchTextCapped(
+      String url, Map<String, String> headers) async {
+    final client = http.Client();
+    try {
+      final req = http.Request('GET', Uri.parse(url))
+        ..headers.addAll(headers);
+      final resp =
+          await client.send(req).timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) {
+        throw Exception('HTTP ${resp.statusCode}');
+      }
+      final bytes = <int>[];
+      await for (final chunk in resp.stream.timeout(
+          const Duration(seconds: 10))) {
+        bytes.addAll(chunk);
+        if (bytes.length > 512 * 1024) break;
+      }
+      return utf8.decode(bytes, allowMalformed: true);
+    } finally {
+      client.close();
+    }
+  }
+
+  List<
+      ({
+        int bandwidth,
+        String resolution,
+        String codecs,
+        double frameRate,
+        String videoRange
+      })> _parseHlsVariants(String text) {
+    String attr(String line, String name) {
+      // 前缀 (^|,) 防 AVERAGE-BANDWIDTH 被 BANDWIDTH 误匹配
+      final m =
+          RegExp('(?:^|,)$name=("[^"]*"|[^,]*)').firstMatch(line);
+      return (m?.group(1) ?? '').replaceAll('"', '').trim();
+    }
+
+    String codecName(String codecs) {
+      final names = <String>[];
+      for (final c in codecs.split(',')) {
+        final t = c.trim().toLowerCase();
+        if (t.startsWith('avc1') || t.startsWith('avc3')) {
+          names.add('H.264');
+        } else if (t.startsWith('hvc1') || t.startsWith('hev1')) {
+          names.add('HEVC');
+        } else if (t.startsWith('av01')) {
+          names.add('AV1');
+        } else if (t.startsWith('vp09')) {
+          names.add('VP9');
+        } else if (t.startsWith('mp4a')) {
+          names.add('AAC');
+        } else if (t.startsWith('ac-3')) {
+          names.add('AC-3');
+        } else if (t.startsWith('ec-3')) {
+          names.add('E-AC-3');
+        } else if (t.isNotEmpty) {
+          names.add(c.trim());
+        }
+      }
+      return names.toSet().join(' + ');
+    }
+
+    final out = <({
+      int bandwidth,
+      String resolution,
+      String codecs,
+      double frameRate,
+      String videoRange
+    })>[];
+    for (final line in text.split('\n')) {
+      final l = line.trim();
+      if (!l.startsWith('#EXT-X-STREAM-INF:')) continue;
+      final res = attr(l, 'RESOLUTION');
+      out.add((
+        bandwidth: int.tryParse(attr(l, 'BANDWIDTH')) ?? 0,
+        resolution: res.replaceAll('x', ' × '),
+        codecs: codecName(attr(l, 'CODECS')),
+        frameRate: double.tryParse(attr(l, 'FRAME-RATE')) ?? 0,
+        videoRange: attr(l, 'VIDEO-RANGE'),
+      ));
+    }
+    return out;
+  }
+
+  String _parseHlsAudio(String text) {
+    final parts = <String>[];
+    for (final line in text.split('\n')) {
+      final l = line.trim();
+      if (!l.startsWith('#EXT-X-MEDIA:') || !l.contains('TYPE=AUDIO')) {
+        continue;
+      }
+      final ch = RegExp(r'CHANNELS="([^"]*)"').firstMatch(l)?.group(1);
+      final lang = RegExp(r'LANGUAGE="([^"]*)"').firstMatch(l)?.group(1);
+      final name = RegExp(r'NAME="([^"]*)"').firstMatch(l)?.group(1);
+      parts.add([
+        if (name != null && name.isNotEmpty) name,
+        if (ch != null && ch.isNotEmpty) '$ch 声道',
+        if (lang != null && lang.isNotEmpty) lang,
+      ].join(' '));
+    }
+    return parts.where((s) => s.isNotEmpty).toSet().join('；');
+  }
+
+  /// 预告片外跳 YouTube（低成本方案；打不开给链接复制兜底）。
+  Future<void> _openTrailer(TmdbVideo video) async {
+    var ok = false;
+    try {
+      ok = await launchUrl(Uri.parse(video.watchUrl),
+          mode: LaunchMode.externalApplication);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok && mounted) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('打开预告片失败'),
+          content: SelectableText(
+              '请复制链接到浏览器打开（YouTube 可能需要代理）：\n${video.watchUrl}'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('知道了')),
+          ],
+        ),
+      );
+    }
+  }
+
   Future<void> _play(int lineIdx, int epIdx) async {
     final lines = (_detail ?? widget.vod).episodes;
     final (line, eps) = lines[lineIdx];
@@ -175,6 +958,17 @@ class _DetailPageState extends State<DetailPage> {
         title: Text(vod.name),
         actions: [
           IconButton(
+            tooltip: _tmdb == null ? 'TMDB 匹配' : 'TMDB 重新匹配',
+            icon: _tmdbBusy
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2))
+                : Icon(Icons.movie_filter_outlined,
+                    color: _tmdb != null ? Colors.tealAccent : null),
+            onPressed: _openTmdbMatch,
+          ),
+          IconButton(
             tooltip: _watch ? '移出待看' : '加入待看',
             icon: Icon(_watch ? Icons.bookmark : Icons.bookmark_border,
                 color: _watch ? Colors.tealAccent : null),
@@ -198,6 +992,28 @@ class _DetailPageState extends State<DetailPage> {
                   SnackBar(content: Text(now ? '已收藏' : '已取消收藏')));
             },
           ),
+          PopupMenuButton<String>(
+            tooltip: '更多',
+            onSelected: (v) {
+              switch (v) {
+                case 'other':
+                  _openCrossSearch(vod.name, excludeCurrent: true);
+                case 'watched':
+                  _markWatchedAll();
+                case 'progress':
+                  _editWatchedEp();
+                case 'clear':
+                  _clearProgress();
+              }
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'other', child: Text('其他来源')),
+              PopupMenuItem(value: 'watched', child: Text('标记整部已观看')),
+              PopupMenuItem(
+                  value: 'progress', child: Text('追剧进度（看到第几集）')),
+              PopupMenuItem(value: 'clear', child: Text('清除进度')),
+            ],
+          ),
         ],
       ),
       body: _loading
@@ -207,6 +1023,27 @@ class _DetailPageState extends State<DetailPage> {
                 // iPad 宽屏双栏：左海报+简介，右选集+剧照，各自滚动；
                 // 手机保持单栏原样。
                 final wide = constraints.maxWidth >= 900;
+                // TMDB 补全合并：源有海报不覆盖，缺失才用 TMDB；
+                // 简介源为空/过短才用 TMDB；剧照两边并入同一画廊。
+                final tmdb = _tmdb;
+                final posterUrl = vod.pic.isNotEmpty
+                    ? vod.pic
+                    : (tmdb?.posterUrl ?? '');
+                final posterHeaders =
+                    vod.pic.isNotEmpty ? vod.picHeaders : const <String, String>{};
+                final sourceContent =
+                    (vod.content ?? '').replaceAll(RegExp(r'<[^>]+>'), '').trim();
+                final overview = sourceContent.length >= 30
+                    ? sourceContent
+                    : ((tmdb?.overview ?? '').isNotEmpty
+                        ? tmdb!.overview
+                        : sourceContent);
+                final allBackdrops = <String>[
+                  ...vod.backdrops,
+                  if (tmdb != null)
+                    for (final b in tmdb.backdrops)
+                      if (!vod.backdrops.contains(b)) b,
+                ];
                 final header = <Widget>[
                 if (_error != null)
                   Padding(
@@ -218,12 +1055,12 @@ class _DetailPageState extends State<DetailPage> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (vod.pic.isNotEmpty)
+                    if (posterUrl.isNotEmpty)
                       ClipRRect(
                         borderRadius: BorderRadius.circular(8),
                         child: CoverImage(
-                            url: vod.pic,
-                            headers: vod.picHeaders,
+                            url: posterUrl,
+                            headers: posterHeaders,
                             width: wide ? 160 : 110,
                             height: wide ? 224 : 154,
                             fit: BoxFit.cover,
@@ -236,7 +1073,15 @@ class _DetailPageState extends State<DetailPage> {
                     Expanded(
                       child: Text(
                         [
-                          if (vod.year != null) '年份：${vod.year}',
+                          if (tmdb != null && tmdb.rating > 0)
+                            'TMDB 评分：★ ${tmdb.rating.toStringAsFixed(1)}'
+                                '${tmdb.voteCount > 0 ? '（${tmdb.voteCount} 票）' : ''}',
+                          if (tmdb != null && tmdb.genres.isNotEmpty)
+                            '类型：${tmdb.genres.join(' / ')}',
+                          if (tmdb != null && tmdb.releaseDate.isNotEmpty)
+                            '上映日期：${tmdb.releaseDate}'
+                          else if (vod.year != null)
+                            '年份：${vod.year}',
                           if (vod.area != null) '地区：${vod.area}',
                           if (vod.director != null) '导演：${vod.director}',
                           if (vod.actor != null) '演员：${vod.actor}',
@@ -245,12 +1090,159 @@ class _DetailPageState extends State<DetailPage> {
                     ),
                   ],
                 ),
-                if ((vod.content ?? '').isNotEmpty) ...[
+                if (overview.isNotEmpty) ...[
                   const SizedBox(height: 16),
-                  Text(vod.content!.replaceAll(RegExp(r'<[^>]+>'), '')),
+                  Text(overview),
+                ],
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () =>
+                          _openCrossSearch(vod.name, excludeCurrent: true),
+                      icon: const Icon(Icons.swap_horiz, size: 18),
+                      label: const Text('其他来源'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _editWatchedEp,
+                      icon: Icon(
+                          _watchedAll
+                              ? Icons.check_circle
+                              : Icons.playlist_add_check,
+                          size: 18),
+                      label: Text(_watchStateLabel),
+                    ),
+                  ],
+                ),
+                if (tmdb != null && tmdb.cast.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Text('演员表',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 118,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: tmdb.cast.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (ctx, i) {
+                        final c = tmdb.cast[i];
+                        return SizedBox(
+                          width: 64,
+                          child: Column(
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(32),
+                                child: c.avatarUrl.isEmpty
+                                    ? Container(
+                                        width: 64,
+                                        height: 64,
+                                        color: Colors.white10,
+                                        child: const Icon(Icons.person_outline),
+                                      )
+                                    : CoverImage(
+                                        url: c.avatarUrl,
+                                        width: 64,
+                                        height: 64,
+                                        fit: BoxFit.cover,
+                                        cacheWidth: 185,
+                                        placeholder: Container(
+                                          width: 64,
+                                          height: 64,
+                                          color: Colors.white10,
+                                          child:
+                                              const Icon(Icons.person_outline),
+                                        ),
+                                      ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(c.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(fontSize: 12)),
+                              if (c.character.isNotEmpty)
+                                Text(c.character,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .onSurfaceVariant)),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
                 ],
                 ];
                 final rest = <Widget>[
+                ExpansionTile(
+                  tilePadding: EdgeInsets.zero,
+                  childrenPadding: const EdgeInsets.only(bottom: 12),
+                  leading: const Icon(Icons.info_outline),
+                  title: const Text('媒体信息'),
+                  subtitle: Text(widget.site.type == 9
+                      ? '分辨率 / 编码 / 码率 / 声道 / 大小 / 路径'
+                      : '从播放链接 / HLS 清单推断，拿不到显示未知'),
+                  onExpansionChanged: (open) {
+                    if (open) _loadMediaInfo();
+                  },
+                  children: [
+                    if (_mediaLoading)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    else if (_mediaSections != null) ...[
+                      for (final section in _mediaSections!) ...[
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(section.title,
+                              style:
+                                  Theme.of(context).textTheme.titleSmall),
+                        ),
+                        const SizedBox(height: 4),
+                        for (final row in section.rows)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 2),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                SizedBox(
+                                  width: 110,
+                                  child: Text(row.$1,
+                                      style: TextStyle(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .onSurfaceVariant)),
+                                ),
+                                Expanded(child: SelectableText(row.$2)),
+                              ],
+                            ),
+                          ),
+                        const SizedBox(height: 10),
+                      ],
+                      if (_mediaNote != null)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(_mediaNote!,
+                              style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
+                        ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 12),
                 for (var li = 0; li < vod.episodes.length; li++) ...[
                   Text(vod.episodes[li].$1,
                       style: Theme.of(context).textTheme.titleMedium),
@@ -262,17 +1254,167 @@ class _DetailPageState extends State<DetailPage> {
                       for (var ei = 0; ei < vod.episodes[li].$2.length; ei++)
                         OutlinedButton(
                           onPressed: () => _play(li, ei),
-                          child: Text(vod.episodes[li].$2[ei].$1),
+                          style: (_watchedAll || ei < _watchedEp)
+                              ? OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.tealAccent)
+                              : null,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_watchedAll || ei < _watchedEp) ...[
+                                const Icon(Icons.check, size: 14),
+                                const SizedBox(width: 2),
+                              ],
+                              Text(vod.episodes[li].$2[ei].$1),
+                            ],
+                          ),
                         ),
                     ],
                   ),
                   const SizedBox(height: 20),
                 ],
-                if (vod.episodes.isEmpty && vod.backdrops.isEmpty)
+                if (vod.episodes.isEmpty && allBackdrops.isEmpty)
                   const Text('暂无可播放选集'),
-                if (vod.backdrops.isNotEmpty) ...[
+                if (_videos.isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  Text('剧照（${vod.backdrops.length}）',
+                  Text('预告片',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 132,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _videos.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (ctx, i) {
+                        final v = _videos[i];
+                        return InkWell(
+                          onTap: () => _openTrailer(v),
+                          child: SizedBox(
+                            width: 160,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(8),
+                                      child: CoverImage(
+                                        url: v.thumbUrl,
+                                        width: 160,
+                                        height: 90,
+                                        fit: BoxFit.cover,
+                                        cacheWidth: 480,
+                                        placeholder: Container(
+                                          width: 160,
+                                          height: 90,
+                                          color: Colors.white10,
+                                          child: const Icon(
+                                              Icons.ondemand_video_outlined),
+                                        ),
+                                      ),
+                                    ),
+                                    const Icon(Icons.play_circle_fill,
+                                        size: 36, color: Colors.white70),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Text(
+                                  v.name.isEmpty
+                                      ? (v.type == 'Teaser'
+                                          ? '先导预告'
+                                          : '预告片')
+                                      : v.name,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (_similar.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text('相似推荐（点击跨源搜索）',
+                      style: Theme.of(context).textTheme.titleMedium),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 196,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: _similar.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 12),
+                      itemBuilder: (ctx, i) {
+                        final s = _similar[i];
+                        return InkWell(
+                          onTap: () =>
+                              _openCrossSearch(s.title, excludeCurrent: false),
+                          child: SizedBox(
+                            width: 92,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: s.posterUrl.isEmpty
+                                      ? Container(
+                                          width: 92,
+                                          height: 138,
+                                          color: Colors.white10,
+                                          child: const Icon(
+                                              Icons.movie_outlined),
+                                        )
+                                      : CoverImage(
+                                          url: s.posterUrl,
+                                          width: 92,
+                                          height: 138,
+                                          fit: BoxFit.cover,
+                                          cacheWidth: 276,
+                                          placeholder: Container(
+                                            width: 92,
+                                            height: 138,
+                                            color: Colors.white10,
+                                            child: const Icon(
+                                                Icons.movie_outlined),
+                                          ),
+                                        ),
+                                ),
+                                const SizedBox(height: 4),
+                                Text(s.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 12)),
+                                Text(
+                                  [
+                                    if (s.year.isNotEmpty) s.year,
+                                    if (s.rating > 0)
+                                      '★ ${s.rating.toStringAsFixed(1)}',
+                                  ].join(' · '),
+                                  maxLines: 1,
+                                  style: TextStyle(
+                                      fontSize: 11,
+                                      color: Theme.of(context)
+                                          .colorScheme
+                                          .onSurfaceVariant),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                if (allBackdrops.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text('剧照（${allBackdrops.length}）',
                       style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 8),
                   GridView.builder(
@@ -285,14 +1427,18 @@ class _DetailPageState extends State<DetailPage> {
                       crossAxisSpacing: 8,
                       mainAxisSpacing: 8,
                     ),
-                    itemCount: vod.backdrops.length,
+                    itemCount: allBackdrops.length,
                     itemBuilder: (ctx, i) => InkWell(
                       onTap: () => showDialog<void>(
                         context: context,
                         builder: (dctx) => Dialog(
                           insetPadding: const EdgeInsets.all(12),
                           child: InteractiveViewer(
-                            child: Image.network(vod.backdrops[i],
+                            child: Image.network(allBackdrops[i],
+                                // 源剧照带防盗链头，TMDB 剧照不用。
+                                headers: vod.backdrops.contains(allBackdrops[i])
+                                    ? vod.picHeaders
+                                    : null,
                                 fit: BoxFit.contain),
                           ),
                         ),
@@ -300,8 +1446,10 @@ class _DetailPageState extends State<DetailPage> {
                       child: ClipRRect(
                         borderRadius: BorderRadius.circular(8),
                         child: CoverImage(
-                          url: vod.backdrops[i],
-                          headers: vod.picHeaders,
+                          url: allBackdrops[i],
+                          headers: vod.backdrops.contains(allBackdrops[i])
+                              ? vod.picHeaders
+                              : const {},
                           width: double.infinity,
                           fit: BoxFit.cover,
                           placeholder: Container(
@@ -341,6 +1489,360 @@ class _DetailPageState extends State<DetailPage> {
                 );
               },
             )
+    );
+  }
+}
+
+/// 跨源同名搜索面板：「其他来源」与相似推荐点击共用。
+///
+/// 站点池（低成本优先）：收藏/待看里的站点 > 已订阅且已缓存
+/// 站点列表的订阅（置顶订阅优先，不为搜索现拉订阅）。
+/// 防卡顿：CMS 6 并发 / 插件类 3 并发 / py 串行（与健康检测
+/// 同口径），单站 12 秒超时，总量上限 80 站，可随时取消
+/// （进行中的请求结果忽略，不再排队新站）。结果增量上屏，
+/// 按标题吻合度排序；收藏/待看里同名的直接列为已知来源。
+class _CrossSourceSheet extends StatefulWidget {
+  final String keyword;
+  final String? year;
+
+  /// 排除当前站（key|api）；相似推荐搜索时为 null 不排除。
+  final String? excludeSiteId;
+
+  /// 排除当前影片本身（收藏 key 形状），防收藏种子把自己列出来。
+  final String? excludeVodKey;
+  final void Function(Site site, Vod vod) onPick;
+
+  const _CrossSourceSheet({
+    required this.keyword,
+    this.year,
+    this.excludeSiteId,
+    this.excludeVodKey,
+    required this.onPick,
+  });
+
+  @override
+  State<_CrossSourceSheet> createState() => _CrossSourceSheetState();
+}
+
+class _CrossSourceSheetState extends State<_CrossSourceSheet> {
+  final _results = <({Site site, Vod vod, double score, String origin})>[];
+  final _seenResult = <String>{};
+  int _done = 0;
+  int _total = 0;
+  bool _running = true;
+  bool _cancelled = false;
+  String _note = '';
+
+  String get _query {
+    final clean = Tmdb.cleanTitle(widget.keyword);
+    return clean.isEmpty ? widget.keyword.trim() : clean;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _run();
+  }
+
+  @override
+  void dispose() {
+    _cancelled = true;
+    super.dispose();
+  }
+
+  static String _norm(String s) => Tmdb.cleanTitle(s)
+      .toLowerCase()
+      .replaceAll(RegExp(r'[\s:：·\-—_.,，。!！?？《》<>\[\]()（）]+'), '');
+
+  static double _dice(String a, String b) {
+    if (a.length < 2 || b.length < 2) return a == b ? 1 : 0;
+    Set<String> grams(String s) =>
+        {for (var i = 0; i + 1 < s.length; i++) s.substring(i, i + 2)};
+    final ga = grams(a), gb = grams(b);
+    return 2 * ga.intersection(gb).length / (ga.length + gb.length);
+  }
+
+  /// 标题吻合分：等名 100，包含 70，其余 Dice 折算；年份对上加分。
+  double _score(Vod vod) {
+    final q = _norm(_query);
+    final c = _norm(vod.name);
+    if (q.isEmpty || c.isEmpty) return 0;
+    double s;
+    if (c == q) {
+      s = 100;
+    } else if (c.contains(q) || q.contains(c)) {
+      s = 70;
+    } else {
+      s = _dice(q, c) * 60;
+    }
+    final wantYear = RegExp(r'(19|20)\d{2}')
+        .firstMatch(widget.year ?? '')
+        ?.group(0);
+    final gotYear =
+        RegExp(r'(19|20)\d{2}').firstMatch(vod.year ?? '')?.group(0);
+    if (wantYear != null && gotYear != null) {
+      s += wantYear == gotYear ? 15 : -10;
+    }
+    return s;
+  }
+
+  void _addResult(Site site, Vod vod, String origin) {
+    final key = '${site.key}|${site.api}|${vod.id}';
+    if (!_seenResult.add(key)) return;
+    _results.add((site: site, vod: vod, score: _score(vod), origin: origin));
+    _results.sort((a, b) => b.score.compareTo(a.score));
+  }
+
+  Future<void> _run() async {
+    // ---- 组站点池 ----
+    final pool = <({Site site, int priority, int order})>[];
+    final seenSite = <String>{};
+    var order = 0;
+    void addSite(Site site, int priority) {
+      final id = '${site.key}|${site.api}';
+      if (id == widget.excludeSiteId) return;
+      if (!site.searchable) return;
+      final api = site.api.trim().toLowerCase();
+      if (site.type == 3 && api.startsWith('csp_')) return; // jar 跑不了
+      if (!seenSite.add(id)) return;
+      pool.add((site: site, priority: priority, order: order++));
+    }
+
+    List<Favorite> favs = const [];
+    List<Favorite> watch = const [];
+    try {
+      favs = await Store.loadFavorites();
+      watch = await Store.loadWatchlist();
+    } catch (_) {}
+    // 收藏/待看同名种子：已知来源不用搜，直接列（也覆盖站搜不到的情况）
+    for (final (list, origin) in [(favs, '收藏中'), (watch, '待看中')]) {
+      for (final f in list) {
+        if (f.key == widget.excludeVodKey) continue;
+        if (_score(f.toVod()) >= 70) _addResult(f.site, f.toVod(), origin);
+      }
+    }
+    for (final f in favs) {
+      addSite(f.site, 0);
+    }
+    for (final f in watch) {
+      addSite(f.site, 0);
+    }
+
+    var uncachedSubs = 0;
+    try {
+      final subs = (await Store.loadSubscriptions())
+          .where((s) => s.enabled)
+          .toList()
+        ..sort((a, b) => (b.pinned ? 1 : 0).compareTo(a.pinned ? 1 : 0));
+      final prefs = await Store.loadSitePrefs();
+      for (final sub in subs) {
+        if (_cancelled) return;
+        // 只用已缓存站点列表，不为一次搜索现拉全部订阅
+        final sites = await TvBox.cachedSites(sub.url);
+        if (sites == null) {
+          uncachedSubs++;
+          continue;
+        }
+        for (final site in sites) {
+          final pref = prefs[Store.sitePrefKey(sub.url, site)];
+          if (pref != null && !pref.enabled) continue;
+          addSite(site, sub.pinned ? 1 : 2);
+        }
+      }
+    } catch (_) {}
+
+    pool.sort((a, b) => a.priority != b.priority
+        ? a.priority.compareTo(b.priority)
+        : a.order.compareTo(b.order));
+    const cap = 80;
+    final capped = pool.length > cap;
+    final sites = [for (final e in pool.take(cap)) e.site];
+    if (!mounted) return;
+    setState(() {
+      _total = sites.length;
+      _note = [
+        if (capped) '站点较多，只搜优先的 $cap 个（收藏/置顶在前）',
+        if (uncachedSubs > 0) '$uncachedSubs 个订阅未缓存站点列表，未参与',
+        if (sites.isEmpty) '没有可搜索的站点：先打开一次订阅缓存站点，或收藏几个来源',
+      ].join('；');
+    });
+    if (sites.isEmpty) {
+      setState(() => _running = false);
+      return;
+    }
+
+    // ---- 分队列并发搜索 ----
+    final cmsQ = <Site>[], pluginQ = <Site>[], pyQ = <Site>[];
+    for (final site in sites) {
+      final api = site.api.trim().toLowerCase();
+      if (site.type == 3 && api.endsWith('.py')) {
+        pyQ.add(site);
+      } else if (site.type >= 3) {
+        pluginQ.add(site);
+      } else {
+        cmsQ.add(site);
+      }
+    }
+
+    Future<void> searchOne(Site site) async {
+      try {
+        final spider = await spiderForAsync(site);
+        final vods = spider != null
+            ? await spider.search(_query).timeout(
+                const Duration(seconds: 12))
+            : await TvBox.search(site, _query)
+                .timeout(const Duration(seconds: 12));
+        if (_cancelled || !mounted) return;
+        final scored = [
+          for (final v in vods)
+            if (v.id.isNotEmpty && v.name.isNotEmpty) (_score(v), v)
+        ]..sort((a, b) => b.$1.compareTo(a.$1));
+        var added = 0;
+        for (final (score, vod) in scored) {
+          if (score < 45 || added >= 3) break;
+          _addResult(site, vod, site.name);
+          added++;
+        }
+      } catch (_) {
+        // 单站失败/超时不阻断其余站
+      }
+      _done++;
+      if (mounted && !_cancelled) setState(() {});
+    }
+
+    Future<void> runQueue(List<Site> q, int workers) async {
+      var next = 0;
+      Future<void> worker() async {
+        while (next < q.length) {
+          if (_cancelled || !mounted) return;
+          await searchOne(q[next++]);
+        }
+      }
+
+      await Future.wait(List.generate(
+          workers.clamp(1, q.isEmpty ? 1 : q.length), (_) => worker()));
+    }
+
+    await Future.wait([
+      runQueue(cmsQ, 6),
+      runQueue(pluginQ, 3),
+      runQueue(pyQ, 1),
+    ]);
+    if (mounted && !_cancelled) setState(() => _running = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * 0.8,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 8, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text('跨源搜索：$_query',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium),
+                  ),
+                  if (_running)
+                    TextButton(
+                      onPressed: () => setState(() {
+                        _cancelled = true;
+                        _running = false;
+                      }),
+                      child: const Text('取消搜索'),
+                    ),
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Text(
+                _running
+                    ? '已搜 $_done/$_total 个站 · 找到 ${_results.length} 个来源'
+                    : _cancelled
+                        ? '已取消（进行中的请求结果已忽略）· 找到 ${_results.length} 个来源'
+                        : '搜完 $_total 个站 · 找到 ${_results.length} 个来源',
+                style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant),
+              ),
+            ),
+            if (_note.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 2, 16, 0),
+                child: Text(_note,
+                    style: TextStyle(
+                        fontSize: 12,
+                        color:
+                            Theme.of(context).colorScheme.onSurfaceVariant)),
+              ),
+            if (_running)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: LinearProgressIndicator(
+                    value: _total > 0 ? _done / _total : null),
+              ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: _results.isEmpty
+                  ? Center(
+                      child: Text(_running
+                          ? '搜索中…'
+                          : '其他来源没找到同名片，可换个源手动搜'),
+                    )
+                  : ListView.builder(
+                      itemCount: _results.length,
+                      itemBuilder: (ctx, i) {
+                        final r = _results[i];
+                        final meta = [
+                          r.origin,
+                          if ((r.vod.year ?? '').isNotEmpty) r.vod.year!,
+                          if (r.vod.remarks.isNotEmpty) r.vod.remarks,
+                        ].join(' · ');
+                        return ListTile(
+                          leading: r.vod.pic.isEmpty
+                              ? const SizedBox(
+                                  width: 40,
+                                  height: 56,
+                                  child: Icon(Icons.movie_outlined))
+                              : ClipRRect(
+                                  borderRadius: BorderRadius.circular(4),
+                                  child: CoverImage(
+                                    url: r.vod.pic,
+                                    headers: r.vod.picHeaders,
+                                    width: 40,
+                                    height: 56,
+                                    fit: BoxFit.cover,
+                                    cacheWidth: 120,
+                                    placeholder: const SizedBox(
+                                        width: 40,
+                                        height: 56,
+                                        child: Icon(Icons.movie_outlined)),
+                                  ),
+                                ),
+                          title: Text(r.vod.name,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(meta,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => widget.onPick(r.site, r.vod),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -1,14 +1,18 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
-import 'package:file_picker/file_picker.dart' show FileType;
+import 'package:file_picker/file_picker.dart' show FilePickerResult, FileType;
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
+import '../widgets/confirm_delete.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import '../services/cover_image.dart';
+import '../services/hd_image.dart';
 import '../services/favorites.dart';
 import '../services/plugin_registry.dart';
 import '../services/file_pick.dart';
@@ -57,12 +61,13 @@ Widget _cover(String url, {double? width, double? height}) {
           color: Colors.white38),
     );
   }
-  return Image.network(
-    url,
+  // 封面走磁盘缓存+按显示尺寸解码，重复进入/滚动不重下。
+  return CoverImage(
+    url: url,
     width: width,
     height: height,
-    fit: BoxFit.cover,
-    errorBuilder: (_, __, ___) => Container(
+    cacheWidth: ((width ?? 112) * 3).round(),
+    placeholder: Container(
       width: width,
       height: height,
       color: const Color(0xFF2A2A2E),
@@ -186,11 +191,20 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
   }
 
   // 文件导入：复制到 App 文档目录 media_sources/<kind>/
-  final result = await FilePick.pick(
-    type: FileType.custom,
-    allowedExtensions: ['json', 'js', 'idjplugin', 'txt', 'zip'],
-    withData: true,
-  );
+  FilePickerResult? result;
+  try {
+    result = await FilePick.pick(
+      type: FileType.custom,
+      allowedExtensions: ['json', 'js', 'idjplugin', 'txt', 'zip'],
+      withData: true,
+    );
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('$e'.replaceFirst('Exception: ', ''))));
+    }
+    return false;
+  }
   final f = result?.files.single;
   if (f == null || !context.mounted) return false;
   try {
@@ -470,6 +484,11 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
           ),
         );
       case 'delete':
+        if (!mounted) return;
+        final ok = await confirmDelete(context,
+            title: '删除${widget.kind.label}源',
+            content: '删除「${e.name}」？该${widget.kind.label}源将从列表移除，之后需重新添加。');
+        if (!ok || !mounted) return;
         _entries.removeAt(i);
         await MediaSources.save(widget.kind, _entries);
         MediaSources.invalidateCaches();
@@ -767,11 +786,13 @@ class _MediaHomePageState extends State<MediaHomePage> {
       _entries = widget.onlyEntry != null
           ? [widget.onlyEntry!]
           : await MediaSources.load(kind);
-      _progress = (await _loadProgress())
+      final progressF = _loadProgress();
+      final favsF = _loadMediaFavs();
+      _progress = (await progressF)
           .where((e) => e['kind'] == kind.name)
           .toList();
       // 听书流程收藏 kind=audiobook，Legado 书源旧收藏 kind=novel，一并显示。
-      _favs = (await _loadMediaFavs())
+      _favs = (await favsF)
           .where((e) => _isAudiobook
               ? (e['kind'] == 'audiobook' || e['kind'] == 'novel')
               : e['kind'] == kind.name)
@@ -780,14 +801,21 @@ class _MediaHomePageState extends State<MediaHomePage> {
       final pluginOrigins = <String>[];
       // 插件页停用的插件不进浏览（注册表禁用名单）
       final disabled = await PluginRegistry.disabledManifests();
-      for (final e in _entries.where((e) => e.enabled)) {
+      // 多源并发展开（原串行，一个慢源拖住全部进入）。
+      final enabled = _entries.where((e) => e.enabled).toList();
+      final expandedAll = await Future.wait(enabled.map((e) async {
         try {
-          final expanded = (await MediaSources.expand(e))
+          return (await MediaSources.expand(e))
               .where((pl) => !disabled.contains(pl.manifestUrl))
               .toList();
-          _plugins.addAll(expanded);
-          pluginOrigins.addAll(List.filled(expanded.length, e.origin));
-        } catch (_) {}
+        } catch (_) {
+          return <MediaPlugin>[];
+        }
+      }));
+      for (var i = 0; i < enabled.length; i++) {
+        _plugins.addAll(expandedAll[i]);
+        pluginOrigins
+            .addAll(List.filled(expandedAll[i].length, enabled[i].origin));
       }
       if (_plugin == null ||
           !_plugins.any((p) => p.manifestUrl == _plugin!.manifestUrl)) {
@@ -838,6 +866,10 @@ class _MediaHomePageState extends State<MediaHomePage> {
     _cats = cats;
     _catId = null;
     _items = items;
+    // 预取前 6 本详情，点开秒显（后台，不阻塞列表）。
+    for (final it in items.take(6)) {
+      media.prefetchDetail(it.id);
+    }
   }
 
   Future<void> _pickCategory(String? id) async {
@@ -1037,7 +1069,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                   : () async {
                       final now = await Favorites.toggleMedia(
                           Favorites.musicEntry(plugin, t));
-                      _favs = (await _loadMediaFavs())
+                      _favs = (await favsF)
                           .where((e) => e['kind'] == 'music')
                           .toList();
                       if (mounted) {
@@ -1096,7 +1128,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
               ]),
             )
           : RefreshIndicator(
-              onRefresh: _loadAll,
+              onRefresh: () async { IdjMedia.clearResultCache(); await _loadAll(); },
               child: ListView(
                 children: [
                   if (!_isMusic && _progress.isNotEmpty) ...[
@@ -1297,6 +1329,182 @@ class _MediaHomePageState extends State<MediaHomePage> {
   }
 }
 
+
+/// 漫画下载选择：当前章 / 选章节多选 / 全部章节，不再点下载就全下。
+Future<void> showComicDownloadSheet(
+  BuildContext context, {
+  required MediaPlugin plugin,
+  required String itemId,
+  required String title,
+  required String cover,
+  required List<MediaChapter> chapters,
+  required int currentIndex,
+  VoidCallback? onDone,
+}) async {
+  if (chapters.isEmpty) return;
+  final downloaded = await Offline.downloadedComicIds(title, plugin.name);
+  bool isDone(int i) =>
+      downloaded.contains(Offline.comicId(title, chapters[i].name, plugin.name));
+  final doneCount = [for (var i = 0; i < chapters.length; i++) i]
+      .where(isDone)
+      .length;
+  if (!context.mounted) return;
+
+  Future<void> start(List<int> indices) async {
+    final media = IdjMedia(plugin);
+    await runComicDownload(context, title, (onProgress, control) {
+      return Offline.downloadComicChapters(
+        title: title,
+        coverUrl: cover,
+        sourceName: plugin.name,
+        control: control,
+        onProgress: onProgress,
+        chapters: [
+          for (final i in indices)
+            (
+              name: chapters[i].name,
+              fetchImages: () => media.pages(itemId, chapters[i].id),
+            )
+        ],
+      );
+    });
+    onDone?.call();
+  }
+
+  Future<void> pick() async {
+    final selected = <int>{
+      if (!isDone(currentIndex)) currentIndex,
+    };
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text('选择要下载的章节（已选 ${selected.length}）'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    TextButton(
+                      onPressed: () => setLocal(() {
+                        for (var i = 0; i < chapters.length; i++) {
+                          if (!isDone(i)) selected.add(i);
+                        }
+                      }),
+                      child: const Text('全选未下载'),
+                    ),
+                    TextButton(
+                      onPressed: () => setLocal(() {
+                        final next = <int>{};
+                        for (var i = 0; i < chapters.length; i++) {
+                          if (!isDone(i) && !selected.contains(i)) {
+                            next.add(i);
+                          }
+                        }
+                        selected
+                          ..clear()
+                          ..addAll(next);
+                      }),
+                      child: const Text('反选'),
+                    ),
+                    TextButton(
+                      onPressed: () => setLocal(selected.clear),
+                      child: const Text('清空'),
+                    ),
+                  ],
+                ),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: chapters.length,
+                    itemBuilder: (ctx, i) => CheckboxListTile(
+                      dense: true,
+                      value: isDone(i) || selected.contains(i),
+                      onChanged: isDone(i)
+                          ? null
+                          : (v) => setLocal(() {
+                                if (v == true) {
+                                  selected.add(i);
+                                } else {
+                                  selected.remove(i);
+                                }
+                              }),
+                      title: Text(chapters[i].name,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: isDone(i) ? const Text('已下载') : null,
+                      secondary: isDone(i)
+                          ? const Icon(Icons.check_circle,
+                              color: Colors.green, size: 20)
+                          : null,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+              onPressed: selected.isEmpty
+                  ? null
+                  : () => Navigator.pop(ctx, true),
+              child: Text('下载 ${selected.length} 章'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true && selected.isNotEmpty && context.mounted) {
+      await start(selected.toList()..sort());
+    }
+  }
+
+  await showModalBottomSheet<void>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.download),
+            title: Text('下载当前章「${chapters[currentIndex].name}」'),
+            subtitle: isDone(currentIndex) ? const Text('已下载') : null,
+            enabled: !isDone(currentIndex),
+            onTap: () {
+              Navigator.pop(ctx);
+              start([currentIndex]);
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.checklist),
+            title: const Text('选择章节下载'),
+            subtitle: Text('共 ${chapters.length} 章，已下载 $doneCount 章'),
+            onTap: () {
+              Navigator.pop(ctx);
+              pick();
+            },
+          ),
+          ListTile(
+            leading: const Icon(Icons.library_add_check_outlined),
+            title: const Text('下载全部章节'),
+            subtitle: Text(doneCount > 0
+                ? '已下载的 $doneCount 章自动跳过'
+                : '共 ${chapters.length} 章'),
+            onTap: () {
+              Navigator.pop(ctx);
+              start([for (var i = 0; i < chapters.length; i++) i]);
+            },
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 /// 漫画/小说详情：简介 + 章节列表 + 继续阅读 + 收藏。
 class MediaDetailPage extends StatefulWidget {
   final MediaKind kind;
@@ -1327,6 +1535,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   List<MediaChapter> _chapters = [];
   bool _fav = false;
   Map<String, dynamic>? _progress;
+  Set<String> _downloadedIds = {};
 
   String get _key =>
       '${widget.kind.name}|${widget.plugin.manifestUrl}|${widget.item.id}';
@@ -1347,11 +1556,21 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
       _desc = d.desc;
       _author = d.author;
       _chapters = d.chapters;
-      final favs = await _loadMediaFavs();
+      if (widget.kind == MediaKind.comic && _chapters.isNotEmpty) {
+        IdjMedia(widget.plugin)
+            .prefetchPages(widget.item.id, _chapters.first.id);
+      }
+      final favsF = _loadMediaFavs();
+      final progF = _loadProgress();
+      final favs = await favsF;
       _fav = favs.any((e) => e['key'] == _key);
-      final prog = await _loadProgress();
+      final prog = await progF;
       final hits = prog.where((e) => e['key'] == _key).toList();
       _progress = hits.isEmpty ? null : hits.first;
+      if (widget.kind == MediaKind.comic) {
+        _downloadedIds =
+            await Offline.downloadedComicIds(_title, widget.plugin.name);
+      }
     } catch (e) {
       _error = '$e';
     }
@@ -1570,10 +1789,29 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                               OutlinedButton.icon(
                                 onPressed: _chapters.isEmpty
                                     ? null
-                                    : () => _downloadChapter(
-                                        continueIndex < 0 ? 0 : continueIndex),
+                                    : () {
+                                        final cur = continueIndex < 0
+                                            ? 0
+                                            : continueIndex;
+                                        if (widget.kind == MediaKind.comic) {
+                                          showComicDownloadSheet(
+                                            context,
+                                            plugin: widget.plugin,
+                                            itemId: widget.item.id,
+                                            title: _title,
+                                            cover: _coverUrl,
+                                            chapters: _chapters,
+                                            currentIndex: cur,
+                                            onDone: _load,
+                                          );
+                                        } else {
+                                          _downloadChapter(cur);
+                                        }
+                                      },
                                 icon: const Icon(Icons.download),
-                                label: const Text('下载本章到离线缓存'),
+                                label: Text(widget.kind == MediaKind.comic
+                                    ? '下载（可选章节）'
+                                    : '下载本章到离线缓存'),
                               ),
                             ],
                           ),
@@ -1598,6 +1836,13 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                       children: [
                         for (var i = 0; i < _chapters.length; i++)
                           ActionChip(
+                            avatar: _downloadedIds.contains(Offline.comicId(
+                                    _title,
+                                    _chapters[i].name,
+                                    widget.plugin.name))
+                                ? const Icon(Icons.check_circle,
+                                    size: 16, color: Colors.green)
+                                : null,
                             label: Text(_chapters[i].name),
                             onPressed: () => _openChapter(i),
                           ),
@@ -1654,15 +1899,35 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     });
     try {
       final chapter = widget.chapters[_index];
-      if (widget.localImages != null) {
-        _images = widget.localImages!
-            .map((f) => (url: Uri.file(f.path).toString(), headers: <String, String>{}))
+      // 离线优先：本章已下载就读本地（上一话/下一话同样），无网也能看。
+      List<File>? local;
+      if (widget.localImages != null && _index == widget.index) {
+        local = widget.localImages;
+      } else {
+        final entry = await Offline.comicEntry(
+            widget.title, chapter.name, widget.plugin.name);
+        if (entry != null) local = await Offline.comicImages(entry);
+      }
+      if (local != null && local.isNotEmpty) {
+        _images = local
+            .map((f) =>
+                (url: Uri.file(f.path).toString(), headers: <String, String>{}))
             .toList();
         if (mounted) setState(() => _loading = false);
         return;
       }
+      if (widget.plugin.manifestUrl == 'offline') {
+        throw Exception('这一章没有离线缓存');
+      }
       _images =
           await IdjMedia(widget.plugin).pages(widget.itemId, chapter.id);
+      // 整章图片后台并发预载到磁盘缓存（4 并发），滚动时直接读盘；
+      // 下一话图片列表也预取，翻话不等。
+      CoverImage.prefetchAll(_images);
+      if (_index + 1 < widget.chapters.length) {
+        IdjMedia(widget.plugin)
+            .prefetchPages(widget.itemId, widget.chapters[_index + 1].id);
+      }
       await _saveProgress({
         'key': 'comic|${widget.plugin.manifestUrl}|${widget.itemId}',
         'kind': 'comic',
@@ -1682,18 +1947,14 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
   }
 
   Future<void> _downloadChapter() async {
-    final chapter = widget.chapters[_index];
-    await runOfflineDownload(
+    await showComicDownloadSheet(
       context,
-      '${widget.title} ${chapter.name}',
-      (onProgress) => Offline.downloadComicChapter(
-        title: widget.title,
-        episode: chapter.name,
-        coverUrl: widget.cover,
-        sourceName: widget.plugin.name,
-        images: _images,
-        onProgress: onProgress,
-      ),
+      plugin: widget.plugin,
+      itemId: widget.itemId,
+      title: widget.title,
+      cover: widget.cover,
+      chapters: widget.chapters,
+      currentIndex: _index,
     );
   }
 
@@ -1708,18 +1969,25 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         throw Exception('没有相册权限');
       }
       final img = _images[i];
-      final bytes = img.url.startsWith('file://')
-          ? await File(TvBox.filePath(img.url)).readAsBytes()
-          : (await http
-                  .get(Uri.parse(img.url), headers: img.headers)
-                  .timeout(const Duration(seconds: 30)))
-              .bodyBytes;
-      if (bytes.isEmpty) throw Exception('图片下载为空');
-      await Gal.putImageBytes(bytes,
+      // 高清原图：推导去缩略图参数并与原图比尺寸取大，不压缩。
+      // 单张比对原图；整章批量（toast=false）推导合格直接用省流量。
+      final ({Uint8List bytes, int width, int height, bool upgraded}) hd;
+      if (img.url.startsWith('file://')) {
+        final bytes = await File(TvBox.filePath(img.url)).readAsBytes();
+        final d = HdImage.dimensions(bytes);
+        hd = (bytes: bytes, width: d.width, height: d.height,
+            upgraded: false);
+      } else {
+        hd = await HdImage.fetchOriginal(img.url, img.headers,
+            compareOriginal: toast);
+      }
+      if (hd.bytes.isEmpty) throw Exception('图片下载为空');
+      await Gal.putImageBytes(hd.bytes,
           name: 'sorce_${widget.title}_${i + 1}');
       if (mounted && toast) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已保存到相册')));
+        final size = hd.width > 0 ? '（${hd.width}×${hd.height}）' : '';
+        ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已保存高清原图到相册$size')));
       }
       return true;
     } catch (e) {
@@ -1743,35 +2011,95 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     }
   }
 
+  /// 单张下载到离线（不是整章）：离线页出现「章节 · 第N张」条目。
+  Future<void> _downloadImageOffline(int i) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(
+        SnackBar(content: Text('正在下载第 ${i + 1} 张到离线…')));
+    try {
+      await Offline.downloadComicImage(
+        title: widget.title,
+        episode: widget.chapters[_index].name,
+        pageIndex: i,
+        coverUrl: widget.cover,
+        sourceName: widget.plugin.name,
+        image: _images[i],
+      );
+      messenger.showSnackBar(
+          SnackBar(content: Text('第 ${i + 1} 张已下载到离线')));
+    } catch (e) {
+      messenger.showSnackBar(SnackBar(content: Text('下载失败：$e')));
+    }
+  }
+
+  /// 长按单图菜单：保存到相册 / 下载此图到离线 / 保存本章全部。
+  void _imageMenu(int i) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: Text('保存第 ${i + 1} 张到相册'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _saveImageToAlbum(i);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.download_outlined),
+              title: Text('下载第 ${i + 1} 张到离线'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _downloadImageOffline(i);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('保存本章全部图片到相册'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _saveAllToAlbum();
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 点击单图浮出：全屏查看，左右滑动翻页、双指/双击缩放，
+  /// 长按或顶栏按钮可下载单张（相册/离线）。
+  void _openImageViewer(int i) {
+    Navigator.push(
+      context,
+      PageRouteBuilder<void>(
+        transitionDuration: const Duration(milliseconds: 260),
+        pageBuilder: (_, __, ___) => ComicImageViewerPage(
+          images: _images,
+          initialIndex: i,
+          title: '${widget.title} · ${widget.chapters[_index].name}',
+          onSaveToAlbum: _saveImageToAlbum,
+          onDownloadOffline: _downloadImageOffline,
+        ),
+        transitionsBuilder: (_, anim, __, child) => FadeTransition(
+          opacity: anim,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.92, end: 1).animate(
+                CurvedAnimation(parent: anim, curve: Curves.easeOut)),
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _pageImage(int i) {
     return GestureDetector(
-                    onLongPress: () => showModalBottomSheet<void>(
-                      context: context,
-                      builder: (ctx) => SafeArea(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            ListTile(
-                              leading: const Icon(Icons.save_alt),
-                              title: const Text('保存到相册'),
-                              onTap: () {
-                                Navigator.pop(ctx);
-                                _saveImageToAlbum(i);
-                              },
-                            ),
-                            ListTile(
-                              leading:
-                                  const Icon(Icons.photo_library_outlined),
-                              title: const Text('保存本章全部图片'),
-                              onTap: () {
-                                Navigator.pop(ctx);
-                                _saveAllToAlbum();
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+                    onTap: () => _openImageViewer(i),
+                    onLongPress: () => _imageMenu(i),
                     child: _images[i].url.startsWith('file://')
                         ? Image.file(
                             File(TvBox.filePath(_images[i].url)),
@@ -1783,17 +2111,17 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                                       color: Colors.white38)),
                             ),
                           )
-                        : Image.network(
-                            _images[i].url,
+                        : CoverImage(
+                            url: _images[i].url,
                             headers: _images[i].headers,
                             fit: BoxFit.fitWidth,
-                            loadingBuilder: (ctx, child, p) => p == null
-                                ? child
-                                : const SizedBox(
-                                    height: 240,
-                                    child: Center(
-                                        child: CircularProgressIndicator())),
-                            errorBuilder: (_, __, ___) => const SizedBox(
+                            cacheDirName: 'comic_cache',
+                            maxBytes: 25 * 1024 * 1024,
+                            maxFiles: 2000,
+                            showProgress: true,
+                            // 按屏幕宽解码，不整张原图进内存。
+                            cacheWidth: 1440,
+                            placeholder: const SizedBox(
                               height: 160,
                               child: Center(
                                   child: Icon(Icons.broken_image_outlined,
@@ -1818,9 +2146,9 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           ),
           if (widget.localImages == null)
             IconButton(
-              tooltip: '下载本章到离线缓存',
+              tooltip: '下载（可选章节）',
               icon: const Icon(Icons.download),
-              onPressed: _images.isEmpty ? null : _downloadChapter,
+              onPressed: _downloadChapter,
             ),
         ],
       ),
@@ -1838,6 +2166,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                     final rows =
                         doublePage ? (_images.length + 1) ~/ 2 : _images.length;
                     return ListView.builder(
+                      // 预建前后约 3 屏，滚动不现加载。
+                      cacheExtent: 3000,
                       padding: doublePage
                           ? const EdgeInsets.symmetric(horizontal: 12)
                           : centeredPadding(ctx,
@@ -1888,6 +2218,165 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// 漫画单图浮出查看器：全屏黑底，左右滑动翻本章图片，
+/// 双指缩放 / 双击放大还原，单击显隐顶栏，长按下载单张。
+class ComicImageViewerPage extends StatefulWidget {
+  final List<({String url, Map<String, String> headers})> images;
+  final int initialIndex;
+  final String title;
+  final Future<bool> Function(int i) onSaveToAlbum;
+  final Future<void> Function(int i) onDownloadOffline;
+  const ComicImageViewerPage({
+    super.key,
+    required this.images,
+    required this.initialIndex,
+    required this.title,
+    required this.onSaveToAlbum,
+    required this.onDownloadOffline,
+  });
+
+  @override
+  State<ComicImageViewerPage> createState() => _ComicImageViewerPageState();
+}
+
+class _ComicImageViewerPageState extends State<ComicImageViewerPage> {
+  late final PageController _pageCtl =
+      PageController(initialPage: widget.initialIndex);
+  late int _index = widget.initialIndex;
+  bool _barsVisible = true;
+  final Map<int, TransformationController> _zoomCtls = {};
+  TapDownDetails? _doubleTapPos;
+
+  TransformationController _zoomCtl(int i) =>
+      _zoomCtls.putIfAbsent(i, TransformationController.new);
+
+  @override
+  void dispose() {
+    _pageCtl.dispose();
+    for (final c in _zoomCtls.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  void _toggleZoom(int i) {
+    final ctl = _zoomCtl(i);
+    if (ctl.value.getMaxScaleOnAxis() > 1.01) {
+      ctl.value = Matrix4.identity();
+      return;
+    }
+    final pos = _doubleTapPos?.localPosition ?? Offset.zero;
+    const scale = 2.5;
+    ctl.value = Matrix4.translationValues(
+            -pos.dx * (scale - 1), -pos.dy * (scale - 1), 0) *
+        Matrix4.diagonal3Values(scale, scale, 1);
+  }
+
+  void _menu(int i) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.save_alt),
+              title: Text('保存第 ${i + 1} 张到相册'),
+              onTap: () {
+                Navigator.pop(ctx);
+                widget.onSaveToAlbum(i);
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.download_outlined),
+              title: Text('下载第 ${i + 1} 张到离线'),
+              onTap: () {
+                Navigator.pop(ctx);
+                widget.onDownloadOffline(i);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _image(int i) {
+    final img = widget.images[i];
+    final error = const Center(
+        child: Icon(Icons.broken_image_outlined,
+            color: Colors.white38, size: 64));
+    return img.url.startsWith('file://')
+        ? Image.file(File(TvBox.filePath(img.url)),
+            fit: BoxFit.contain, errorBuilder: (_, __, ___) => error)
+        : CoverImage(
+            url: img.url,
+            headers: img.headers,
+            fit: BoxFit.contain,
+            cacheDirName: 'comic_cache',
+            maxBytes: 25 * 1024 * 1024,
+            maxFiles: 2000,
+            showProgress: true,
+            cacheWidth: 2000,
+            placeholder: error);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          PageView.builder(
+            controller: _pageCtl,
+            itemCount: widget.images.length,
+            onPageChanged: (i) => setState(() => _index = i),
+            itemBuilder: (ctx, i) => GestureDetector(
+              onTap: () => setState(() => _barsVisible = !_barsVisible),
+              onDoubleTapDown: (d) => _doubleTapPos = d,
+              onDoubleTap: () => _toggleZoom(i),
+              onLongPress: () => _menu(i),
+              child: InteractiveViewer(
+                transformationController: _zoomCtl(i),
+                minScale: 0.5,
+                maxScale: 5,
+                child: SizedBox.expand(child: _image(i)),
+              ),
+            ),
+          ),
+          if (_barsVisible)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: AppBar(
+                backgroundColor: Colors.black54,
+                foregroundColor: Colors.white,
+                title: Text(
+                    '${_index + 1}/${widget.images.length} · ${widget.title}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 14)),
+                actions: [
+                  IconButton(
+                    tooltip: '保存此图到相册',
+                    icon: const Icon(Icons.save_alt),
+                    onPressed: () => widget.onSaveToAlbum(_index),
+                  ),
+                  IconButton(
+                    tooltip: '下载此图到离线',
+                    icon: const Icon(Icons.download_outlined),
+                    onPressed: () => widget.onDownloadOffline(_index),
+                  ),
+                ],
+              ),
+            ),
+        ],
       ),
     );
   }
