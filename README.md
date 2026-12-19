@@ -1,67 +1,37 @@
-# Muown Player
+# Sorce
 
-跨平台播放器空壳（不内置任何源，源由用户自行导入）。
-一期：iPhone/iPad（iOS 16+，未签名 IPA 私域分享）+ 安卓 APK + Windows。
-支持：TVBox 格式 JSON 订阅（type=1 CMS 站点）、M3U/TXT 直播源、m3u8/mp4 播放。
-二期：通用 JS 源引擎（flutter_js 已预留接口）、HTML 嗅探、py 源、猫源。
+跨平台空壳源播放器：影视、短剧、音乐、漫画、小说、听书、直播一站式聚合，支持 TVBox/CMS、drpy、py、HGhubX、iDuanju、WeBox、Rex JS、Venera、Legado、MusicFree、LX、Emby/Jellyfin、AList、RSS、SQLite 数据库、M3U/TXT 直播、HTML 网页等多种源格式，文件与链接均可导入。不内置任何源，内容由用户自行添加。
 
-## 目录结构
+A cross-platform, source-agnostic media player shell for video, short drama, music, comics, novels, audiobooks and live TV. Supports TVBox/CMS, drpy, Python, HGhubX, iDuanju, WeBox, Rex JS, Venera, Legado, MusicFree, LX, Emby/Jellyfin, AList, RSS, SQLite databases, M3U/TXT live lists and HTML pages, via file or link import. Ships empty — no built-in sources; all content is added by the user.
 
-- `lib/main.dart` 入口（深色主题、简体中文）
-- `lib/models/` 数据模型（订阅/站点/影片/频道）
-- `lib/services/` TVBox CMS 客户端、M3U/TXT 解析、本地存储、Spider 接口、嗅探接口
-- `lib/screens/` 首页（订阅管理）、站点页、详情选集、播放页、直播页
-- `codemagic.yaml` 云编译工作流
+## 平台 / Platforms
 
-注：本仓库只有 Dart 代码与配置，ios/android/windows 平台工程由
-`flutter create` 在编译时生成（codemagic.yaml 已包含该步骤）。
+- iPhone / iPad（iOS 16+，未签名 IPA，自行签名安装 / unsigned IPA, sideload with your own certificate）
+- Android（APK）
+- Windows（zip，内含 Sorce.exe）
 
-## 用 GitHub Actions 编译（推荐，只需 GitHub 账号）
+## 功能 / Features
 
-1. 在 GitHub 新建私有仓库，把本目录全部文件上传
-   （注意 `.github` 文件夹也要传上去，里面是云编译配置）。
-2. 打开仓库的 **Actions** 标签 → 左侧选 **Build** → **Run workflow**。
-3. 等十几分钟，点进这次运行记录，底部 **Artifacts** 里下载：
-   `MuownPlayer-unsigned-ipa` / `MuownPlayer-android-apk` /
-   `MuownPlayer-windows`（实验性，失败不影响前两份）。
-4. 私有仓库每月有免费额度，macOS 构建按 10 倍计分钟，
-   一次 iOS 构建约耗 100+ 分钟额度，别频繁重复跑；
-   失败时把运行日志截图发回来修。
+- 多格式源引擎与插件系统：在线更新、域名授权提示、真人验证弹窗
+  Multi-format source engines and plugin system with online updates, domain-permission prompts and human-verification handling
+- 播放：倍速、画中画、断点续播、跳过片头片尾、HLS 广告剔除、弹幕（可自定义 API、防挡人）、TMDB 刮削（可自定义 API）
+  Playback: speed control, picture-in-picture, resume, intro/outro skip, HLS ad stripping, danmaku (custom API, anti-blocking), TMDB scraping (custom API)
+- 漫画/小说/听书/音乐：离线下载、高清原图保存、后台播放、TTS 朗读
+  Comics/novels/audiobooks/music: offline downloads, original-image saving, background playback, TTS
+- 本地文件、相册、播放链接、HTML 浏览与媒体提取
+  Local files, photo library, direct-link playback, HTML browsing with media extraction
+- `sorce://` 专用链接与扫码添加（生成链接/二维码、扫码导入）
+  `sorce://` deep links and QR-code import (link/QR generation included)
+- 收藏、待看、追剧日历、观影统计、备份导出/导入
+  Favorites, watchlist, tracking calendar, viewing stats, backup export/import
 
-## 用 Codemagic 编译（备选，无需 Mac）
+## 下载 / Download
 
-1. 注册 https://codemagic.io （可用 GitHub 账号登录，免费额度每月 500 分钟 macOS 构建）。
-2. 把本目录推到一个 GitHub 仓库（私有仓库即可）。
-3. Codemagic 里 Add application → 选该仓库 → 选 Flutter App，
-   它会自动识别根目录的 `codemagic.yaml`。
-4. 选工作流 `iOS 未签名 IPA` 或 `安卓 APK`，点 Start new build。
-5. 构建完成后在 Artifacts 下载 `MuownPlayer-unsigned.ipa` / `app-release.apk`。
+见右侧 Releases 最新版本 / See the latest release on the right.
 
-## 签名与安装（iOS）
+## 说明 / Notes
 
-未签名 IPA 不能直接装，需要用自己的证书签名：
-
-- 全能签 / 爱思助手 / AltStore / SideStore 等工具导入 IPA，
-  用自己的证书（或免费 Apple ID）签名后安装。
-- 免费 Apple ID 签名 7 天过期需续签；付费证书按证书有效期。
-- 分享给朋友时发未签名 IPA 即可，对方用各自的证书签名，
-  不要把自己的证书和 IPA 一起发。
-
-## Windows 客户端
-
-在 Windows 电脑装 Flutter SDK 后：
-
-```
-flutter create --platforms=windows --org com.muown --project-name muown_player .
-flutter pub get
-flutter build windows --release
-```
-
-产物在 `build\windows\x64\runner\Release\`。
-注意 video_player 的 Windows 支持有限，复杂流可能需要二期换 media_kit(mpv)。
-
-## 已知限制（一期）
-
-- type=3 爬虫源（JS/py）只显示不打开，引擎二期接通。
-- 播放地址非直链（需网页嗅探）时提示二期支持。
-- XML 型 CMS（type=0）未解析。
+- 本应用为空壳播放器，不提供、不内置任何内容源；请仅添加你有权访问的源。
+  This app is an empty player shell and provides no content sources; only add sources you are entitled to access.
+- 每次更新的完整中英文更新内容见对应 Release。
+  Full bilingual release notes are included with each release.
