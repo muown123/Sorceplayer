@@ -157,10 +157,10 @@ class TmdbInfo {
     voteCount: (j['voteCount'] as num?)?.toInt()?? 0,
     releaseDate: '${j['releaseDate']?? ''}',
     genres: [
-      for (final g in (j['genres'] as List??? const [])) '$g'
+      for (final g in (j['genres'] as List? ?? const [])) '$g'
     ],
     cast: [
-      for (final c in (j['cast'] as List??? const []))
+      for (final c in (j['cast'] as List? ?? const []))
       if (c is Map)
       (
         name: '${c['name']?? ''}',
@@ -169,7 +169,7 @@ class TmdbInfo {
       )
     ],
     backdrops: [
-      for (final b in (j['backdrops'] as List??? const [])) '$b'
+      for (final b in (j['backdrops'] as List? ?? const [])) '$b'
     ],
   );
 }
@@ -646,7 +646,7 @@ class Tmdb {
   static TmdbInfo _fromDetailJson(
     TmdbSettings s, Map<String, dynamic> j, String type) {
     final genres = <String>[
-      for (final g in (j['genres'] as List??? const []))
+      for (final g in (j['genres'] as List? ?? const []))
       if (g is Map && '${g['name']?? ''}'.isNotEmpty) '${g['name']}',
     ];
     final castRaw =

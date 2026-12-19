@@ -41,6 +41,12 @@ class CoverImage extends StatefulWidget {
     this.showProgress = false,
   });
 
+  /// 并发预载一批图片到磁盘缓存（转发 State 静态实现）。
+  static void prefetchAll(
+          List<({String url, Map<String, String> headers})> imgs,
+          {int concurrency = 4}) =>
+      _CoverImageState.prefetchAll(imgs, concurrency: concurrency);
+
   @override
   State<CoverImage> createState() => _CoverImageState();
 }
