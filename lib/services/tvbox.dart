@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
+import 'encrypted_source.dart';
 import 'local_files.dart';
 
 /// TVBox 订阅与 type=1 CMS API 客户端。
@@ -89,22 +90,35 @@ class TvBox {
 
   static Future<dynamic> _getJson(String url,
       {Duration timeout = const Duration(seconds: 15)}) async {
-    http.Response resp;
+    // 流式读 + 16MB 上限：旧实现整包 bodyBytes 无界进内存，
+    // 批量检测 10 路 CMS 并发时源站回巨型/异常响应叠加 OOM。
+    Future<({int status, List<int> bytes})> fetchOnce() async {
+      final req = http.Request('GET', Uri.parse(normalizeUrl(url)))
+        ..headers['User-Agent'] = _ua;
+      final streamed = await _client.send(req).timeout(timeout);
+      final buf = <int>[];
+      await for (final chunk in streamed.stream.timeout(timeout)) {
+        buf.addAll(chunk);
+        if (buf.length > 16 * 1024 * 1024) {
+          throw Exception('响应过大（>16MB），已中止');
+        }
+      }
+      return (status: streamed.statusCode, bytes: buf);
+    }
+
+    ({int status, List<int> bytes}) resp;
     try {
-      resp = await _client
-          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
-          .timeout(timeout);
-    } catch (_) {
+      resp = await fetchOnce();
+    } catch (e) {
+      if ('$e'.contains('响应过大')) rethrow;
       // 幂等 GET：连接被重置/偶发超时重试一次，慢站不叠加等待
       // （第二次仍用同一超时上限，最坏 2×timeout）。
-      resp = await _client
-          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
-          .timeout(timeout);
+      resp = await fetchOnce();
     }
-    if (resp.statusCode != 200) {
-      throw Exception('HTTP ${resp.statusCode}');
+    if (resp.status != 200) {
+      throw Exception('HTTP ${resp.status}');
     }
-    var text = utf8.decode(resp.bodyBytes).trim();
+    var text = utf8.decode(resp.bytes).trim();
     if (text.startsWith('\uFEFF')) text = text.substring(1);
     if (text.startsWith('<')) {
       throw Exception('链接返回的是网页不是 JSON，检查链接是否完整');
@@ -427,13 +441,10 @@ class TvBox {
           api: origin,
           ext: LocalFiles.isLocalRef(origin) ? t : null);
     }
-    if (t.startsWith('REXENC') || t.startsWith('FWENC')) {
-      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
-    }
-    if (t.startsWith('WBXJS1.')) {
-      throw Exception('这是 WeBox 加密源（WBXJS1），Sorce 无法解密，'
-          '请导入明文版源文件');
-    }
+    // 加密只认文件头/.webox.enc，种类与提示一一对应；
+    // 文件名带 enc 的明文不拦，走下面正常识别。
+    final encMsg = EncryptedSource.messageOf(t, name: origin);
+    if (encMsg != null) throw Exception(encMsg);
     if (t.contains('WidgetMetadata')) {
       final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
           .firstMatch(t)
@@ -503,16 +514,8 @@ class TvBox {
         }
       }
     } catch (_) {}
-    // 糖心Vlog enc.js 这类 enc 加密版：文件名带 enc 标记且
-    // 内容无任何明文源特征，明确说明，不当 py/未知类型硬跑。
-    final plainMarkers = [
-      'WidgetMetadata', 'WeBox.define', 'var rule', 'class Spider',
-      'def homeContent', '"manifest"', "'manifest'",
-    ];
-    if (LocalFiles.hasEncName(origin) &&
-        !plainMarkers.any(t.contains)) {
-      throw Exception(LocalFiles.encryptedMessage(origin));
-    }
+    // 识别不出就是识别不出：返回 null 由调用方按真实原因
+    // 提示（格式无法识别等），不因文件名带 enc 猜加密。
     return null;
   }
 
@@ -602,12 +605,11 @@ class TvBox {
     // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
     if (isLocal && subPath.endsWith('.js')) {
       // 本地 Rex 模块文件：读代码识别，明文存 ext；
-      // 文件丢了/enc 加密由 LocalFiles/siteFromText 明确报错。
+      // 文件丢了按缺失提示，确凿加密按种类提示。
       final code = await LocalFiles.readText(subscriptionUrl);
-      if (code.trimLeft().startsWith('REXENC') ||
-          code.trimLeft().startsWith('FWENC')) {
-        throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
-      }
+      final encMsg =
+          EncryptedSource.messageOf(code, name: subscriptionUrl);
+      if (encMsg != null) throw Exception(encMsg);
       if (code.contains('WidgetMetadata')) {
         final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
             .firstMatch(code)
@@ -624,7 +626,7 @@ class TvBox {
               ext: code)
         ];
       }
-      // WeBox 明文 / enc 加密等同样走统一识别（enc 在此抛明确说明）
+      // WeBox 明文等同样走统一识别（加密已在上面按文件头抛错）
       final jsSite = siteFromText(subscriptionUrl, code);
       if (jsSite != null) return [jsSite];
     }
@@ -636,7 +638,7 @@ class TvBox {
       final site = siteFromText(subscriptionUrl, text);
       if (site != null) return [site];
       // 内容识别不出且不是 py：不伪装成 py 站报类型不支持，
-      // 直接说明格式问题（enc 加密已在 siteFromText 抛错）。
+      // 直接说明格式问题（确凿加密已在 siteFromText 抛错）。
       if (!subPath.endsWith('.json') && !subPath.endsWith('.txt')) {
         throw Exception(
             '本地源文件「${LocalFiles.fileNameOf(subscriptionUrl)}」'
@@ -673,11 +675,9 @@ class TvBox {
       throw Exception('HTTP ${rawResp.statusCode}');
     }
     final rawText = utf8.decode(rawResp.bodyBytes).trim();
+    // siteFromText 内已按文件头/.webox.enc 判加密并抛对应提示
     final textSite = siteFromText(subscriptionUrl, rawText);
     if (textSite != null) return [textSite];
-    if (rawText.startsWith('WBXJS1.')) {
-      throw Exception('这是 WeBox 加密源（WBXJS1），解密方式未知，暂不支持，请用明文版');
-    }
     if (rawText.contains('WeBox.define')) {
       final nameM = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(rawText);
       final idM = RegExp(r"id\s*:\s*'([^']+)'").firstMatch(rawText);
@@ -689,9 +689,6 @@ class TvBox {
             api: subscriptionUrl,
             ext: rawText)
       ];
-    }
-    if (rawText.startsWith('REXENC') || rawText.startsWith('FWENC')) {
-      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
     }
     if (rawText.contains('WidgetMetadata')) {
       final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')

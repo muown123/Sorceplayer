@@ -608,7 +608,7 @@ class Tmdb {
     return data is Map? data.cast<String, dynamic>(): null;
   }
 
-  /// 图片 URL：按 imageFix 选域名，海报 w500 / 剧照 w780 / 头像 w185。
+  /// 图片 URL：按 imageFix 选域名，海报 w780 / 剧照 w1280 / 头像 w342。
   static String _imageUrl(TmdbSettings s, Object? path, String size) {
     final p = '${path?? ''}'.trim();
     if (p.isEmpty) return '';
@@ -636,8 +636,8 @@ class Tmdb {
     mediaType: type,
     title: '${j['title']?? j['name']?? ''}',
     overview: '${j['overview']?? ''}',
-    posterUrl: _imageUrl(s, j['poster_path'], 'w500'),
-    backdropUrl: _imageUrl(s, j['backdrop_path'], 'w780'),
+    posterUrl: _imageUrl(s, j['poster_path'], 'w780'),
+    backdropUrl: _imageUrl(s, j['backdrop_path'], 'w1280'),
     rating: (j['vote_average'] as num?)?.toDouble()?? 0,
     voteCount: (j['vote_count'] as num?)?.toInt()?? 0,
     releaseDate: '${j['release_date']?? j['first_air_date']?? ''}',
@@ -659,7 +659,7 @@ class Tmdb {
       cast.add((
           name: name,
           character: '${c['character']?? ''}',
-          avatarUrl: _imageUrl(s, c['profile_path'], 'w185'),
+          avatarUrl: _imageUrl(s, c['profile_path'], 'w342'),
       ));
       if (cast.length >= 20) break;
     }
@@ -672,16 +672,16 @@ class Tmdb {
         .compareTo((a['vote_count'] as num?)?? 0)));
     final backdrops = <String>[
       for (final b in backdropMaps.take(24))
-      if (_imageUrl(s, b['file_path'], 'w780').isNotEmpty)
-      _imageUrl(s, b['file_path'], 'w780'),
+      if (_imageUrl(s, b['file_path'], 'w1280').isNotEmpty)
+      _imageUrl(s, b['file_path'], 'w1280'),
     ];
     return TmdbInfo(
       id: (j['id'] as num?)?.toInt()?? 0,
       mediaType: type,
       title: '${j['title']?? j['name']?? ''}',
       overview: '${j['overview']?? ''}',
-      posterUrl: _imageUrl(s, j['poster_path'], 'w500'),
-      backdropUrl: _imageUrl(s, j['backdrop_path'], 'w780'),
+      posterUrl: _imageUrl(s, j['poster_path'], 'w780'),
+      backdropUrl: _imageUrl(s, j['backdrop_path'], 'w1280'),
       rating: (j['vote_average'] as num?)?.toDouble()?? 0,
       voteCount: (j['vote_count'] as num?)?.toInt()?? 0,
       releaseDate: '${j['release_date']?? j['first_air_date']?? ''}',

@@ -23,7 +23,11 @@ import 'local_files.dart';
 ///   线路嵌套都递归提取集名+地址）也能识别；
 /// - 主表只有标题、集在子表（外键 vod_id/video_id/pid… +
 ///   地址列）也能识别，详情时查子表拼选集；
-/// - 真认不出时报错列出库中全部表名，方便对症。
+/// - 瑟瑟.db 类（android_metadata + db_* 表、列名非常规/拼音缩写、
+///   地址为 // 协议相对/签名无后缀/JSON 裸链接/BLOB 文本/首行占位）
+///   靠放宽抽样（头尾各 20 行）+ 任意 URL 列评分 + 子表外键
+///   JOIN 实证 + 最大表兜底打开识别；
+/// - 真认不出时报错列出库中表名及列名，方便对症。
 /// 搜索：有 FTS4/5 虚拟表先 MATCH，零结果/报错回退 LIKE。
 /// Site.type=12，Site.api = .db 的 file:// 或本地路径；
 /// 文件夹订阅由 TvBox 扫描展开为每库一个站。
@@ -95,56 +99,69 @@ class SqliteSpider implements Spider {
   static const _aliases = <String, List<String>>{
     'id': [
       'vod_id', 'id', 'video_id', 'vid', 'vodid', 'movie_id',
-      '编号', '影片id', '视频id', '主键'
+      '编号', '影片id', '视频id', '主键', '_id', 'content_id',
+      'data_id', 'item_id'
+      // cid/mid/tid 不作主表 id：它们多半是分类/外键，
+      // 误认会让详情按分类 id 查、选集全错位；无 id 列时用 rowid。
     ],
     'title': [
       'title', 'vod_name', 'name', 'vod_title', 'video_title',
       'video_name', 'movie_name', 'movie_title', 'film_name',
       'vodname', 'caption', 'headline', 'subject',
       '标题', '名称', '片名', '剧名', '视频名称', '影片名',
-      '影片名称', '视频标题', '名字', '剧集名称'
+      '影片名称', '视频标题', '名字', '剧集名称',
+      'biaoti', 'bt', 'film_title', 'series_name', 'show_name',
+      'vodname_cn', 'content_name', 'item_name'
     ],
     'pic': [
       'vod_pic', 'pic', 'cover', 'poster', 'image', 'thumb',
       'vod_pic_thumb', 'img', 'picture', 'cover_url', 'poster_url',
       'image_url', 'thumb_url', 'thumbnail', 'vod_img',
       '封面', '图片', '海报', '缩略图', '封面图', '封面地址',
-      '图片地址', '海报地址'
+      '图片地址', '海报地址', 'tupian', 'tp', 'fengmian', 'fm',
+      'cover_img', 'poster_path', 'backdrop', 'still', 'preview',
+      'screenshot', 'img_url', 'pic_url'
     ],
     'play': [
       'vod_play_url', 'play_url', 'play_urls', 'vod_url',
       'vod_play', 'playurl', 'playback_url', 'episode_url',
-      'episodes_url', '播放地址', '播放链接', '播放源', '播放'
+      'episodes_url', '播放地址', '播放链接', '播放源', '播放',
+      'bofang', 'bf', 'play_addr', 'video_play_url'
     ],
     'url': [
       'url', 'm3u8', 'link', 'play_link', 'video_url', 'src',
       'stream_url', 'stream', 'source_url', 'file_url',
       'm3u8_url', 'mp4_url', 'download_url', 'address',
-      '链接', '地址', '视频地址', '直链', '源地址', '资源地址'
+      '链接', '地址', '视频地址', '直链', '源地址', '资源地址',
+      'dizhi', 'dz', 'lianjie', 'href', 'path', 'file_path',
+      'media_url', 'video_src', 'play_src'
     ],
     'content': [
       'vod_content', 'content', 'desc', 'description', 'intro',
       'vod_blurb', 'summary', 'synopsis', 'plot',
-      '简介', '描述', '剧情', '内容', '剧情简介', '介绍'
+      '简介', '描述', '剧情', '内容', '剧情简介', '介绍',
+      'jianjie', 'jj', 'detail_content', 'text'
     ],
     'type': [
       'type_name', 'category', 'type', 'genre', 'class', 'vod_class',
       'cate', 'category_name', 'kind', '分类', '类别', '类型',
-      '题材', '分类名称', '频道'
+      '题材', '分类名称', '频道', 'fenlei', 'fl', 'category_id',
+      'type_id', 'cate_id', 'cid_type', 'channel', 'cid'
     ],
     'year': ['vod_year', 'year', '年份', '年', '上映年份', '年代'],
     'remarks': [
       'vod_remarks', 'remarks', 'remark', 'note', 'vod_note',
-      'status', '备注', '状态', '更新状态', '集数', '清晰度'
+      'status', '备注', '状态', '更新状态', '集数', '清晰度',
+      'beizhu', 'bz', 'tag', 'tags', 'label'
     ],
     'actor': [
       'vod_actor', 'actor', 'actors', 'cast', 'starring',
-      '演员', '主演', '出演'
+      '演员', '主演', '出演', 'yanyuan', 'yy', 'zhuyan'
     ],
-    'director': ['vod_director', 'director', '导演'],
+    'director': ['vod_director', 'director', '导演', 'daoyan', 'dy'],
     'area': [
       'vod_area', 'area', 'region', 'country', '地区', '国家',
-      '区域', '产地'
+      '区域', '产地', 'diqu', 'dq'
     ],
   };
 
@@ -159,7 +176,9 @@ class SqliteSpider implements Spider {
   /// 子表（选集表）外键列名。
   static const _fkNames = [
     'vod_id', 'video_id', 'movie_id', 'film_id', 'pid',
-    'parent_id', 'vid', 'vodid', '影片id', '视频id', '主表id'
+    'parent_id', 'vid', 'vodid', '影片id', '视频id', '主表id',
+    'content_id', 'data_id', 'item_id', 'ref_id', 'cid', 'mid',
+    'tid', 'parent', 'owner_id', 'series_id', 'show_id', 'drama_id'
   ];
 
   /// 子表集名列名。
@@ -174,6 +193,22 @@ class SqliteSpider implements Spider {
   /// 列名关键词模糊匹配（精确别名没命中时）：返回字段名或 null。
   /// 顺序即优先级，防 type_name 被 title 的 name 抢走等误判。
   static String? _fuzzyField(String col) {
+    // 中文列名关键词（播放地址1/封面链接/分类名称等带后缀的）
+    if (col.contains('播放')) return 'play';
+    if (col.contains('封面') || col.contains('海报')) return 'pic';
+    if (col.contains('分类') || col.contains('类别')) return 'type';
+    if (col.contains('标题') || col.contains('片名')) return 'title';
+    if (col.contains('简介') || col.contains('剧情')) return 'content';
+    if (col.contains('演员') || col.contains('主演')) return 'actor';
+    if (col.contains('导演')) return 'director';
+    if (col.contains('年份')) return 'year';
+    if (col.contains('地区')) return 'area';
+    if (col.contains('备注') || col.contains('状态')) return 'remarks';
+    if (col.contains('图片')) return 'pic';
+    if (col.contains('地址') || col.contains('链接') || col.contains('直链')) {
+      return 'url';
+    }
+    if (col.contains('名称') || col.contains('名字')) return 'title';
     final n = _norm(col);
     bool has(String k) => n.contains(k);
     if (has('play') && (has('url') || has('link') || has('addr'))) {
@@ -234,16 +269,63 @@ class SqliteSpider implements Spider {
       RegExp(r'\.(jpe?g|png|webp|gif|bmp)(\?|#|$)',
           caseSensitive: false);
 
-  static List<String> _urlsIn(String s) =>
-      _urlRe.allMatches(s).map((m) => m.group(0)!).toList();
+  /// 任意单元格值转文本：BLOB 存的文本（Uint8List）按 UTF-8 解，
+  /// 否则 '${v}' 会变成 [104, 116, ...] 字节列表认不出。
+  static String _str(Object? v) {
+    if (v == null) return '';
+    if (v is List<int>) {
+      try {
+        return utf8.decode(v, allowMalformed: true);
+      } catch (_) {
+        return '';
+      }
+    }
+    return '$v';
+  }
+
+  static String _unescape(String s) =>
+      s.replaceAll(r'\/', '/').replaceAll(r'\u002f', '/');
+
+  static List<String> _urlsIn(String s) => _urlRe
+      .allMatches(_unescape(s))
+      .map((m) => m.group(0)!)
+      .toList();
+
+  /// 整段 base64（解出 http/JSON）时返回解码文本，否则空。
+  static String _base64Text(String s) {
+    final t = s.trim();
+    if (t.length < 24 || t.length % 4 != 0) return '';
+    if (!RegExp(r'^[A-Za-z0-9+/=]+$').hasMatch(t)) return '';
+    try {
+      final d = utf8.decode(base64Decode(t), allowMalformed: false);
+      if (d.contains('http') || d.trim().startsWith('{') ||
+          d.trim().startsWith('[')) {
+        return d;
+      }
+    } catch (_) {}
+    return '';
+  }
 
   /// 文本里是否有可播放直链（媒体后缀或 TVBox 集格式）。
   static bool _hasPlayable(String s) {
-    if (s.contains(r'$$$') && s.contains('http')) return true;
-    if (s.contains(r'$http')) return true;
-    for (final u in _urlsIn(s)) {
+    final t = _unescape(s);
+    if (t.contains(r'$$$') && t.contains('http')) return true;
+    if (t.contains(r'$http') || t.contains(r'$//')) return true;
+    if (t.contains('magnet:?') || t.contains('ed2k://') ||
+        t.contains('thunder://')) {
+      return true;
+    }
+    // 协议相对 //cdn/x.m3u8 与相对路径 /x/y.mp4
+    if (RegExp(r'(//|/)[^\s"<>]+\.(m3u8|mp4|mkv|mov|webm|flv|ts)(\?|#|\s|$)',
+            caseSensitive: false)
+        .hasMatch(t)) {
+      return true;
+    }
+    for (final u in _urlsIn(t)) {
       if (_mediaExtRe.hasMatch(u)) return true;
     }
+    final b64 = _base64Text(t);
+    if (b64.isNotEmpty && b64 != t) return _hasPlayable(b64);
     return false;
   }
 
@@ -281,14 +363,10 @@ class SqliteSpider implements Spider {
     void add(String name, String url) {
       final u = _fixUrl(url);
       if (!u.startsWith('http') || seen.contains(u)) return;
-      if (!_mediaExtRe.hasMatch(u) &&
-          !u.contains('.m3u8') &&
-          hint.isEmpty &&
-          name.isEmpty) {
-        // 无媒体后缀又无集名上下文的裸链接多半不是播放地址
-        // （官网/详情页），不收；有集名则收（签名直链常无后缀）
-        return;
-      }
+      if (_imageExtRe.hasMatch(u)) return;
+      // JSON 里出现的 http 链接默认收：签名直链常无媒体后缀，
+      // 旧版要求有集名/后缀会把整列 JSON 判成无直链（瑟瑟.db 类）。
+      // 封面/官网类键已在 Map 分支按字段名过滤。
       seen.add(u);
       out.add((name.isEmpty ? '播放' : name, u));
     }
@@ -416,15 +494,36 @@ class SqliteSpider implements Spider {
     }
     final infos = <_TableInfo>[];
     String? ftsTable;
+    // FTS 影子表只按真实 FTS 虚拟表名跳过。旧版按后缀一律跳过，
+    // 会把 db_content / xxx_data 这类正常内容主表（瑟瑟.db 的
+    // db_c… 表很可能就是 db_content）整张误杀，导致整库认不出。
+    final ftsBases = <String>{
+      for (final t in tables)
+        if ('${t['sql'] ?? ''}'.toLowerCase().contains('using fts'))
+          '${t['name']}'
+    };
+    bool isFtsShadow(String n) {
+      for (final b in ftsBases) {
+        if (n == b) continue;
+        if (n.startsWith('${b}_') &&
+            RegExp(r'_(data|idx|content|docsize|config|segdir|segments|stat)$')
+                .hasMatch(n)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     for (final t in tables) {
       final tname = '${t['name']}';
       final sql = '${t['sql'] ?? ''}'.toLowerCase();
       final isFts = sql.contains('using fts');
-      // FTS 影子表跳过
-      if (RegExp(r'_(data|idx|content|docsize|config|segdir|segments|stat)$')
-          .hasMatch(tname)) {
+      if (tname == 'android_metadata' ||
+          tname == 'room_master_table' ||
+          tname == 'sqlite_sequence') {
         continue;
       }
+      if (isFtsShadow(tname)) continue;
       List<Map<String, Object?>> cols;
       try {
         cols = await db.rawQuery('PRAGMA table_info(${_q(tname)})');
@@ -484,20 +583,15 @@ class SqliteSpider implements Spider {
       ));
     }
 
-    // 3) 抽样按值识别：别名/模糊没认全的表（缺标题/播放/封面，
-    // 或有 JSON 列待验证）抽 12 行看值。表太多时先按已认字段数
-    // 排序，只抽前 60 张，防大库多表探测拖慢打开。
+    // 3) 抽样按值识别：每张表都抽（子选集/分类表也要靠值认），
+    // 头尾各 20 行，首行占位/已删时尾部样本兜底。表太多时
+    // 先按已认字段数排序，只抽前 80 张。
     final sorted = [...infos]..sort((a, b) =>
         (b.fields.length + b.jsonCols.length) -
         (a.fields.length + a.jsonCols.length));
     var sampled = 0;
     for (final info in sorted) {
-      final need = !info.fields.containsKey('title') ||
-          !(info.fields.containsKey('play') ||
-              info.fields.containsKey('url')) ||
-          info.jsonCols.isNotEmpty ||
-          !info.fields.containsKey('pic');
-      if (!need || sampled >= 60) continue;
+      if (sampled >= 80) break;
       sampled++;
       await _sample(db, info);
       _sniff(info);
@@ -514,7 +608,7 @@ class SqliteSpider implements Spider {
       _TableInfo? child;
       String? childFk;
       if (!hasPlay && !hasJson) {
-        final found = _findChild(info, infos);
+        final found = await _findChild(db, info, infos);
         if (found == null) continue;
         child = found.$1;
         childFk = found.$2;
@@ -528,11 +622,21 @@ class SqliteSpider implements Spider {
       if (lt.contains('video') ||
           lt.contains('vod') ||
           lt.contains('movie') ||
+          lt.contains('content') ||
+          lt.contains('media') ||
+          lt.contains('drama') ||
+          lt.contains('series') ||
+          lt.contains('film') ||
           info.name.contains('视频') ||
           info.name.contains('影视') ||
-          info.name.contains('影片')) {
+          info.name.contains('影片') ||
+          info.name.contains('短剧') ||
+          info.name.contains('剧集')) {
         score += 10;
       }
+      // 行数多的更像内容主表（分类/配置表行数少），封顶防大库压过字段分
+      final rc = info.rowCount;
+      score += rc >= 10000 ? 8 : rc >= 1000 ? 5 : rc >= 100 ? 3 : 0;
       if (info.isView) score -= 2;
       if (info.isFts) score -= 5;
       if (score > bestScore) {
@@ -551,12 +655,67 @@ class SqliteSpider implements Spider {
       }
     }
     if (best == null) {
-      final shown = tableNames.take(30).join('、');
+      // 兜底打开：用户主动导入的 .db，选行数最多且有标题列的表
+      // 先把列表/详情打开（播放地址认不出时详情无选集，检测会
+      // 如实标红），总比整库打不开强。子选集表再找一次。
+      final cands = infos
+          .where((i) => i.fields.containsKey('title') && i.rowCount > 0)
+          .toList()
+        ..sort((a, b) => b.rowCount - a.rowCount);
+      if (cands.isNotEmpty) {
+        final info = cands.first;
+        final found = await _findChild(db, info, infos);
+        best = _Schema(
+          table: info.name,
+          fields: info.fields,
+          jsonCols: info.jsonPlayCols,
+          hasRowid: info.hasRowid,
+          epTable: found?.$1.name,
+          epFk: found?.$2,
+          epFields: found?.$1.fields ?? const {},
+          epJsonCols: found?.$1.jsonPlayCols ?? const [],
+          epHasRowid: found?.$1.hasRowid ?? false,
+        );
+      }
+    }
+    if (best == null) {
+      final shown = infos
+          .take(10)
+          .map((i) => '${i.name}(${i.cols.take(12).join('/')})')
+          .join('、');
       final more =
-          tableNames.length > 30 ? ' 等共 ${tableNames.length} 张' : '';
+          tableNames.length > 10 ? ' 等共 ${tableNames.length} 张' : '';
       throw Exception('该 .db 里没有可识别的影视表'
           '（需要标题+播放地址字段，JSON 列/子选集表也认）。'
           '库中的表：$shown$more');
+    }
+    // 分类 id -> 名称：type 列是数字 id 且有分类表（id+名称）时解析
+    final typeCol = best.fields['type'];
+    if (typeCol != null) {
+      for (final info in infos) {
+        if (info.name == best.table) continue;
+        final idC = info.fields['id'];
+        final nameC = info.fields['title'];
+        if (idC == null || nameC == null) continue;
+        final ln = info.name.toLowerCase();
+        if (!(ln.contains('categor') ||
+            ln.contains('type') ||
+            ln.contains('class') ||
+            ln.contains('channel') ||
+            info.name.contains('分类'))) {
+          continue;
+        }
+        try {
+          final rows = await db.rawQuery(
+              'SELECT ${_q(idC)} AS i, ${_q(nameC)} AS n '
+              'FROM ${_q(info.name)} LIMIT 1000');
+          best.typeNames = {
+            for (final r in rows)
+              if (_str(r['n']).isNotEmpty) _str(r['i']): _str(r['n'])
+          };
+        } catch (_) {}
+        if (best.typeNames.isNotEmpty) break;
+      }
     }
     if (ftsTable != null && ftsTable != best.table) {
       best.ftsTable = ftsTable;
@@ -564,81 +723,128 @@ class SqliteSpider implements Spider {
     return best;
   }
 
-  /// 抽样 12 行（跳过 BLOB 列，防大图拖慢探测）。
+  /// 抽样头尾各 20 行 + 封顶行数。BLOB 列也抽（substr 截断
+  /// 防大图），值在 _sniff 里按 UTF-8 解。
   static Future<void> _sample(Database db, _TableInfo info) async {
-    final cols = [
-      for (final c in info.cols)
-        if (!(info.colTypes[c] ?? '').contains('BLOB')) c
-    ];
-    if (cols.isEmpty) return;
+    if (info.cols.isEmpty) return;
+    final sel = info.cols
+        .map((c) => 'substr(${_q(c)}, 1, 4000) AS ${_q(c)}')
+        .join(', ');
+    final rid = info.hasRowid ? 'rowid AS _rowid, ' : '';
     try {
-      info.sample = await db.rawQuery(
-          'SELECT ${info.hasRowid ? 'rowid AS _rowid, ' : ''}'
-          '${cols.map(_q).join(', ')} FROM ${_q(info.name)} LIMIT 12');
+      final head = await db.rawQuery(
+          'SELECT $rid$sel FROM ${_q(info.name)} LIMIT 20');
+      var rows = head;
+      if (info.hasRowid && head.length >= 20) {
+        final tail = await db.rawQuery(
+            'SELECT $rid$sel FROM ${_q(info.name)} '
+            'ORDER BY rowid DESC LIMIT 20');
+        final seen = {for (final r in head) r['_rowid']};
+        rows = [
+          ...head,
+          for (final r in tail)
+            if (!seen.contains(r['_rowid'])) r
+        ];
+      }
+      info.sample = rows;
     } catch (_) {
       info.sample = const [];
     }
+    try {
+      final c = await db.rawQuery(
+          'SELECT COUNT(*) AS c FROM '
+          '(SELECT 1 FROM ${_q(info.name)} LIMIT 100001)');
+      info.rowCount = (c.first['c'] as num?)?.toInt() ?? 0;
+    } catch (_) {}
   }
 
   /// 按抽样值补认字段：播放列 / JSON 列 / 封面列 / 标题列。
+  /// URL 列按评分选最优（媒体后缀/播放语义路径优先），不要求
+  /// 列名带 url 语义——非常规列名（a/b/c、拼音缩写）也能认。
   static void _sniff(_TableInfo info) {
     if (info.sample.isEmpty) return;
     final used = info.fields.values.toSet();
+    String? bestUrlCol;
+    var bestUrlScore = 0;
+    String? bestPicCol;
+    var bestPicScore = 0;
     for (final c in info.cols) {
       final vals = [
         for (final r in info.sample)
-          if (r[c] != null && '${r[c]}'.trim().isNotEmpty) '${r[c]}'
+          if (_str(r[c]).trim().isNotEmpty) _str(r[c])
       ];
       if (vals.isEmpty) continue;
-      final playable =
-          vals.where((v) => _hasPlayable(v)).length;
+      final playable = vals.where((v) => _hasPlayable(v)).length;
       final jsonPlayable =
-          vals.where((v) => _jsonHasPlayable(v)).length;
+          vals.where((v) => _jsonHasPlayable(_unescape(v))).length;
       final images = vals.where((v) => _hasImage(v)).length;
-      // JSON 列验证：名字像 JSON 列或值本身是含直链的 JSON
       if (jsonPlayable > 0 &&
-          (info.jsonCols.contains(c) || jsonPlayable * 2 >= vals.length)) {
+          info.fields['title'] != c &&
+          info.fields['pic'] != c) {
         if (!info.jsonPlayCols.contains(c)) info.jsonPlayCols.add(c);
         continue;
       }
       if (used.contains(c)) continue;
-      if (playable > 0 &&
-          !info.fields.containsKey('play') &&
-          !info.fields.containsKey('url')) {
-        info.fields['play'] = c;
-        used.add(c);
+      if (playable > 0) {
+        final score = playable * 10;
+        if (score > bestUrlScore) {
+          bestUrlScore = score;
+          bestUrlCol = c;
+        }
         continue;
       }
-      // 单直链列（无媒体后缀的签名地址）：值几乎全是单个 http
-      // 链接且列名带 url/link/address 语义时认作播放列
-      final singleUrls = vals
-          .where((v) =>
-              (v.trim().startsWith('http://') ||
-                  v.trim().startsWith('https://')) &&
-              !v.contains(' ') &&
-              !_imageExtRe.hasMatch(v.trim()))
-          .length;
-      final lc = c.toLowerCase();
-      if (singleUrls * 2 >= vals.length &&
-          (lc.contains('url') ||
-              lc.contains('link') ||
-              lc.contains('addr') ||
-              lc.contains('play') ||
-              c.contains('地址') ||
-              c.contains('链接')) &&
-          !info.fields.containsKey('play') &&
-          !info.fields.containsKey('url')) {
-        info.fields['url'] = c;
-        used.add(c);
+      // 任意 URL 列：单直链/含链接，图片链接除外
+      final urlVals = vals.where((v) {
+        final t = _unescape(v).trim();
+        return (t.startsWith('http://') ||
+                t.startsWith('https://') ||
+                t.startsWith('//')) &&
+            !_imageExtRe.hasMatch(t);
+      }).length;
+      if (urlVals * 2 >= vals.length) {
+        var score = urlVals * 3;
+        for (final v in vals) {
+          final lv = v.toLowerCase();
+          if (_mediaExtRe.hasMatch(lv)) score += 5;
+          if (lv.contains('play') ||
+              lv.contains('video') ||
+              lv.contains('stream') ||
+              lv.contains('hls')) {
+            score += 2;
+          }
+        }
+        final lc = c.toLowerCase();
+        if (lc.contains('url') ||
+            lc.contains('link') ||
+            lc.contains('addr') ||
+            lc.contains('play') ||
+            c.contains('地址') ||
+            c.contains('链接')) {
+          score += 4;
+        }
+        if (score > bestUrlScore) {
+          bestUrlScore = score;
+          bestUrlCol = c;
+        }
         continue;
       }
-      if (images > 0 && !info.fields.containsKey('pic')) {
-        info.fields['pic'] = c;
-        used.add(c);
-        continue;
+      if (images > 0 && images > bestPicScore) {
+        bestPicScore = images;
+        bestPicCol = c;
       }
     }
-    // 标题列兜底：纯文本、非链接/JSON/纯数字、长度适中、区分度高
+    if (bestUrlCol != null &&
+        !info.fields.containsKey('play') &&
+        !info.fields.containsKey('url')) {
+      info.fields['play'] = bestUrlCol;
+      used.add(bestUrlCol);
+    }
+    if (bestPicCol != null && !info.fields.containsKey('pic')) {
+      info.fields['pic'] = bestPicCol;
+      used.add(bestPicCol);
+    }
+    // 标题列兜底：纯文本、非链接/JSON/纯数字、区分度高；
+    // 平均长度太长的是简介，扣分
     if (!info.fields.containsKey('title')) {
       String? bestCol;
       var bestScore = 0;
@@ -646,21 +852,25 @@ class SqliteSpider implements Spider {
         if (used.contains(c) || info.jsonPlayCols.contains(c)) continue;
         final vals = [
           for (final r in info.sample)
-            if (r[c] != null && '${r[c]}'.trim().isNotEmpty)
-              '${r[c]}'.trim()
+            if (_str(r[c]).trim().isNotEmpty) _str(r[c]).trim()
         ];
-        if (vals.length < 2) continue;
+        if (vals.isEmpty) continue;
         final ok = vals.where((v) =>
             !v.startsWith('http') &&
+            !v.startsWith('//') &&
             !v.startsWith('{') &&
             !v.startsWith('[') &&
             v.length >= 2 &&
-            v.length <= 120 &&
+            v.length <= 200 &&
             !RegExp(r'^\d+(\.\d+)?$').hasMatch(v) &&
             !RegExp(r'^\d{4}-\d{2}-\d{2}').hasMatch(v));
         if (ok.length * 2 < vals.length) continue;
         final distinct = vals.toSet().length;
-        final score = distinct * 2 + ok.length;
+        final avgLen =
+            vals.fold<int>(0, (a, v) => a + v.length) / vals.length;
+        var score = distinct * 2 + ok.length;
+        if (avgLen > 80) score -= 20;
+        if (avgLen >= 4 && avgLen <= 60) score += 5;
         if (score > bestScore) {
           bestScore = score;
           bestCol = c;
@@ -670,16 +880,14 @@ class SqliteSpider implements Spider {
     }
   }
 
-  /// 主表无播放列时找子选集表：有地址列 + 外键列，
-  /// 外键值与主表 id/rowid 抽样有交集，或外键名足够明确。
-  static (_TableInfo, String)? _findChild(
-      _TableInfo main, List<_TableInfo> infos) {
-    final mainIds = <String>{};
+  /// 主表无播放列时找子选集表：有地址列 + 外键列。
+  /// 先用 JOIN 实证外键值真的指向主表（cid/content_id 等
+  /// 非常规外键名也认），实证不到再退回强外键名。
+  static Future<(_TableInfo, String)?> _findChild(
+      Database db, _TableInfo main, List<_TableInfo> infos) async {
     final idCol = main.fields['id'];
-    for (final r in main.sample) {
-      if (idCol != null && r[idCol] != null) mainIds.add('${r[idCol]}');
-      if (r['_rowid'] != null) mainIds.add('${r['_rowid']}');
-    }
+    final mainKey = idCol != null ? _q(idCol) : (main.hasRowid ? 'rowid' : null);
+    (_TableInfo, String)? strongFallback;
     for (final child in infos) {
       if (child.name == main.name) continue;
       final childHasPlay = child.fields.containsKey('play') ||
@@ -690,17 +898,26 @@ class SqliteSpider implements Spider {
         final lc = c.toLowerCase();
         final strong = _fkNames.contains(lc) ||
             (idCol != null && lc == idCol.toLowerCase() && lc != 'id');
-        if (!strong && lc != 'id') continue;
-        // 子表自己的 id 主键不是外键（除非值与主表有交集）
-        var overlap = false;
-        if (mainIds.isNotEmpty && child.sample.isNotEmpty) {
-          overlap = child.sample
-              .any((r) => r[c] != null && mainIds.contains('${r[c]}'));
+        final idLike = lc.endsWith('_id') ||
+            lc.endsWith('id') && lc.length <= 6 ||
+            lc == 'pid' ||
+            lc == 'parent';
+        if (!strong && !idLike) continue;
+        if (mainKey != null) {
+          try {
+            final hit = await db.rawQuery(
+                'SELECT 1 FROM ${_q(child.name)} ch JOIN ${_q(main.name)} m '
+                'ON CAST(ch.${_q(c)} AS TEXT) = CAST(m.$mainKey AS TEXT) '
+                'LIMIT 1');
+            if (hit.isNotEmpty) return (child, c);
+          } catch (_) {}
         }
-        if (strong || overlap) return (child, c);
+        if (strong && lc != 'id' && strongFallback == null) {
+          strongFallback = (child, c);
+        }
       }
     }
-    return null;
+    return strongFallback;
   }
 
   // ---------- 查询 ----------
@@ -751,7 +968,7 @@ class SqliteSpider implements Spider {
   }
 
   Vod _vod(Map<String, Object?> r) {
-    String v(String k) => '${r[k] ?? ''}';
+    String v(String k) => _str(r[k]);
     final id = v('id').isNotEmpty ? v('id') : v('_rowid');
     return Vod(
       id: id,
@@ -798,7 +1015,8 @@ class SqliteSpider implements Spider {
             [limit, (page - 1) * limit])
         : await lib.db.rawQuery(
             'SELECT ${_listCols(s)} FROM ${_q(s.table)} '
-            'WHERE ${_q(typeCol)} = ? ${_order(s)} LIMIT ? OFFSET ?',
+            'WHERE CAST(${_q(typeCol)} AS TEXT) = ? ${_order(s)} '
+            'LIMIT ? OFFSET ?',
             [typeId, limit, (page - 1) * limit]);
     return rows.map(_vod).where((v) => v.name.isNotEmpty).toList();
   }
@@ -852,8 +1070,10 @@ class SqliteSpider implements Spider {
   /// 播放地址文本 -> (线路名, 集名$url#…)；认 TVBox 格式、
   /// JSON、多行/多集裸链接、单直链。认不出返回 null。
   static (String, String)? _episodesFromText(String raw) {
-    final playUrl = raw.trim();
+    var playUrl = _unescape(raw).trim();
     if (playUrl.isEmpty) return null;
+    final b64 = _base64Text(playUrl);
+    if (b64.isNotEmpty) playUrl = _unescape(b64).trim();
     if (playUrl.startsWith('{') || playUrl.startsWith('[')) {
       try {
         final eps = _extractEpisodes(jsonDecode(playUrl));
@@ -875,11 +1095,15 @@ class SqliteSpider implements Spider {
       ].join(r'$$$');
       return (froms, playUrl);
     }
-    // 多集裸链接：# 或换行分隔
+    // 多集裸链接：# 或换行分隔（磁力/ed2k 也收，播放时给明确提示）
     final parts = playUrl
         .split(RegExp(r'[#\r\n]+'))
-        .map((e) => _fixUrl(e))
-        .where((e) => e.startsWith('http'))
+        .map((e) => _fixUrl(e.trim()))
+        .where((e) =>
+            e.startsWith('http') ||
+            e.startsWith('magnet:') ||
+            e.startsWith('ed2k://') ||
+            e.startsWith('thunder://'))
         .toList();
     if (parts.length > 1) {
       return (
@@ -923,7 +1147,7 @@ class SqliteSpider implements Spider {
     }
     if (rows.isEmpty) return null;
     final r = rows.first;
-    String v(String k) => '${r[k] ?? ''}';
+    String v(String k) => _str(r[k]);
     final jsonVals = [
       for (var i = 0; i < s.jsonCols.length; i++) v('_json$i')
     ];
@@ -932,6 +1156,14 @@ class SqliteSpider implements Spider {
     // 选集来源依次：播放列文本 -> JSON 列 -> 子选集表
     (String, String)? eps = _episodesFromText(v('play'));
     eps ??= _episodesFromText(v('url'));
+    // content 列也可能藏 JSON 选集（列名就叫 content 时），
+    // 只在像 JSON/TVBox 格式时试，免得简介文本误判
+    if (eps == null &&
+        (v('content').trim().startsWith('{') ||
+            v('content').trim().startsWith('[') ||
+            v('content').contains(r'$http'))) {
+      eps = _episodesFromText(v('content'));
+    }
     if (eps == null) {
       for (final j in jsonVals) {
         eps = _episodesFromText(j);
@@ -1011,12 +1243,12 @@ class SqliteSpider implements Spider {
       final eps = <String>[];
       for (var i = 0; i < rows.length; i++) {
         final row = rows[i];
-        var epName = '${row['_ep_name'] ?? ''}'.trim();
+        var epName = _str(row['_ep_name']).trim();
         if (epName.isEmpty) epName = '第${i + 1}集';
-        var found = _episodesFromText('${row['_ep_url'] ?? ''}');
+        var found = _episodesFromText(_str(row['_ep_url']));
         if (found == null) {
           for (var j = 0; j < s.epJsonCols.length; j++) {
-            found = _episodesFromText('${row['_ep_json$j'] ?? ''}');
+            found = _episodesFromText(_str(row['_ep_json$j']));
             if (found != null) break;
           }
         }
@@ -1041,6 +1273,11 @@ class SqliteSpider implements Spider {
   Future<({String url, bool parse, Map<String, String> headers})> play(
       String flag, String id) async {
     final url = _fixUrl(id);
+    if (url.startsWith('magnet:') ||
+        url.startsWith('ed2k://') ||
+        url.startsWith('thunder://')) {
+      throw Exception('该集是磁力/ed2k 链接，暂不支持直接播放');
+    }
     if (!url.startsWith('http')) {
       throw Exception('该集没有可播放直链');
     }
@@ -1061,6 +1298,9 @@ class _TableInfo {
   /// 抽样验证含直链的 JSON 列。
   final List<String> jsonPlayCols = [];
   List<Map<String, Object?>> sample = const [];
+
+  /// 封顶 100001 的行数（选主表/兜底用）。
+  int rowCount = 0;
 
   _TableInfo({
     required this.name,
@@ -1087,6 +1327,9 @@ class _Schema {
   final Map<String, String> epFields;
   final List<String> epJsonCols;
   final bool epHasRowid;
+
+  /// 分类 id -> 名称（有分类表时）。
+  Map<String, String> typeNames = const {};
 
   _Schema({
     required this.table,
@@ -1124,7 +1367,9 @@ class _Lib {
         final cats = [
           for (final e in (cached['cats'] as List? ?? []))
             if (e is List && e.length == 2)
-              Category(id: '${e[0]}', name: '${e[0]} (${e[1]})')
+              Category(
+                  id: '${e[0]}',
+                  name: '${schema.typeNames['${e[0]}'] ?? e[0]} (${e[1]})')
         ];
         if (cats.isNotEmpty) return _cats = cats;
       }
@@ -1146,7 +1391,10 @@ class _Lib {
       // 外部文件夹只读：内存缓存兜底
     }
     return _cats = [
-      for (final p in pairs) Category(id: '${p[0]}', name: '${p[0]} (${p[1]})')
+      for (final p in pairs)
+        Category(
+            id: '${p[0]}',
+            name: '${schema.typeNames['${p[0]}'] ?? p[0]} (${p[1]})')
     ];
   }
 }
