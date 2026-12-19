@@ -2,9 +2,9 @@ name: Build
 
 # 手动触发：仓库页面 Actions 标签 -> Build -> Run workflow
 # 一次出三份产物（在运行记录底部 Artifacts 下载）：
-#   SorcePlayer-unsigned-ipa（iOS 16+，未签名，自行用证书签名）
-#   SorcePlayer-android-apk
-#   SorcePlayer-windows（实验性，失败不影响上面两份）
+#   Sorce-ipa（iOS 16+，未签名，自行用证书签名）
+#   Sorce-apk
+#   Sorce-windows（实验性，失败不影响上面两份）
 on:
   workflow_dispatch:
 
@@ -28,14 +28,14 @@ jobs:
           flutter create --platforms=ios --org com.muown --project-name sorce_player --no-overwrite .
           sed -i '' -E "s/platform :ios, '[0-9.]+'/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 16.0/g" ios/Runner.xcodeproj/project.pbxproj || true; /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Sorce" ios/Runner/Info.plist; /usr/libexec/PlistBuddy -c "Set :CFBundleName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Sorce" ios/Runner/Info.plist; grep -A1 -E "CFBundleDisplayName|CFBundleName" ios/Runner/Info.plist
-      - name: iOS 相册权限注入
+      - name: iOS Info.plist 注入（相册/文件共享/sorce scheme/相机）
         run: |
           python3 - <<'PY'
           import plistlib, pathlib
           p = pathlib.Path('ios/Runner/Info.plist')
           with p.open('rb') as f:
               data = plistlib.load(f)
-          changed = False
+          changed = False; data.setdefault('NSPhotoLibraryUsageDescription', '读取相册图片用于漫画与媒体导入'); data.setdefault('NSCameraUsageDescription', '使用相机扫码添加源'); data['UIFileSharingEnabled'] = True; data['LSSupportsOpeningDocumentsInPlace'] = True; data['CFBundleURLTypes'] = [{'CFBundleURLName': 'com.muown.sorce', 'CFBundleURLSchemes': ['sorce']}]; data['CFBundleDocumentTypes'] = [{'CFBundleTypeName': 'Sorce Files', 'LSHandlerRank': 'Alternate', 'LSItemContentTypes': ['public.data']}]; changed = True
           if data.get('NSAppTransportSecurity') != {'NSAllowsLocalNetworking': True}:
               data['NSAppTransportSecurity'] = {'NSAllowsLocalNetworking': True}
               changed = True
@@ -84,9 +84,10 @@ jobs:
         run: |
           sed -i '' 's/com\.muown\.sorcePlayer/com.muown.muownPlayer/g; s/com\.muown\.sorce_player/com.muown.muownPlayer/g; s/com\.muown\.Runner/com.muown.muownPlayer/g' ios/Runner.xcodeproj/project.pbxproj
           grep PRODUCT_BUNDLE_IDENTIFIER ios/Runner.xcodeproj/project.pbxproj
-      - name: 版本号自动迭代（1.0.<run_number>+<run_number>）
+      - name: 版本号自动迭代（APP_VERSION=1.$((N/30)).$((N%30))，APP_BUILD=N，N=run_number）
         run: |
-          sed -i '' -E "s/^version:.*/version: 1.0.${{ github.run_number }}+${{ github.run_number }}/" pubspec.yaml
+          N=${{ github.run_number }}; APP_VERSION="1.$((N/30)).$((N%30))"; APP_BUILD=$N; echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"; echo "APP_BUILD=$APP_BUILD" >> "$GITHUB_ENV"
+          sed -i '' -E "s/^version:.*/version: $APP_VERSION+$APP_BUILD/" pubspec.yaml
           grep '^version:' pubspec.yaml
       - name: 生成 Sorce iOS 图标
         continue-on-error: true
@@ -138,7 +139,7 @@ jobs:
           EOF
       - name: 编译未签名 iOS 应用
         run: |
-          flutter build ios --release --no-codesign --config-only --dart-define=APP_VERSION=1.0.${{ github.run_number }}
+          flutter build ios --release --no-codesign --config-only --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= EXPANDED_CODE_SIGN_IDENTITY= DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual -derivedDataPath build/ios-dd build
           mkdir -p build/ios/iphoneos && cp -R build/ios-dd/Build/Products/Release-iphoneos/Runner.app build/ios/iphoneos/
       - name: 验证并预签名 Python 框架
@@ -191,11 +192,11 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/ios/iphoneos/Runner.app Payload/
-          zip -r SorcePlayer-unsigned.ipa Payload
+          zip -r Sorce.ipa Payload
       - uses: actions/upload-artifact@v7
         with:
-          name: SorcePlayer-unsigned-ipa
-          path: SorcePlayer-unsigned.ipa
+          name: Sorce-ipa
+          path: Sorce.ipa
           archive: false
 
   android:
@@ -276,12 +277,18 @@ jobs:
                   s = s.replace('minSdkVersion flutter.minSdkVersion', 'minSdkVersion 26')
                   gradle.write_text(s)
           EOF
-      - name: 安卓 TTS 查询注入
+      - name: 安卓注入（TTS 查询/sorce intent/CAMERA）
         run: |
           python3 - <<'PY'
           import pathlib
           p = pathlib.Path('android/app/src/main/AndroidManifest.xml')
           t = p.read_text()
+          if 'android.permission.CAMERA' not in t:
+            t = t.replace('    <application', '    <uses-permission android:name="android.permission.CAMERA"/>\n    <application', 1)
+          if 'android:scheme="sorce"' not in t:
+            sorce = '            <intent-filter>\n                <action android:name="android.intent.action.VIEW"/>\n                <category android:name="android.intent.category.DEFAULT"/>\n                <category android:name="android.intent.category.BROWSABLE"/>\n                <data android:scheme="sorce"/>\n            </intent-filter>\n'
+            t = t.replace('            </intent-filter>', '            </intent-filter>\n' + sorce, 1)
+          p.write_text(t)
           if 'android.intent.action.TTS_SERVICE' not in t:
               q = '    <queries>\n        <intent>\n            <action android:name="android.intent.action.TTS_SERVICE"/>\n        </intent>\n    </queries>\n'
               t = t.replace('</manifest>', q + '</manifest>', 1)
@@ -289,6 +296,7 @@ jobs:
               print('tts queries added')
           else:
               print('tts queries exist')
+          print('sorce intent + CAMERA injected')
           PY
       - name: 安卓 compileSdk 提到 36
         run: |
@@ -301,9 +309,10 @@ jobs:
               grep -n applicationId "$f" || true
             fi
           done
-      - name: 版本号自动迭代（1.0.<run_number>+<run_number>）
+      - name: 版本号自动迭代（APP_VERSION=1.$((N/30)).$((N%30))，APP_BUILD=N，N=run_number）
         run: |
-          sed -i -E "s/^version:.*/version: 1.0.${{ github.run_number }}+${{ github.run_number }}/" pubspec.yaml
+          N=${{ github.run_number }}; APP_VERSION="1.$((N/30)).$((N%30))"; APP_BUILD=$N; echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"; echo "APP_BUILD=$APP_BUILD" >> "$GITHUB_ENV"
+          sed -i -E "s/^version:.*/version: $APP_VERSION+$APP_BUILD/" pubspec.yaml
           grep '^version:' pubspec.yaml
       - name: 生成 Sorce 安卓图标
         continue-on-error: true
@@ -391,13 +400,13 @@ jobs:
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
       - name: 编译 APK
-        run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=1.0.${{ github.run_number }}
+        run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
       - name: 改名 APK
-        run: cp build/app/outputs/flutter-apk/app-release.apk SorcePlayer.apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk Sorce.apk
       - uses: actions/upload-artifact@v7
         with:
-          name: SorcePlayer-android-apk
-          path: SorcePlayer.apk
+          name: Sorce-apk
+          path: Sorce.apk
           archive: false
 
   windows:
@@ -416,10 +425,11 @@ jobs:
           cache: true
       - name: 生成 Windows 平台工程
         run: flutter create --platforms=windows --org com.muown --project-name sorce_player --no-overwrite .
-      - name: 版本号自动迭代（1.0.<run_number>+<run_number>）
+      - name: 版本号自动迭代（APP_VERSION=1.$((N/30)).$((N%30))，APP_BUILD=N，N=run_number）
         shell: pwsh
         run: |
-          (Get-Content pubspec.yaml) -replace '^version:.*', 'version: 1.0.${{ github.run_number }}+${{ github.run_number }}' | Set-Content pubspec.yaml
+          $N = ${{ github.run_number }}; $APP_VERSION = "1.$([math]::Floor($N / 30)).$($N % 30)"; $APP_BUILD = $N; "APP_VERSION=$APP_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8; "APP_BUILD=$APP_BUILD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Get-Content pubspec.yaml) -replace '^version:.*', "version: $APP_VERSION+$APP_BUILD" | Set-Content pubspec.yaml
           Select-String '^version:' pubspec.yaml
       - run: flutter pub get
       - uses: actions/setup-python@v5
@@ -428,15 +438,15 @@ jobs:
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Windows
       - name: 编译 Windows 版
-        run: flutter build windows --release --dart-define=APP_VERSION=1.0.${{ github.run_number }}
+        run: flutter build windows --release --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
       - name: 打包
         shell: pwsh
         run: |
-          Rename-Item build/windows/x64/runner/Release/sorce_player.exe SorcePlayer.exe
-          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath SorcePlayer-windows.zip
+          Rename-Item build/windows/x64/runner/Release/sorce_player.exe Sorce.exe
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath Sorce-windows.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: SorcePlayer-windows
-          path: SorcePlayer-windows.zip
+          name: Sorce-windows
+          path: Sorce-windows.zip
 
       
