@@ -7,6 +7,7 @@ import '../models/models.dart';
 import 'js_bridge.dart';
 import 'live.dart';
 import 'plugin_guard.dart';
+import 'local_files.dart';
 
 /// AngelLive / LiveParse 风格直播插件源。
 ///
@@ -111,8 +112,8 @@ class AngelLiveSpider {
 
   static Future<String> _fetchText(String origin) async {
     final o = origin.trim();
-    if (o.startsWith('file://')) {
-      return File(Uri.parse(o).toFilePath()).readAsString();
+    if (LocalFiles.isLocalRef(o)) {
+      return LocalFiles.readText(o);
     }
     if (o.startsWith('http://') || o.startsWith('https://')) {
       final resp = await http.get(Uri.parse(o), headers: const {
@@ -376,7 +377,7 @@ class AngelLiveSpider {
 
   static String _originLabel(String origin) {
     final o = origin.trim();
-    if (o.startsWith('http') || o.startsWith('file://')) {
+    if (o.startsWith('http') || LocalFiles.isLocalRef(o)) {
       final seg = Uri.tryParse(o)?.pathSegments.lastOrNull ?? '';
       if (seg.isNotEmpty) return seg;
     }

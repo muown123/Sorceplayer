@@ -3,14 +3,15 @@ import 'dart:io';
 
 import '../models/models.dart';
 import 'angellive_spider.dart';
+import 'local_files.dart';
 
 /// 直播源解析：M3U 与 TVBox txt（频道名,url，#genre# 分组行）。
 /// 同名频道合并为多线路（urls 顺序即线路顺序）。
 class LiveParser {
   static Future<List<LiveChannel>> fetch(String origin) async {
     String text;
-    if (origin.startsWith('file://')) {
-      text = await File(Uri.parse(origin).toFilePath()).readAsString();
+    if (LocalFiles.isLocalRef(origin)) {
+      text = await LocalFiles.readText(origin);
     } else if (origin.startsWith('http')) {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 15);

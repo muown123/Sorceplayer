@@ -7,6 +7,7 @@ import '../models/models.dart';
 import 'js_bridge.dart';
 import 'plugin_guard.dart';
 import 'spider.dart';
+import 'local_files.dart';
 
 /// iDuanju 插件源（Site.type=7）。
 ///
@@ -79,9 +80,8 @@ class IdjSpider implements Spider {
     final fut = () async {
         // 本地导入的单插件文件：直接读文件，不发网络请求。
         final String raw;
-        if (manifestUrl.startsWith('file://')) {
-          raw = await File(Uri.parse(manifestUrl).toFilePath())
-              .readAsString();
+        if (LocalFiles.isLocalRef(manifestUrl)) {
+          raw = await LocalFiles.readText(manifestUrl);
         } else {
           final uri = Uri.tryParse(manifestUrl);
           if (uri == null || uri.host.isEmpty) {

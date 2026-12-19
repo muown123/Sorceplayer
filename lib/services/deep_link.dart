@@ -12,6 +12,7 @@ import 'plugin_guard.dart';
 import 'source_detect.dart';
 import 'store.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// Sorce 专用链接（深链）：`sorce://` scheme，点链接唤起 App。
 ///
@@ -206,8 +207,8 @@ class DeepLink {
     return ok == true;
   }
 
-  static String _normKey(String url) => url.startsWith('file://')
-      ? url.trim().toLowerCase()
+  static String _normKey(String url) => LocalFiles.isLocalRef(url)
+      ? LocalFiles.storedRef(url).trim().toLowerCase()
       : TvBox.normalizeUrl(url).trim().toLowerCase();
 
   /// 添加源：与点播源「添加链接」同一套识别分流。
@@ -267,7 +268,7 @@ class DeepLink {
         return null;
       }
       if (detected.format == 'rexenc') {
-        _toast('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，请添加明文版 .js 链接');
+        _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
         return null;
       }
       if (detected.target == 'live') {

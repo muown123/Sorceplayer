@@ -152,6 +152,16 @@ class EmbyLibrary {
       this.childCount = 0});
 }
 
+/// 服务器总量统计（底部 电影/节目/集数 三卡）。
+class EmbyCounts {
+  final int movies;
+  final int series;
+  final int episodes;
+  const EmbyCounts(
+      {required this.movies, required this.series, required this.episodes});
+  bool get isEmpty => movies == 0 && series == 0 && episodes == 0;
+}
+
 /// Emby 详情聚合：条目 + 季/选集 + 类似作品。
 class EmbyDetail {
   final EmbyItem item;
@@ -338,6 +348,7 @@ class EmbySpider implements Spider {
       resp = await _client.get(Uri.parse(url), headers: {
         'X-Emby-Token': cfg.token,
         'X-Emby-Authorization': _authHeader,
+        'Authorization': '$_authHeader, Token="${cfg.token}"',
         if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
       }).timeout(const Duration(seconds: 15));
     } catch (e) {
@@ -382,6 +393,7 @@ class EmbySpider implements Spider {
       'Content-Type': 'application/json',
       'X-Emby-Token': cfg.token,
       'X-Emby-Authorization': _authHeader,
+      'Authorization': '$_authHeader, Token="${cfg.token}"',
       if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
     };
     http.Response resp;
@@ -620,16 +632,24 @@ class EmbySpider implements Spider {
         query: {'userId': cfg.userId},
         body: {
           'UserId': cfg.userId,
-          'MaxStreamingBitrate': 120000000,
+          // 40Mbps：120M 会让服务器对云盘/远程源也按超高码率决策，
+          // 起播拉取慢且易卡；40M 覆盖绝大多数 1080p/常规 4K 直放，
+          // 超出部分服务器转码或由候选链低码率档兜底。
+          'MaxStreamingBitrate': 40000000,
           'EnableDirectPlay': true,
           'EnableDirectStream': true,
           'EnableTranscoding': true,
           'AllowVideoStreamCopy': true,
           'AllowAudioStreamCopy': true,
-          'AutoOpenLiveStream': true,
+          // .strm/.cas 占位源开直播流会挂住等流，关掉让服务器
+          // 走普通转码决策（候选链也已把占位源排除直放）。
+          'AutoOpenLiveStream': false,
+          // 不选字幕：默认字幕走 Encode 烧录会把 stream-copy
+          // 变成全量重编码，起播极慢甚至失败（所有服共性）。
+          'SubtitleStreamIndex': -1,
           'DeviceProfile': {
             'Name': 'Sorce iOS',
-            'MaxStreamingBitrate': 120000000,
+            'MaxStreamingBitrate': 40000000,
             'DirectPlayProfiles': [
               {
                 'Container': 'mp4,mov,m4v',
@@ -640,6 +660,43 @@ class EmbySpider implements Spider {
                 'AudioCodec': 'aac,mp3,ac3,eac3,alac',
               },
               {'Container': 'mp3,aac,m4a', 'Type': 'Audio'},
+            ],
+            // CodecProfiles 用 Emby/Jellyfin 长-standing 的
+            // ProfileCondition 写法（Condition/Property/Value/
+            // IsRequired，EqualsAny 值以 | 分隔）：hevc 只认
+            // 8bit Main（Main10/HDR 交给服务器转码，不再误判直放），
+            // h264 只认 8bit（Hi10P 直放必黑屏）。
+            'CodecProfiles': [
+              {
+                'Type': 'Video',
+                'Codec': 'hevc',
+                'Conditions': [
+                  {
+                    'Condition': 'LessThanEqual',
+                    'Property': 'VideoBitDepth',
+                    'Value': '8',
+                    'IsRequired': false,
+                  },
+                  {
+                    'Condition': 'EqualsAny',
+                    'Property': 'VideoProfile',
+                    'Value': 'main',
+                    'IsRequired': false,
+                  },
+                ],
+              },
+              {
+                'Type': 'Video',
+                'Codec': 'h264',
+                'Conditions': [
+                  {
+                    'Condition': 'LessThanEqual',
+                    'Property': 'VideoBitDepth',
+                    'Value': '8',
+                    'IsRequired': false,
+                  },
+                ],
+              },
             ],
             'TranscodingProfiles': [
               {
@@ -667,116 +724,582 @@ class EmbySpider implements Spider {
   }
 
   /// 播放候选链：按兼容性排序的多个地址，播放页一个失败
-  /// 自动切下一个（直放↔转码），不再一条地址判死。
-  /// .cas/.strm 占位、mkv、dts/truehd 等不兼容编码强制转码优先；
-  /// 干净的 mp4/mov 直放优先（快、无转码等待），转码兜底。
+  /// 自动切下一个，不再一条地址判死。
+  /// - 干净 h264 / 8bit SDR hevc（mp4/mov/m4v）：[直放, 转码, 低码率转码]
+  /// - HEVC 10bit/HDR/DOVI/Main10 或 >1080p hevc：转码优先，
+  ///   直放只作最后兜底（部分设备能播，但起播慢/易黑屏）
+  /// - .cas/.strm 占位、mkv 等不直放容器、不兼容音视频编码：
+  ///   直放注定播不了，不进候选拖超时，只给 [转码, 低码率转码]
+  /// 全部 MediaSources 都评估，选最兼容的一条（多版本时
+  /// 不再无条件挑第一个 Supports* 的）。
   Future<List<({String url, Map<String, String> headers})>>
       playCandidates(String id) async {
-    final cfg = await _ensureAuth();
-    final headers = <String, String>{
-      'X-Emby-Token': cfg.token,
-      if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
-    };
-    String abs(String u) => u.startsWith('http')
-        ? u
-        : '$_base${u.startsWith('/') ? '' : '/'}$u';
-    String withKey(String u) {
-      final uri = Uri.parse(abs(u));
-      if (uri.queryParameters.containsKey('api_key')) return uri.toString();
-      return uri.replace(queryParameters: {
-        ...uri.queryParameters,
-        'api_key': cfg.token,
-      }).toString();
+    var cfg = await _ensureAuth();
+
+    Map<String, String> makeHeaders() => <String, String>{
+          'X-Emby-Token': cfg.token,
+          if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
+        };
+
+    /// 相对地址补全。_base 可能带反代前缀（如 https://host/emby）：
+    /// TranscodingUrl 常已带该前缀（/emby/Videos/...），不能拼成
+    /// /emby/emby；裸 /Videos/... 则要补上前缀；无斜杠相对路径
+    /// 按前缀下相对处理。
+    String abs(String u) {
+      final s = u.trim();
+      if (s.startsWith('http://') || s.startsWith('https://')) return s;
+      final baseUri = Uri.tryParse(_base);
+      if (baseUri == null || !baseUri.hasScheme || baseUri.host.isEmpty) {
+        final b = _base.replaceAll(RegExp(r'/+$'), '');
+        return '$b${s.startsWith('/') ? '' : '/'}$s';
+      }
+      if (s.startsWith('//')) return '${baseUri.scheme}:$s';
+      final origin = '${baseUri.scheme}://${baseUri.authority}';
+      var prefix = baseUri.path.replaceAll(RegExp(r'/+$'), '');
+      if (prefix == '/') prefix = '';
+      if (s.startsWith('/')) {
+        if (prefix.isEmpty ||
+            s == prefix ||
+            s.startsWith('$prefix/') ||
+            s.startsWith('$prefix?')) {
+          return '$origin$s';
+        }
+        return '$origin$prefix$s';
+      }
+      return '$origin$prefix/$s';
     }
 
-    String transcodeUrl(String msId, String playSessionId) =>
-        Uri.parse('$_base/Videos/$id/master.m3u8')
-            .replace(queryParameters: {
-          if (msId.isNotEmpty) 'MediaSourceId': msId,
-          'DeviceId': 'sorce-player',
-          if (playSessionId.isNotEmpty) 'PlaySessionId': playSessionId,
-          'api_key': cfg.token,
-          'VideoCodec': 'h264',
-          'AudioCodec': 'aac',
-          'TranscodingMaxAudioChannels': '2',
-          'SegmentContainer': 'ts',
-          'MinSegments': '1',
-          'BreakOnNonKeyFrames': 'true',
-        }).toString();
+    /// 字符串级改写单个 query 参数：不走 Uri.queryParameters
+    /// 解码/重编码整串（会改写转码参数的编码形态、参数顺序），
+    /// 只替换同名参数的值（或缺失时末尾追加），其余字节原样保留。
+    String setQueryParam(String url, String key, String value) {
+      final hash = url.indexOf('#');
+      final frag = hash >= 0 ? url.substring(hash) : '';
+      final main = hash >= 0 ? url.substring(0, hash) : url;
+      final q = main.indexOf('?');
+      final enc = Uri.encodeQueryComponent(value);
+      if (q < 0) return '$main?$key=$enc$frag';
+      final path = main.substring(0, q);
+      final query = main.substring(q + 1);
+      if (query.isEmpty) return '$path?$key=$enc$frag';
+      var replaced = false;
+      final parts = query.split('&').map((p) {
+        final eq = p.indexOf('=');
+        final k = eq >= 0 ? p.substring(0, eq) : p;
+        if (!replaced && k.toLowerCase() == key.toLowerCase()) {
+          replaced = true;
+          return '$k=$enc';
+        }
+        return p;
+      }).toList();
+      if (!replaced) parts.add('$key=$enc');
+      return '$path?${parts.join('&')}$frag';
+    }
+
+    /// 补/刷新 api_key：缺失时追加；已有但与当前 token 不同
+    /// （401 重登换了 token、或 PlaybackInfo 命中旧缓存）时
+    /// 只替换该值，避免拿旧 token 播放必 401。
+    String withKey(String u) => setQueryParam(abs(u), 'api_key', cfg.token);
+
+    String transcodeUrl(String msId, String playSessionId) {
+      var u = abs('/Videos/$id/master.m3u8');
+      if (msId.isNotEmpty) u = setQueryParam(u, 'MediaSourceId', msId);
+      u = setQueryParam(u, 'DeviceId', 'sorce-player');
+      if (playSessionId.isNotEmpty) {
+        u = setQueryParam(u, 'PlaySessionId', playSessionId);
+      }
+      u = setQueryParam(u, 'VideoCodec', 'h264');
+      u = setQueryParam(u, 'AudioCodec', 'aac');
+      u = setQueryParam(u, 'TranscodingMaxAudioChannels', '2');
+      u = setQueryParam(u, 'SegmentContainer', 'ts');
+      u = setQueryParam(u, 'MinSegments', '1');
+      u = setQueryParam(u, 'BreakOnNonKeyFrames', 'true');
+      return withKey(u);
+    }
+
+    /// 低码率转码档：改写已有同名参数（TranscodingUrl 里可能
+    /// 已带 VideoBitrate 等），没有则追加；其余参数原样保留。
+    String lowTranscode(String transcode) {
+      var u = setQueryParam(transcode, 'VideoBitrate', '8000000');
+      u = setQueryParam(u, 'AudioBitrate', '128000');
+      u = setQueryParam(u, 'MaxWidth', '1920');
+      return u;
+    }
+
+    /// _playbackInfo 里 401 重登会换 token，本方法开头捕获的
+    /// cfg 是旧对象；强制重读（命中内存缓存，不多一次请求），
+    /// headers/api_key 一律用重读后的 token。
+    Future<void> reloadCfg() async {
+      _cfg = null;
+      try {
+        cfg = await _config();
+        if (cfg.token.isEmpty) cfg = await _ensureAuth();
+      } catch (_) {
+        // 重读失败保留旧 cfg，候选仍按旧 token 构造、由探测报错
+      }
+    }
+
+    String sanitizeForLog(Object e) => '$e'.replaceAll(
+        RegExp(r'(api_key|token)=[^&\s]+', caseSensitive: false),
+        r'$1=***');
 
     try {
       final map = await _playbackInfo(id);
+      await reloadCfg();
+      final headers = makeHeaders();
       final playSessionId = '${map['PlaySessionId'] ?? ''}';
       final sources = (map['MediaSources'] as List?) ?? const [];
-      Map<String, dynamic>? picked;
+
+      // 评估全部 MediaSources：cls 0=干净直放 1=hevc 高规格
+      // （转码优先）2=只能转码；同 cls 内优先有转码兜底、
+      // 分辨率接近 1080p（起播快）、码率高的版本。
+      ({
+        Map<String, dynamic> src,
+        int cls,
+        int score,
+        String container,
+        String vCodec,
+        String aCodec,
+        bool placeholder,
+        bool hevcRisk,
+      })? best;
       for (final e in sources) {
         if (e is! Map) continue;
         final m = e.cast<String, dynamic>();
-        picked ??= m;
-        if (m['SupportsDirectPlay'] == true ||
-            m['SupportsDirectStream'] == true ||
-            m['SupportsTranscoding'] == true) {
-          picked = m;
-          break;
+        final container = '${m['Container'] ?? ''}'.toLowerCase().trim();
+        final containers =
+            container.split(',').map((c) => c.trim()).toSet();
+        final path = '${m['Path'] ?? ''}'.toLowerCase();
+        final placeholder = path.endsWith('.cas') ||
+            path.endsWith('.strm') ||
+            containers.contains('cas') ||
+            containers.contains('strm');
+        var vCodec = '', aCodec = '', vProfile = '';
+        var videoRange = '', colorTransfer = '';
+        var bitDepth = 0, width = 0, height = 0;
+        var hasVideo = false, hasAudio = false;
+        for (final st in (m['MediaStreams'] as List?) ?? const []) {
+          if (st is! Map) continue;
+          final type = '${st['Type'] ?? ''}';
+          if (type == 'Video' && !hasVideo) {
+            hasVideo = true;
+            vCodec = '${st['Codec'] ?? ''}'.toLowerCase();
+            vProfile = '${st['Profile'] ?? ''}'.toLowerCase();
+            videoRange = '${st['VideoRange'] ?? ''}'.toLowerCase();
+            colorTransfer = '${st['ColorTransfer'] ?? ''}'.toLowerCase();
+            bitDepth = (st['BitDepth'] as num?)?.toInt() ?? 0;
+            width = (st['Width'] as num?)?.toInt() ?? 0;
+            height = (st['Height'] as num?)?.toInt() ?? 0;
+          } else if (type == 'Audio' &&
+              (!hasAudio || st['IsDefault'] == true)) {
+            hasAudio = true;
+            aCodec = '${st['Codec'] ?? ''}'.toLowerCase();
+          }
         }
+        const directContainers = {'mp4', 'mov', 'm4v', 'mp3', 'aac', 'm4a'};
+        const okAudio = {'aac', 'mp3', 'ac3', 'eac3', 'alac'};
+        final containerOk = containers.any(directContainers.contains);
+        final directUrl0 = '${m['DirectStreamUrl'] ?? ''}';
+        final supportsKnown = m.containsKey('SupportsDirectPlay') ||
+            m.containsKey('SupportsDirectStream');
+        final supportsDirect = m['SupportsDirectPlay'] == true ||
+            m['SupportsDirectStream'] == true ||
+            directUrl0.isNotEmpty;
+        final supportsTranscoding = m['SupportsTranscoding'] == true ||
+            '${m['TranscodingUrl'] ?? ''}'.isNotEmpty;
+        // 无视频轨（纯音频）或编码未知时，信服务器按
+        // DeviceProfile 给的 Supports* 判断；已知编码则自己判。
+        final videoKnown = hasVideo && vCodec.isNotEmpty;
+        final videoOk = !videoKnown
+            ? (!hasVideo || !supportsKnown || supportsDirect)
+            : (vCodec == 'h264' || vCodec == 'hevc' || vCodec == 'h265');
+        final audioOk =
+            !hasAudio || aCodec.isEmpty || okAudio.contains(aCodec);
+        final h264TenBit = vCodec == 'h264' &&
+            (bitDepth > 8 ||
+                vProfile.contains('high 10') ||
+                vProfile.contains('high10'));
+        final isHevc = vCodec == 'hevc' || vCodec == 'h265';
+        final hdr = (videoRange.isNotEmpty && videoRange != 'sdr') ||
+            colorTransfer.contains('smpte2084') ||
+            colorTransfer.contains('arib-std-b67') ||
+            vProfile.contains('main 10') ||
+            vProfile.contains('main10');
+        final hevcRisk =
+            isHevc && (bitDepth > 8 || hdr || width > 1920 || height > 1080);
+        final directPossible = !placeholder &&
+            containerOk &&
+            videoOk &&
+            audioOk &&
+            !h264TenBit &&
+            (!supportsKnown || supportsDirect);
+        final cls = !directPossible ? 2 : (hevcRisk ? 1 : 0);
+        final resPenalty = height <= 0
+            ? 10000
+            : height > 1080
+                ? 1000 + (height - 1080)
+                : 1080 - height;
+        final bitrate = (m['Bitrate'] as num?)?.toInt() ?? 0;
+        final bitrateScore =
+            bitrate <= 0 ? 0 : (bitrate ~/ 10000).clamp(0, 4000).toInt();
+        final score = cls * 1000000000000 +
+            (supportsTranscoding ? 0 : 100000000000) +
+            resPenalty * 1000000 -
+            bitrateScore;
+        final cand = (
+          src: m,
+          cls: cls,
+          score: score,
+          container: container,
+          vCodec: vCodec,
+          aCodec: aCodec,
+          placeholder: placeholder,
+          hevcRisk: hevcRisk,
+        );
+        if (best == null || cand.score < best.score) best = cand;
       }
-      if (picked == null) {
+      if (best == null) {
         throw Exception('服务器没有返回可播放的媒体源（PlaybackInfo 为空）');
       }
+      final picked = best.src;
       final msId = '${picked['Id'] ?? ''}';
-      final container = '${picked['Container'] ?? ''}'.toLowerCase();
-      final path = '${picked['Path'] ?? ''}'.toLowerCase();
       final transcodingUrl = '${picked['TranscodingUrl'] ?? ''}';
       final directUrl = '${picked['DirectStreamUrl'] ?? ''}';
-      // 编码兼容性：查默认视频/音频轨
-      var vCodec = '', aCodec = '';
-      for (final st in (picked['MediaStreams'] as List?) ?? const []) {
-        if (st is! Map) continue;
-        final type = '${st['Type'] ?? ''}';
-        if (type == 'Video' && vCodec.isEmpty) {
-          vCodec = '${st['Codec'] ?? ''}'.toLowerCase();
-        }
-        if (type == 'Audio' &&
-            (aCodec.isEmpty || st['IsDefault'] == true)) {
-          aCodec = '${st['Codec'] ?? ''}'.toLowerCase();
-        }
+      String staticDirect() {
+        var u = setQueryParam(abs('/Videos/$id/stream'), 'static', 'true');
+        if (msId.isNotEmpty) u = setQueryParam(u, 'MediaSourceId', msId);
+        return withKey(u);
       }
-      const directContainers = {'mp4', 'mov', 'm4v', 'mp3', 'aac', 'm4a'};
-      const okVideo = {'h264', 'hevc', 'h265', ''};
-      const okAudio = {'aac', 'mp3', 'ac3', 'eac3', 'alac', ''};
-      final placeholder = path.endsWith('.cas') ||
-          path.endsWith('.strm') ||
-          container == 'cas' ||
-          container == 'strm';
-      final cleanDirect = !placeholder &&
-          directContainers.contains(container) &&
-          okVideo.contains(vCodec) &&
-          okAudio.contains(aCodec) &&
-          (picked['SupportsDirectPlay'] == true ||
-              picked['SupportsDirectStream'] == true);
-      _log(cfg,
-          'play $id container=$container v=$vCodec a=$aCodec '
-          'cleanDirect=$cleanDirect placeholder=$placeholder');
-      final direct = directUrl.isNotEmpty
-          ? withKey(directUrl)
-          : Uri.parse('$_base/Videos/$id/stream').replace(queryParameters: {
-              'static': 'true',
-              if (msId.isNotEmpty) 'MediaSourceId': msId,
-              'api_key': cfg.token,
-            }).toString();
+
+      final direct =
+          directUrl.isNotEmpty ? withKey(directUrl) : staticDirect();
       final transcode = transcodingUrl.isNotEmpty
           ? withKey(transcodingUrl)
           : transcodeUrl(msId, playSessionId);
-      final ordered = cleanDirect ? [direct, transcode] : [transcode, direct];
+      final low = lowTranscode(transcode);
+      final List<({String url, String kind})> ordered;
+      if (best.cls == 0) {
+        ordered = [
+          (url: direct, kind: 'direct'),
+          (url: transcode, kind: 'transcode'),
+          (url: low, kind: 'transcode-low'),
+        ];
+      } else if (best.cls == 1) {
+        ordered = [
+          (url: transcode, kind: 'transcode'),
+          (url: low, kind: 'transcode-low'),
+          (url: direct, kind: 'direct'),
+        ];
+      } else {
+        // 注定播不了的 direct 不进候选，避免逐个超时拖长起播
+        ordered = [
+          (url: transcode, kind: 'transcode'),
+          (url: low, kind: 'transcode-low'),
+        ];
+      }
       final seen = <String>{};
-      return [
-        for (final u in ordered)
-          if (seen.add(u)) (url: u, headers: headers),
-      ];
+      final result = <({String url, Map<String, String> headers})>[];
+      final kinds = <String>[];
+      for (final c in ordered) {
+        if (seen.add(c.url)) {
+          result.add((url: c.url, headers: Map.of(headers)));
+          kinds.add(c.kind);
+        }
+      }
+      _log(
+          cfg,
+          'play candidates=${result.length} kinds=${kinds.join(',')} '
+          'sources=${sources.length} container=${best.container} '
+          'v=${best.vCodec} a=${best.aCodec} cls=${best.cls} '
+          'placeholder=${best.placeholder} hevcRisk=${best.hevcRisk}');
+      return result;
     } catch (e) {
-      _log(cfg, 'PlaybackInfo 失败，兜底转码: $e');
-      return [(url: transcodeUrl('', ''), headers: headers)];
+      await reloadCfg();
+      final transcode = transcodeUrl('', '');
+      _log(
+          cfg,
+          'PlaybackInfo 失败，兜底转码 candidates=2 '
+          'kinds=transcode,transcode-low err=${sanitizeForLog(e)}');
+      final headers = makeHeaders();
+      return [
+        (url: transcode, headers: Map.of(headers)),
+        (url: lowTranscode(transcode), headers: Map.of(headers)),
+      ];
     }
+  }
+
+  /// 播放前探测：null=可播，返回可读失败原因（不含完整 URL、
+  /// api_key/token）。播放页逐个候选探测，失败立刻切下一个，
+  /// 不再让播放器对着死地址转圈到超时。
+  /// m3u8 总预算约 20 秒（转码冷启动/云盘拉取要等）：校验
+  /// #EXTM3U，master 跟进 variant，variant 暂无分片时预算内
+  /// 重试，并对首分片做 Range 探测预热转码。
+  /// 非 m3u8 流式 GET Range bytes=0-65535、约 10 秒，
+  /// 读到响应头即取消 body，不下载整片。
+  /// 向服务器报播放会话（Playing/Stopped），stopped 时顺带
+  /// DELETE ActiveEncodings 释放转码名额。从播放 URL 解析
+  /// 服务器根（含反代前缀）/条目/PlaySessionId，失败静默。
+  static Future<void> reportPlayback(String playUrl,
+      Map<String, String> headers,
+      {int positionSec = 0, bool stopped = false}) async {
+    try {
+      final uri = Uri.tryParse(playUrl);
+      if (uri == null || !uri.hasScheme) return;
+      final m = RegExp(r'^(.*?)/[Vv]ideos/([^/]+)/').firstMatch(uri.path);
+      if (m == null) return;
+      final base = '${uri.scheme}://${uri.authority}${m.group(1) ?? ''}';
+      final itemId = Uri.decodeComponent(m.group(2)!);
+      final q = uri.queryParameters;
+      final token = q['api_key'] ?? headers['X-Emby-Token'] ?? '';
+      final sessionId = q['PlaySessionId'] ?? q['playSessionId'] ?? '';
+      final reqHeaders = <String, String>{
+        'Content-Type': 'application/json',
+        if (token.isNotEmpty) 'X-Emby-Token': token,
+        'X-Emby-Authorization': _authHeader,
+        if (token.isNotEmpty)
+          'Authorization': '$_authHeader, Token="$token"',
+        if ((headers['Cookie'] ?? '').isNotEmpty)
+          'Cookie': headers['Cookie']!,
+      };
+      final isTranscode = playUrl.toLowerCase().contains('master.m3u8');
+      await _client
+          .post(
+            Uri.parse('$base/Sessions/Playing${stopped ? '/Stopped' : ''}'),
+            headers: reqHeaders,
+            body: jsonEncode({
+              'ItemId': itemId,
+              if ((q['MediaSourceId'] ?? '').isNotEmpty)
+                'MediaSourceId': q['MediaSourceId'],
+              if (sessionId.isNotEmpty) 'PlaySessionId': sessionId,
+              'PositionTicks': positionSec * 10000000,
+              'CanSeek': true,
+              'IsPaused': false,
+              'PlayMethod': isTranscode ? 'Transcode' : 'DirectPlay',
+            }),
+          )
+          .timeout(const Duration(seconds: 5));
+      if (stopped && isTranscode && sessionId.isNotEmpty) {
+        final del = Uri.parse('$base/Videos/ActiveEncodings')
+            .replace(queryParameters: {
+          'deviceId': q['DeviceId'] ?? 'sorce-player',
+          'playSessionId': sessionId,
+          if (token.isNotEmpty) 'api_key': token,
+        });
+        await _client
+            .delete(del, headers: reqHeaders)
+            .timeout(const Duration(seconds: 5));
+      }
+    } catch (_) {
+      // 会话上报失败不影响播放/退出
+    }
+  }
+
+  static Future<String?> probePlayUrl(
+      String url, Map<String, String> headers) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return '播放地址无效，无法探测';
+    }
+    final isM3u8 = uri.path.toLowerCase().endsWith('.m3u8');
+    try {
+      if (!isM3u8) {
+        final r = await _probeHeaders(uri, headers,
+            const Duration(seconds: 10),
+            range: true);
+        if (r.status != 200 && r.status != 206) {
+          final auth = (r.status == 401 || r.status == 403)
+              ? '，登录可能已失效'
+              : '';
+          return '直放地址返回 HTTP ${r.status}$auth，服务器拒绝或文件不存在';
+        }
+        final ct = r.contentType;
+        if (ct.contains('text/html') ||
+            ct.contains('application/json') ||
+            ct.contains('text/json') ||
+            ct.contains('application/xhtml')) {
+          return '直放地址返回的是网页/接口数据而非视频'
+              '（可能登录失效或被反代拦截）';
+        }
+        return null;
+      }
+      final sw = Stopwatch()..start();
+      const budget = Duration(seconds: 20);
+      Duration remaining() => budget - sw.elapsed;
+      var current = uri;
+      var masterHops = 0;
+      var emptyRetries = 0;
+      while (true) {
+        if (remaining() <= const Duration(seconds: 1)) {
+          return '转码探测超时：20 秒内未产出可播分片'
+              '（云盘拉取/转码冷启动太慢或服务器离线）';
+        }
+        final r = await _probeText(current, headers, remaining());
+        if (r.status != 200) {
+          final auth = (r.status == 401 || r.status == 403)
+              ? '，登录可能已失效'
+              : '';
+          return '转码播放列表获取失败（HTTP ${r.status}$auth），'
+              '服务器转码未启动或源文件拉取失败';
+        }
+        final body = r.body.trimLeft();
+        if (!body.startsWith('#EXTM3U')) {
+          return '转码地址返回的不是 HLS 播放列表'
+              '（可能转码失败或被登录页拦截）';
+        }
+        final lines = body
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty)
+            .toList();
+        final isMaster =
+            lines.any((l) => l.startsWith('#EXT-X-STREAM-INF'));
+        final mediaLines =
+            lines.where((l) => !l.startsWith('#')).toList();
+        if (isMaster) {
+          if (mediaLines.isEmpty) {
+            return '转码 master 播放列表里没有可用的码率档位';
+          }
+          if (++masterHops > 2) {
+            return '转码播放列表跳转层级过多，未能确认可播';
+          }
+          current = current.resolve(mediaLines.first);
+          continue;
+        }
+        if (mediaLines.isEmpty) {
+          // 转码刚启动 variant 可能暂时无分片：预算内等一等重试，
+          // 而不是立刻判死切低码率档从头再等。
+          if (emptyRetries < 2 &&
+              remaining() > const Duration(seconds: 5)) {
+            emptyRetries++;
+            await Future<void>.delayed(const Duration(seconds: 2));
+            continue;
+          }
+          return '转码播放列表暂无分片'
+              '（转码未产出首片，源文件拉取太慢或转码失败）';
+        }
+        // 首分片 Range 探测：确认分片真能出数据，并预热转码，
+        // 播放器随后拉同一分片可直接命中。预算不足则跳过，
+        // 播放列表本身已验证可播。
+        if (remaining() > const Duration(milliseconds: 1500)) {
+          final seg = current.resolve(mediaLines.first);
+          final segTimeout = remaining() < const Duration(seconds: 8)
+              ? remaining()
+              : const Duration(seconds: 8);
+          try {
+            final sr =
+                await _probeHeaders(seg, headers, segTimeout, range: true);
+            if (sr.status != 200 && sr.status != 206) {
+              return '转码首分片获取失败（HTTP ${sr.status}），'
+                  '转码可能已中断';
+            }
+            final sct = sr.contentType;
+            if (sct.contains('text/html') ||
+                sct.contains('application/json')) {
+              return '转码首分片返回的是网页/接口数据而非视频分片';
+            }
+          } on TimeoutException {
+            return '转码首分片探测超时，转码产出太慢'
+                '（云盘拉取慢或服务器性能不足）';
+          }
+        }
+        return null;
+      }
+    } on TimeoutException {
+      return isM3u8
+          ? '转码探测超时：服务器 20 秒内未产出可播分片'
+              '（云盘拉取/转码冷启动太慢）'
+          : '直放地址连接超时：服务器 10 秒内没响应';
+    } catch (e) {
+      return _probeErrorText(e, uri, isM3u8);
+    }
+  }
+
+  /// 拉播放列表文本（上限 512KB，超时按总截止时间算，
+  /// 涓流响应也不能拖过预算）。
+  static Future<({int status, String contentType, String body})>
+      _probeText(
+          Uri uri, Map<String, String> headers, Duration timeout) async {
+    final deadline = DateTime.now().add(timeout);
+    final req = http.Request('GET', uri);
+    req.headers.addAll(headers);
+    req.headers['Accept'] =
+        'application/vnd.apple.mpegurl, application/x-mpegURL, */*';
+    final resp = await _client.send(req).timeout(timeout);
+    final ct = (resp.headers['content-type'] ?? '').toLowerCase();
+    if (resp.statusCode != 200) {
+      await _cancelBody(resp);
+      return (status: resp.statusCode, contentType: ct, body: '');
+    }
+    final left = deadline.difference(DateTime.now());
+    if (left <= Duration.zero) {
+      await _cancelBody(resp);
+      throw TimeoutException('probe playlist body');
+    }
+    final bytes = <int>[];
+    const cap = 512 * 1024;
+    await for (final chunk in resp.stream.timeout(left)) {
+      bytes.addAll(chunk);
+      if (bytes.length >= cap) break;
+      if (DateTime.now().isAfter(deadline)) {
+        throw TimeoutException('probe playlist body');
+      }
+    }
+    return (
+      status: resp.statusCode,
+      contentType: ct,
+      body: utf8.decode(bytes, allowMalformed: true),
+    );
+  }
+
+  /// 只读响应头：Range 流式 GET，拿到状态/content-type
+  /// 立刻取消 body，不下载整片/整分片。
+  static Future<({int status, String contentType})> _probeHeaders(
+      Uri uri, Map<String, String> headers, Duration timeout,
+      {bool range = false}) async {
+    final req = http.Request('GET', uri);
+    req.headers.addAll(headers);
+    if (range) req.headers['Range'] = 'bytes=0-65535';
+    final resp = await _client.send(req).timeout(timeout);
+    final result = (
+      status: resp.statusCode,
+      contentType: (resp.headers['content-type'] ?? '').toLowerCase(),
+    );
+    await _cancelBody(resp);
+    return result;
+  }
+
+  static Future<void> _cancelBody(http.StreamedResponse resp) async {
+    try {
+      await resp.stream
+          .listen((_) {}, onError: (Object _) {})
+          .cancel()
+          .timeout(const Duration(milliseconds: 500), onTimeout: () {});
+    } catch (_) {
+      // 取消失败不影响探测结论，连接由 http 客户端回收
+    }
+  }
+
+  /// 探测异常翻成人话。绝不拼接原始异常文本——
+  /// http.ClientException 等可能带完整 URL（含 api_key）。
+  static String _probeErrorText(Object e, Uri uri, bool isM3u8) {
+    final prefix = isM3u8 ? '转码探测失败' : '直放探测失败';
+    if (e is HandshakeException) {
+      return '$prefix：HTTPS 证书校验失败（自签/过期，或该端口不是 HTTPS）';
+    }
+    if (e is SocketException) {
+      final m = e.message;
+      if (m.contains('Failed host lookup') || m.contains('No address')) {
+        return '$prefix：域名解析失败（${uri.host}），检查网络/DNS';
+      }
+      if (m.contains('Connection refused')) {
+        return '$prefix：连接被拒绝，服务器端口未开或服务未运行';
+      }
+      return '$prefix：连不上服务器（${uri.host}）';
+    }
+    if (e is http.ClientException) {
+      return '$prefix：网络连接中断或被服务器拒绝';
+    }
+    return '$prefix：网络请求异常（${e.runtimeType}）';
   }
 
   /// 播放：POST PlaybackInfo 带 DeviceProfile，让服务器按
@@ -898,13 +1421,72 @@ class EmbySpider implements Spider {
     }
   }
 
-  /// 首页核心：Views/继续观看/最新 三路并行（互不等待），
-  /// 先出轮播和媒体库，不等各库分区。
+  /// 服务器总量：优先 /Items/Counts（Emby/Jellyfin 都有，
+  /// MovieCount/SeriesCount/EpisodeCount）；拉不到用等价的
+  /// Limit=1 + TotalRecordCount 三路查询兜底；都失败返回 null，
+  /// 界面不显示统计卡，绝不显示假数。
+  Future<EmbyCounts?> itemCounts() async {
+    try {
+      final data = await _get('/Items/Counts');
+      if (data is Map) {
+        int v(String k) => (data[k] as num?)?.toInt() ?? 0;
+        if (data.containsKey('MovieCount') ||
+            data.containsKey('SeriesCount') ||
+            data.containsKey('EpisodeCount')) {
+          return EmbyCounts(
+            movies: v('MovieCount'),
+            series: v('SeriesCount'),
+            episodes: v('EpisodeCount'),
+          );
+        }
+      }
+    } catch (_) {
+      // 落到等价查询兜底
+    }
+    try {
+      final cfg = await _config();
+      Future<int> totalOf(String type) async {
+        final data = await _get('/Users/${cfg.userId}/Items', query: {
+          'Recursive': 'true',
+          'IncludeItemTypes': type,
+          'Limit': '1',
+        });
+        return data is Map
+            ? ((data['TotalRecordCount'] as num?)?.toInt() ?? 0)
+            : 0;
+      }
+
+      final r = await Future.wait(
+          [totalOf('Movie'), totalOf('Series'), totalOf('Episode')]);
+      return EmbyCounts(movies: r[0], series: r[1], episodes: r[2]);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 服务器收藏列表（首页右上心形入口）。
+  Future<List<EmbyItem>> favoriteItems() async {
+    final cfg = await _config();
+    final data = await _get('/Users/${cfg.userId}/Items', query: {
+      'Recursive': 'true',
+      'Filters': 'IsFavorite',
+      'IncludeItemTypes': 'Movie,Series,Video',
+      'SortBy': 'DateCreated',
+      'SortOrder': 'Descending',
+      'Limit': '200',
+      'Fields': _listFields,
+    });
+    return _itemList(data, cfg);
+  }
+
+  /// 首页核心：Views/继续观看/最新/总量统计 并行（互不等待），
+  /// 先出轮播和媒体库，不等各库分区。统计失败为 null 不挡首页。
   Future<
       ({
         List<EmbyLibrary> libraries,
         List<EmbyItem> resume,
         List<EmbyItem> latest,
+        EmbyCounts? counts,
       })> homeCore() async {
     final cfg = await _config();
     final viewsF = _get('/Users/${cfg.userId}/Views');
@@ -916,43 +1498,61 @@ class EmbySpider implements Spider {
         _get('/Users/${cfg.userId}/Items/Latest',
             query: {'Limit': '20', 'Fields': _listFields}),
         cfg);
+    final countsF = itemCounts();
     final libs = _parseLibs(await viewsF);
     final resume = await resumeF;
     final latest = await latestF;
-    return (libraries: libs, resume: resume, latest: latest);
+    final counts = await countsF;
+    return (libraries: libs, resume: resume, latest: latest, counts: counts);
   }
 
   /// 各库分区：限并发 4 路，完成一个回调一个渐进上屏，
   /// 不再等全部库（19 个库串行等齐是进服慢的主因）。
-  Future<Map<String, List<EmbyItem>>> homeSections(
-      List<EmbyLibrary> libs,
-      {void Function(String libId, List<EmbyItem> items)? onSection}) async {
+  /// 同时带回每库真实总数 TotalRecordCount（分类标题右侧数量，
+  /// Views 的 ChildCount 经常没有，不能拿它当总数）。
+  Future<
+      ({
+        Map<String, List<EmbyItem>> sections,
+        Map<String, int> totals,
+      })> homeSections(List<EmbyLibrary> libs,
+      {void Function(String libId, List<EmbyItem> items, int total)?
+          onSection}) async {
     final cfg = await _config();
     final out = <String, List<EmbyItem>>{};
+    final totals = <String, int>{};
     var next = 0;
     Future<void> worker() async {
       while (next < libs.length) {
         final lib = libs[next++];
-        final items = await _safeItems(
-            _get('/Users/${cfg.userId}/Items', query: {
-              'ParentId': lib.id,
-              'Recursive': 'true',
-              'IncludeItemTypes': 'Movie,Series,Video',
-              'SortBy': 'DateCreated',
-              'SortOrder': 'Descending',
-              'Limit': '12',
-              'Fields': _listFields,
-            }),
-            cfg);
+        var items = const <EmbyItem>[];
+        var total = 0;
+        try {
+          final data = await _get('/Users/${cfg.userId}/Items', query: {
+            'ParentId': lib.id,
+            'Recursive': 'true',
+            'IncludeItemTypes': 'Movie,Series,Video',
+            'SortBy': 'DateCreated',
+            'SortOrder': 'Descending',
+            'Limit': '12',
+            'Fields': _listFields,
+          });
+          items = _itemList(data, cfg);
+          total = data is Map
+              ? ((data['TotalRecordCount'] as num?)?.toInt() ?? 0)
+              : 0;
+        } catch (_) {
+          // 单库失败只空这一区，不拖垮整页
+        }
         out[lib.id] = items;
-        onSection?.call(lib.id, items);
+        if (total > 0) totals[lib.id] = total;
+        onSection?.call(lib.id, items, total);
       }
     }
 
     await Future.wait([
       for (var i = 0; i < (libs.length < 4 ? libs.length : 4); i++) worker(),
     ]);
-    return out;
+    return (sections: out, totals: totals);
   }
 
   /// Emby 首页全量（核心+分区），带 5 分钟内存缓存。
@@ -962,6 +1562,8 @@ class EmbySpider implements Spider {
         List<EmbyItem> resume,
         List<EmbyItem> latest,
         Map<String, List<EmbyItem>> sections,
+        Map<String, int> totals,
+        EmbyCounts? counts,
       })> homeData({bool force = false}) async {
     final hit = _homeCache[server];
     if (!force &&
@@ -970,12 +1572,14 @@ class EmbySpider implements Spider {
       return hit.data;
     }
     final core = await homeCore();
-    final sections = await homeSections(core.libraries);
+    final sec = await homeSections(core.libraries);
     final data = (
       libraries: core.libraries,
       resume: core.resume,
       latest: core.latest,
-      sections: sections,
+      sections: sec.sections,
+      totals: sec.totals,
+      counts: core.counts,
     );
     _homeCache[server] = (at: DateTime.now(), data: data);
     return data;
@@ -987,6 +1591,8 @@ class EmbySpider implements Spider {
     List<EmbyItem> resume,
     List<EmbyItem> latest,
     Map<String, List<EmbyItem>> sections,
+    Map<String, int> totals,
+    EmbyCounts? counts,
   })? get cachedHome {
     final hit = _homeCache[server];
     if (hit == null) return null;
@@ -1003,6 +1609,8 @@ class EmbySpider implements Spider {
         List<EmbyItem> resume,
         List<EmbyItem> latest,
         Map<String, List<EmbyItem>> sections,
+        Map<String, int> totals,
+        EmbyCounts? counts,
       }) data) {
     _homeCache[server] = (at: DateTime.now(), data: data);
   }
@@ -1189,7 +1797,7 @@ class EmbySkipInfo {
     const empty = (chapters: <EmbyChapter>[], segments: <EmbySkipSegment>[]);
     final uri = Uri.tryParse(playUrl);
     if (uri == null || !uri.hasScheme) return empty;
-    final m = RegExp(r'^(.*?)/Videos/([^/]+)/').firstMatch(uri.path);
+    final m = RegExp(r'^(.*?)/[Vv]ideos/([^/]+)/').firstMatch(uri.path);
     if (m == null) return empty;
     final prefix = m.group(1) ?? '';
     final itemId = Uri.decodeComponent(m.group(2)!);

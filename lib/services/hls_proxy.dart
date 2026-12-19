@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -234,6 +235,11 @@ class HlsProxy {
   // 播放页左上角显示。直连源站时代理无字节，播放页改用缓冲估算。
   static int _netBytesTotal = 0;
   static final _netSamples = <(int, int)>[]; // (毫秒, 累计字节)
+
+  /// 外部下载（如 RemuxProxy 重封装拉源文件）计入主网速实测。
+  /// PiP/投屏等第二路转发不要调用，避免双倍计数。
+  static void recordExternalBytes(int n) => _recordBytes(n);
+
   static void _recordBytes(int n) {
     if (n <= 0) return;
     _netBytesTotal += n;
@@ -315,35 +321,81 @@ class HlsProxy {
     _server!.listen(_handle);
   }
 
-  static String _wrap(String url, Map<String, String> headers) {
+  static String _wrap(String url, Map<String, String> headers,
+      {bool meter = true}) {
     final q = Uri(queryParameters: {
       'u': url,
       if (headers.isNotEmpty) 'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
+      'meter': meter ? '1' : '0',
     }).query;
     return 'http://127.0.0.1:$_port/hls?$q';
+  }
+
+  static String _wrapMedia(String url, Map<String, String> headers,
+      {bool meter = true}) {
+    final q = Uri(queryParameters: {
+      'u': url,
+      if (headers.isNotEmpty) 'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
+      'meter': meter ? '1' : '0',
+    }).query;
+    return 'http://127.0.0.1:$_port/media?$q';
+  }
+
+  /// 是否本代理生成的地址（RemuxProxy 等其他本地服务不算，
+  /// 其地址原样透传，不追加 meter 参数以免干扰对方路由）。
+  static bool _isOwnProxyUrl(String url) {
+    final uri = Uri.tryParse(url);
+    return uri != null &&
+        uri.host == '127.0.0.1' &&
+        _port != 0 &&
+        uri.port == _port &&
+        (uri.path == '/hls' || uri.path == '/media' || uri.path == '/seg');
+  }
+
+  /// 已是本代理地址时改写 meter 标记（主播放器计量 / PiP 不计量）。
+  static String _withMeter(String url, bool meter) {
+    final uri = Uri.parse(url);
+    final params = Map<String, String>.of(uri.queryParameters);
+    params['meter'] = meter ? '1' : '0';
+    return uri.replace(queryParameters: params).toString();
+  }
+
+  /// 非 HLS 直链（mp4/mov/mkv/flv 等）计量代理：主播放器经本地
+  /// /media 转发（Range 透传、边下边发），下载字节实测网速。
+  /// 光鸭等无 headers 直链此前 AVPlayer 直连源站，代理无字节、
+  /// 左上角网速恒为 -- KB/s，走这里后有实测。
+  static Future<String> wrapMetered(
+      String url, Map<String, String> headers) async {
+    await _ensureStarted();
+    if (_isOwnProxyUrl(url)) return _withMeter(url, true);
+    return _wrapMedia(url, headers, meter: true);
   }
 
   /// 给外部原生播放器（PiP 第二播放器）用的地址：它带不了自定义
   /// headers，HLS 一律经本地代理（代理带 headers 拉清单/分片），
   /// 非 HLS 直链有 headers 时经 /media 流式代理转发（带 Range），
-  /// 无 headers 直连原地址。已是代理地址时原样返回。
+  /// 无 headers 直连原地址。一律不计量（meter=0）：PiP 是第二路
+  /// 下载，计入会让主网速双倍。已是本代理地址时改写 meter=0，
+  /// 其他本地地址（如重封装 playlist）原样返回。
   static Future<String> wrapForExternalPlayer(
       String url, Map<String, String> headers) async {
-    if (url.startsWith('http://127.0.0.1:')) return url;
+    if (_isOwnProxyUrl(url)) return _withMeter(url, false);
+    if (url.startsWith('http://127.0.0.1:') ||
+        url.startsWith('http://localhost:')) {
+      return url;
+    }
     if (!isHls(url) && headers.isEmpty) return url;
     await _ensureStarted();
-    if (isHls(url)) return _wrap(url, headers);
-    final q = Uri(queryParameters: {
-      'u': url,
-      'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
-    }).query;
-    return 'http://127.0.0.1:$_port/media?$q';
+    if (isHls(url)) return _wrap(url, headers, meter: false);
+    return _wrapMedia(url, headers, meter: false);
   }
 
-  static String _wrapSeg(String url, Map<String, String> headers) {
+  static String _wrapSeg(String url, Map<String, String> headers,
+      {bool meter = true}) {
     final q = Uri(queryParameters: {
       'u': url,
       if (headers.isNotEmpty) 'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
+      'meter': meter ? '1' : '0',
     }).query;
     return 'http://127.0.0.1:$_port/seg?$q';
   }
@@ -455,20 +507,27 @@ class HlsProxy {
     return best;
   }
 
+  /// 清单缓存按计量与否分开：缓存文本里的 variant/分片地址带
+  /// meter 标记，PiP（meter=0）不能命中主播放器的计量版文本，
+  /// 否则第二路分片字节仍会计入主网速。
+  static String _cacheKey(String url, bool meter) =>
+      meter ? url : '$url#meter0';
+
   static Future<HlsStripResult> _fetchAndStrip(
-      String url, Map<String, String> headers) async {
+      String url, Map<String, String> headers,
+      {bool meter = true}) async {
     final resp = await _client
         .get(Uri.parse(url), headers: headers)
         .timeout(const Duration(seconds: 7));
     if (resp.statusCode != 200) throw Exception('playlist ${resp.statusCode}');
-    _recordBytes(resp.bodyBytes.length);
+    if (meter) _recordBytes(resp.bodyBytes.length);
     if (resp.body.contains('#EXT-X-STREAM-INF')) {
       _parseStreamInfo(resp.body, url);
     }
     final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
     if (!body.contains('#EXTM3U')) throw Exception('不是 m3u8');
     var result = stripPreRollAds(body, url,
-        variantWrapper: (u) => _wrap(u, headers));
+        variantWrapper: (u) => _wrap(u, headers, meter: meter));
     if (result.stripped && !result.text.contains('#EXT-X-BYTERANGE')) {
       // 去广告模式下分片也经代理：缓存 + 预取，seek 回看不重下。
       // BYTERANGE 分片同 URI 不同区间，包装会丢区间信息，保持直连。
@@ -477,13 +536,13 @@ class HlsProxy {
         final t = line.trim();
         if (t.isEmpty || t.startsWith('#')) return line;
         segs.add(t);
-        return _wrapSeg(t, headers);
+        return _wrapSeg(t, headers, meter: meter);
       }).join('\n');
-      _playlistSegs[url] = segs;
+      _playlistSegs[_cacheKey(url, meter)] = segs;
       result = HlsStripResult(rewritten, result.strippedSeconds, result.removedSegments);
     }
     if (_cache.length >= 50) _cache.remove(_cache.keys.first);
-    _cache[url] = (text: result.text, headers: headers);
+    _cache[_cacheKey(url, meter)] = (text: result.text, headers: headers);
     return result;
   }
 
@@ -504,10 +563,11 @@ class HlsProxy {
         headers = (jsonDecode(utf8.decode(base64Url.decode(h))) as Map)
             .map((k, v) => MapEntry('$k', '$v'));
       }
-      var cached = _cache[u];
+      final meter = req.uri.queryParameters['meter'] != '0';
+      var cached = _cache[_cacheKey(u, meter)];
       if (cached == null) {
-        await _fetchAndStrip(u, headers);
-        cached = _cache[u];
+        await _fetchAndStrip(u, headers, meter: meter);
+        cached = _cache[_cacheKey(u, meter)];
       }
       req.response.headers.contentType =
           ContentType('application', 'vnd.apple.mpegurl');
@@ -519,7 +579,8 @@ class HlsProxy {
     await req.response.close();
   }
 
-  static Future<Uint8List> _fetchSeg(String url, Map<String, String> headers) async {
+  static Future<Uint8List> _fetchSeg(String url, Map<String, String> headers,
+      {bool meter = true}) async {
     final hit = _segCache.remove(url);
     if (hit != null) {
       _segCache[url] = hit; // LRU 触摸
@@ -530,7 +591,9 @@ class HlsProxy {
         .timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) throw Exception('seg ${resp.statusCode}');
     final bytes = resp.bodyBytes;
-    _recordBytes(bytes.length);
+    // 预取也是真实下载，计入网速；PiP 的 meter=0 分片不计，
+    // 避免第二路下载污染主网速（缓存命中本就不重复下载）。
+    if (meter) _recordBytes(bytes.length);
     if (bytes.length <= _segCacheCap) {
       while (_segCacheBytes + bytes.length > _segCacheCap &&
           _segCache.isNotEmpty) {
@@ -543,14 +606,15 @@ class HlsProxy {
     return bytes;
   }
 
-  static void _prefetchSegs(String fromUrl, Map<String, String> headers) {
+  static void _prefetchSegs(String fromUrl, Map<String, String> headers,
+      {bool meter = true}) {
     for (final segs in _playlistSegs.values) {
       final i = segs.indexOf(fromUrl);
       if (i < 0) continue;
       for (var j = i + 1; j <= i + 2 && j < segs.length; j++) {
         final next = segs[j];
         if (_segCache.containsKey(next) || !_segInflight.add(next)) continue;
-        _fetchSeg(next, headers)
+        _fetchSeg(next, headers, meter: meter)
             .catchError((_) => Uint8List(0))
             .whenComplete(() => _segInflight.remove(next));
       }
@@ -559,42 +623,175 @@ class HlsProxy {
   }
 
   /// 非 HLS 直链流式代理：带 headers 转发，Range 原样透传，
-  /// 响应边下边发不整段缓存（PiP 原生播放器用）。
+  /// 响应边下边发不整段缓存。主播放器计量版（meter!=0）下载
+  /// 字节计入网速实测；PiP 不计量版（meter=0）不计，避免双倍。
+  /// 客户端断开（seek/切集/退出）立即取消上游下载，旧连接不
+  /// 继续下满文件浪费流量、也不虚增网速。
   static Future<void> _handleMedia(HttpRequest req, String u) async {
+    final meter = req.uri.queryParameters['meter'] != '0';
     var headers = <String, String>{};
     final h = req.uri.queryParameters['h'];
     if (h != null && h.isNotEmpty) {
-      headers = (jsonDecode(utf8.decode(base64Url.decode(h))) as Map)
-          .map((k, v) => MapEntry('$k', '$v'));
-    }
-    try {
-      final range = req.headers.value('range');
-      if (range != null) headers['Range'] = range;
-      final request = http.Request('GET', Uri.parse(u))
-        ..headers.addAll(headers);
-      final resp = await _client.send(request);
-      req.response.statusCode = resp.statusCode;
-      for (final name in [
-        'content-type',
-        'content-length',
-        'content-range',
-        'accept-ranges',
-      ]) {
-        final value = resp.headers[name];
-        if (value != null) req.response.headers.set(name, value);
+      try {
+        headers = (jsonDecode(utf8.decode(base64Url.decode(h))) as Map)
+            .map((k, v) => MapEntry('$k', '$v'));
+      } catch (_) {
+        headers = <String, String>{};
       }
-      await req.response.addStream(resp.stream.map((chunk) {
-        _recordBytes(chunk.length);
-        return chunk;
-      }));
+    }
+    // 播放器发来的 Range/校验头原样透传（seek 靠 Range 206）
+    for (final name in ['range', 'if-range', 'if-modified-since', 'if-none-match']) {
+      final value = req.headers.value(name);
+      if (value != null) {
+        headers.removeWhere((k, _) => k.toLowerCase() == name);
+        headers[name] = value;
+      }
+    }
+    // 源站没给 UA 时透传播放器 UA：直连时源站看到的也是它，
+    // 换成 Dart 默认 UA 可能被 CDN 拦（ikun 类直链回归风险）
+    final hasUa =
+        headers.keys.any((k) => k.toLowerCase() == 'user-agent');
+    final clientUa = req.headers.value('user-agent');
+    if (!hasUa && clientUa != null && clientUa.isNotEmpty) {
+      headers['User-Agent'] = clientUa;
+    }
+    // 媒体直链不要 gzip：dart:io 自动解压后 content-length/Range
+    // 与实际字节对不上，播放器会截断。源站自带该头时尊重原值。
+    if (!headers.keys.any((k) => k.toLowerCase() == 'accept-encoding')) {
+      headers['Accept-Encoding'] = 'identity';
+    }
+    final isHead = req.method.toUpperCase() == 'HEAD';
+    http.StreamedResponse resp;
+    try {
+      // http 包 Request 默认 followRedirects=true（最多 5 跳），
+      // 云盘直链常 302 到 CDN，send 会跟随且保留 Range/headers；
+      // 显式写明防默认值变化。状态码以最终响应为准透传。
+      final request = http.Request(isHead ? 'HEAD' : 'GET', Uri.parse(u))
+        ..followRedirects = true
+        ..maxRedirects = 5
+        ..headers.addAll(headers);
+      resp = await _client.send(request);
+      if (isHead && (resp.statusCode == 405 || resp.statusCode == 501)) {
+        // 个别源站不支持 HEAD：改 GET 首字节探头，只回响应头
+        await resp.stream.drain<void>().catchError((_) {});
+        final probeHeaders = Map<String, String>.of(headers)
+          ..['range'] = 'bytes=0-0';
+        final probe = http.Request('GET', Uri.parse(u))
+          ..followRedirects = true
+          ..maxRedirects = 5
+          ..headers.addAll(probeHeaders);
+        resp = await _client.send(probe);
+        req.response.statusCode =
+            resp.statusCode == 206 ? 200 : resp.statusCode;
+        _copyMediaHeaders(req, resp, headProbe: true);
+        await resp.stream.drain<void>().catchError((_) {});
+        await req.response.close();
+        return;
+      }
     } catch (_) {
       try {
         req.response.statusCode = 502;
+        await req.response.close();
       } catch (_) {}
+      return;
     }
-    try {
-      await req.response.close();
-    } catch (_) {}
+    req.response.statusCode = resp.statusCode;
+    _copyMediaHeaders(req, resp);
+    if (isHead) {
+      await resp.stream.drain<void>().catchError((_) {});
+      try {
+        await req.response.close();
+      } catch (_) {}
+      return;
+    }
+    // 手动订阅 + flush 背压：播放器读多快代理下多快，不把整文件
+    // 堆进内存；response.done（客户端断开）时 cancel 上游。
+    final finished = Completer<void>();
+    var clientGone = false;
+    var streamDone = false;
+    void finish() {
+      if (!finished.isCompleted) finished.complete();
+    }
+
+    late StreamSubscription<List<int>> sub;
+    sub = resp.stream.listen(
+      (chunk) async {
+        sub.pause();
+        if (meter) _recordBytes(chunk.length);
+        try {
+          req.response.add(chunk);
+          await req.response.flush();
+        } catch (_) {
+          clientGone = true;
+          await sub.cancel();
+          finish();
+          return;
+        }
+        if (!clientGone && !streamDone) sub.resume();
+      },
+      onError: (_) async {
+        // 上游中途断：关响应让播放器感知截断并自行重试/报错
+        streamDone = true;
+        try {
+          await req.response.close();
+        } catch (_) {}
+        finish();
+      },
+      onDone: () async {
+        streamDone = true;
+        try {
+          await req.response.close();
+        } catch (_) {}
+        finish();
+      },
+      cancelOnError: true,
+    );
+    unawaited(req.response.done.then((_) {
+      if (!streamDone) {
+        clientGone = true;
+        unawaited(sub.cancel());
+        finish();
+      }
+    }, onError: (_) {
+      if (!streamDone) {
+        clientGone = true;
+        unawaited(sub.cancel());
+        finish();
+      }
+    }));
+    await finished.future;
+  }
+
+  /// 透传媒体响应头。[headProbe] 是 HEAD 降级 GET 探头：
+  /// content-length 取 content-range 的总长，不透传区间头。
+  static void _copyMediaHeaders(HttpRequest req, http.StreamedResponse resp,
+      {bool headProbe = false}) {
+    for (final name in [
+      'content-type',
+      'accept-ranges',
+      'content-disposition',
+      'etag',
+      'last-modified',
+      'cache-control',
+      if (!headProbe) 'content-range',
+    ]) {
+      final value = resp.headers[name];
+      if (value != null) req.response.headers.set(name, value);
+    }
+    if (headProbe) {
+      final range = resp.headers['content-range'];
+      final total = range?.split('/').last.trim();
+      if (total != null && int.tryParse(total) != null) {
+        req.response.headers.set('content-length', total);
+      }
+    } else if (resp.headers['content-encoding'] == null) {
+      // 有 content-encoding 时 body 可能已被 dart:io 解压，
+      // 原 content-length 不可信，宁可 chunked 也不截断
+      final length = resp.headers['content-length'];
+      if (length != null) {
+        req.response.headers.set('content-length', length);
+      }
+    }
   }
 
   static Future<void> _handleSeg(HttpRequest req, String u) async {
@@ -604,12 +801,13 @@ class HlsProxy {
       headers = (jsonDecode(utf8.decode(base64Url.decode(h))) as Map)
           .map((k, v) => MapEntry('$k', '$v'));
     }
+    final meter = req.uri.queryParameters['meter'] != '0';
     try {
-      final bytes = await _fetchSeg(u, headers);
+      final bytes = await _fetchSeg(u, headers, meter: meter);
       req.response.headers.contentType = ContentType('video', 'mp2t');
       req.response.headers.contentLength = bytes.length;
       req.response.add(bytes);
-      _prefetchSegs(u, headers);
+      _prefetchSegs(u, headers, meter: meter);
     } catch (_) {
       req.response.statusCode = 502;
     }

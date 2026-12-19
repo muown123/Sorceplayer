@@ -4,9 +4,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 
-/// 发现页分区编排（仿 Rex 首页分区）：每栏一个数据源 + 一种样式，
+/// 首页分区编排（仿 Rex 首页分区）：每栏一个数据源 + 一种样式，
 /// 顺序/显隐/标题/样式持久化在 SharedPreferences，
-/// 编辑页（discover_edit_page.dart）改完即存，发现页按编排渲染。
+/// 编辑页（discover_edit_page.dart）改完即存，首页按编排渲染。
 ///
 /// 数据源：
 /// - continueWatching 继续观看（未看完的历史）
@@ -16,6 +16,9 @@ import '../models/models.dart';
 /// - mediaEntries 媒体入口（音乐/漫画/小说/听书快捷入口）
 /// - siteCategory 订阅站点分类（存站点快照 + 分类 id，
 ///   分类 id 为空 = 站点首页最新；拉取失败该分区隐藏）
+/// - embyLibrary Emby 库（复用 siteJson/subUrl/subName/categoryId/
+///   categoryName 字段：站点快照为 type 9 的 Emby 服务器，
+///   categoryId 为库 id，空 = 最新；拉取失败该分区隐藏）
 
 enum DiscoverSource {
   continueWatching,
@@ -24,6 +27,7 @@ enum DiscoverSource {
   recentHistory,
   mediaEntries,
   siteCategory,
+  embyLibrary,
 }
 
 enum DiscoverStyle {
@@ -48,6 +52,7 @@ extension DiscoverSourceLabel on DiscoverSource {
         DiscoverSource.recentHistory => '最近历史',
         DiscoverSource.mediaEntries => '媒体入口',
         DiscoverSource.siteCategory => '订阅站点分类',
+        DiscoverSource.embyLibrary => 'Emby 库',
       };
 
   String get hint => switch (this) {
@@ -57,6 +62,7 @@ extension DiscoverSourceLabel on DiscoverSource {
         DiscoverSource.recentHistory => '全部播放历史，最新在前',
         DiscoverSource.mediaEntries => '音乐 / 漫画 / 小说 / 听书快捷入口',
         DiscoverSource.siteCategory => '从已有订阅里选一个站点（可带分类）',
+        DiscoverSource.embyLibrary => '选一个 Emby/Jellyfin 服务器的某个媒体库，或该服务器的最新',
       };
 }
 
@@ -86,14 +92,17 @@ class DiscoverSection {
   final DiscoverStyle style;
   final bool visible;
 
-  /// siteCategory 专用：站点快照（Site.toJson），
+  /// siteCategory / embyLibrary 专用：站点快照（Site.toJson），
   /// 凭它直接拉首页/分类，不依赖订阅还在；
   /// subUrl/subName 只作来源标注与快照刷新。
+  /// embyLibrary 时快照是 type 9 站点（key/api = 服务器地址，
+  /// name = 服务器名），subUrl = 服务器地址，subName = 服务器名。
   final Map<String, dynamic>? siteJson;
   final String subUrl;
   final String subName;
 
-  /// siteCategory 专用：分类 id，空 = 站点首页（最新）。
+  /// siteCategory 专用：分类 id，空 = 站点首页（最新）；
+  /// embyLibrary 专用：媒体库 id，空 = 服务器最新。
   final String categoryId;
   final String categoryName;
 
@@ -112,6 +121,14 @@ class DiscoverSection {
 
   String get displayTitle {
     if (title.trim().isNotEmpty) return title.trim();
+    if (source == DiscoverSource.embyLibrary) {
+      final serverName = '${siteJson?['name'] ?? ''}'.isNotEmpty
+          ? '${siteJson?['name']}'
+          : subName;
+      if (serverName.isNotEmpty) {
+        return '$serverName · ${categoryName.isEmpty ? '最新' : categoryName}';
+      }
+    }
     if (source == DiscoverSource.siteCategory) {
       final siteName = '${siteJson?['name'] ?? ''}';
       if (siteName.isNotEmpty) {
@@ -123,6 +140,13 @@ class DiscoverSection {
 
   /// 编辑页副标题：数据源 + 来源细节。
   String get sourceDetail {
+    if (source == DiscoverSource.embyLibrary) {
+      final serverName = '${siteJson?['name'] ?? ''}'.isNotEmpty
+          ? '${siteJson?['name']}'
+          : (subName.isEmpty ? '未知服务器' : subName);
+      final cat = categoryName.isEmpty ? '最新' : categoryName;
+      return '$serverName · $cat';
+    }
     if (source != DiscoverSource.siteCategory) return source.label;
     final siteName = '${siteJson?['name'] ?? '未知站点'}';
     final cat = categoryName.isEmpty ? '首页最新' : categoryName;
@@ -171,7 +195,7 @@ class DiscoverSection {
       };
 
   /// 解析一条分区；字段坏/数据源不认识返回 null（整条丢弃，
-  /// 不让一条坏数据拖垮整个发现页）。
+  /// 不让一条坏数据拖垮整个首页）。
   static DiscoverSection? fromJson(Map<String, dynamic> j) {
     final source = DiscoverSource.values
         .where((s) => s.name == '${j['source'] ?? ''}')
@@ -182,8 +206,10 @@ class DiscoverSection {
             .firstOrNull ??
         DiscoverStyle.hScroll;
     final siteRaw = j['site'];
-    if (source == DiscoverSource.siteCategory && siteRaw is! Map) {
-      return null; // 站点分区没快照没法拉数据，丢弃
+    if ((source == DiscoverSource.siteCategory ||
+            source == DiscoverSource.embyLibrary) &&
+        siteRaw is! Map) {
+      return null; // 站点/Emby 分区没快照没法拉数据，丢弃
     }
     return DiscoverSection(
       id: '${j['id'] ?? ''}'.isEmpty ? newId() : '${j['id']}',
@@ -208,7 +234,8 @@ class DiscoverSection {
         id: newId(),
         source: source,
         style: switch (source) {
-          DiscoverSource.favorites => DiscoverStyle.grid,
+          // 收藏默认一行横滑（首页一行展示，不占整屏网格）。
+          DiscoverSource.favorites => DiscoverStyle.hScroll,
           DiscoverSource.recentHistory => DiscoverStyle.wideList,
           _ => DiscoverStyle.hScroll,
         },
@@ -217,7 +244,7 @@ class DiscoverSection {
   /// 新建一个订阅站点分类分区。
   /// HG/WeBox/Rex 等站的 ext 是整段插件代码（可达几百 KB），
   /// 不能塞进 SharedPreferences：大 ext 剥掉只存站点标识，
-  /// 发现页加载时凭 subUrl 回订阅缓存/拉取里按 key+api 找回完整站点，
+  /// 首页加载时凭 subUrl 回订阅缓存/拉取里按 key+api 找回完整站点，
   /// 找不回该分区自动隐藏。小 ext（如 iDuanju 类型标记）原样保留。
   factory DiscoverSection.siteCategory({
     required Site site,
@@ -239,14 +266,37 @@ class DiscoverSection {
       categoryName: categoryName,
     );
   }
+
+  /// 新建一个 Emby 库分区：复用 siteCategory 的字段布局，
+  /// 站点快照为 type 9（key/api = 服务器地址，name = 服务器名），
+  /// subUrl/subName 同为服务器地址/名，categoryId 为库 id（空 = 最新）。
+  factory DiscoverSection.embyLibrary({
+    required EmbyServer server,
+    String categoryId = '',
+    String categoryName = '',
+  }) =>
+      DiscoverSection(
+        id: newId(),
+        source: DiscoverSource.embyLibrary,
+        siteJson: Site(
+          key: server.server,
+          name: server.name,
+          type: 9,
+          api: server.server,
+        ).toJson(),
+        subUrl: server.server,
+        subName: server.name,
+        categoryId: categoryId,
+        categoryName: categoryName,
+      );
 }
 
 class DiscoverLayout {
   static const _key = 'discover_layout_v1';
 
-  /// 默认编排：保持旧发现页观感（媒体入口 + 继续观看横滑 +
+  /// 默认编排：保持旧首页观感（媒体入口 + 继续观看横滑 +
   /// 收藏网格），多带一个待看横滑（空时不占位）。
-  /// 最近历史/站点分类由用户在编辑页添加。
+  /// 最近历史/站点分类/Emby 库由用户在编辑页添加。
   static List<DiscoverSection> defaults() => [
         DiscoverSection(
           id: 'default_media',
@@ -271,7 +321,7 @@ class DiscoverLayout {
       ];
 
   /// 读编排：从没存过（或存坏了）给默认；
-  /// 存过空列表 = 用户删光了，尊重空列表（发现页有编辑入口）。
+  /// 存过空列表 = 用户删光了，尊重空列表（首页有编辑入口）。
   static Future<List<DiscoverSection>> load() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_key);
@@ -293,6 +343,40 @@ class DiscoverLayout {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
         _key, jsonEncode(sections.map((s) => s.toJson()).toList()));
+  }
+
+  static const _homeContinueKey = 'home_show_continue_watching';
+  static const _homeFavoritesKey = 'home_show_favorites';
+  static const _homeWatchlistKey = 'home_show_watchlist';
+
+  /// 首页内置区块开关（继续观看 / 收藏 / 待看），默认都显示。
+  /// 与分区编排独立：关掉只是首页不展示对应区块，不删分区/数据。
+  static Future<({bool continueWatching, bool favorites, bool watchlist})>
+      loadHomeToggles() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (
+      continueWatching: prefs.getBool(_homeContinueKey) ?? true,
+      favorites: prefs.getBool(_homeFavoritesKey) ?? true,
+      watchlist: prefs.getBool(_homeWatchlistKey) ?? true,
+    );
+  }
+
+  /// 保存首页开关；只写传了的字段，没传的保持原值。
+  static Future<void> saveHomeToggle({
+    bool? continueWatching,
+    bool? favorites,
+    bool? watchlist,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (continueWatching != null) {
+      await prefs.setBool(_homeContinueKey, continueWatching);
+    }
+    if (favorites != null) {
+      await prefs.setBool(_homeFavoritesKey, favorites);
+    }
+    if (watchlist != null) {
+      await prefs.setBool(_homeWatchlistKey, watchlist);
+    }
   }
 
   /// 恢复默认：清掉存档，下次 load 给 defaults。

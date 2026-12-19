@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'js_bridge.dart';
 import 'plugin_guard.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// LX Music 自定义源引擎。
 ///
@@ -65,8 +66,8 @@ class LxSpider {
     }
     final origin = id.startsWith('lx:') ? id.substring(3) : id;
     String code;
-    if (origin.startsWith('file://')) {
-      code = await File(TvBox.filePath(origin)).readAsString();
+    if (LocalFiles.isLocalRef(origin)) {
+      code = await LocalFiles.readText(origin);
     } else {
       final _u = Uri.parse(origin);
       final resp = await http.get(
