@@ -72,6 +72,27 @@ class Subscription {
       );
 }
 
+/// Emby/Jellyfin 服务器（独立分类，不进点播源订阅列表）。
+/// 账号/token 仍存 SourceConfigs（键=server），这里只存展示信息。
+class EmbyServer {
+  final String name;
+  final String server; // http(s)://host[:port][/path]，无尾斜杠
+  final String remark;
+  const EmbyServer({required this.name, required this.server, this.remark = ''});
+  EmbyServer copyWith({String? name, String? server, String? remark}) =>
+      EmbyServer(
+          name: name ?? this.name,
+          server: server ?? this.server,
+          remark: remark ?? this.remark);
+  Map<String, dynamic> toJson() =>
+      {'name': name, 'server': server, 'remark': remark};
+  factory EmbyServer.fromJson(Map<String, dynamic> j) => EmbyServer(
+        name: '${j['name'] ?? ''}',
+        server: '${j['server'] ?? ''}'.replaceAll(RegExp(r'/+$'), ''),
+        remark: '${j['remark'] ?? ''}',
+      );
+}
+
 /// TVBox 订阅 JSON 里的一个站点。
 class Site {
   final String key;
@@ -218,6 +239,14 @@ class WatchHistory {
   final int positionSec;
   final int durationSec;
   final int updatedAtMs;
+
+  /// 条目类型：video / live（旧数据无此字段归影视）。
+  final String kind;
+
+  /// 观看时所在的源/站点名（旧数据无此字段为空，列表页
+  /// 会尝试用同名收藏补，补不到显示未知源）。
+  final String sourceName;
+
   /// 保存进度时去掉的前置广告秒数：positionSec 是去广告后时间轴，
   /// 下次打开若去广告失败回退直连，续播/跳片头要把这段加回来，
   /// 否则会落回广告段。旧数据无此字段为 -1（未知，不做偏移校正）。
@@ -231,6 +260,8 @@ class WatchHistory {
     this.positionSec = 0,
     this.durationSec = 0,
     required this.updatedAtMs,
+    this.kind = 'video',
+    this.sourceName = '',
     this.adsStrippedSec = -1,
   });
 
@@ -245,6 +276,8 @@ class WatchHistory {
         'positionSec': positionSec,
         'durationSec': durationSec,
         'updatedAtMs': updatedAtMs,
+        'kind': kind,
+        'sourceName': sourceName,
         'adsStrippedSec': adsStrippedSec,
       };
 
@@ -256,6 +289,8 @@ class WatchHistory {
         positionSec: (j['positionSec'] as num?)?.toInt() ?? 0,
         durationSec: (j['durationSec'] as num?)?.toInt() ?? 0,
         updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
+        kind: '${j['kind'] ?? 'video'}',
+        sourceName: '${j['sourceName'] ?? ''}',
         adsStrippedSec: (j['adsStrippedSec'] as num?)?.toInt() ?? -1,
       );
 }
