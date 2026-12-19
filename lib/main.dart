@@ -13,8 +13,8 @@ Future<void> main() async {
   // 封面内存缓存上限：默认 100MB/1000 张对海报网格偏大，
   // 解码峰值易触发系统回收导致回滚重下；收紧后配合
   // CoverImage 磁盘缓存，命中率不降、内存更稳。
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 64 << 20;
-  PaintingBinding.instance.imageCache.maximumSize = 400;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 96 << 20;
+  PaintingBinding.instance.imageCache.maximumSize = 500;
   await LocalFiles.init();
   await AppSettings.load();
   await AdBlock.load(); // 广告屏蔽开关（默认开）
