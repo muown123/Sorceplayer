@@ -50,8 +50,19 @@ typedef GuardFetched = ({
 class GuardSolveResult {
   final String cookie;
   final GuardFetched? fetched;
-  const GuardSolveResult({this.cookie = '', this.fetched});
+
+  /// 排队等弹窗期间同根域名已被前一个验证解决：不弹窗，
+  /// 调用方静默重试原请求即可（旧实现排队几个弹几个，
+  /// 是「重复人机验证」的来源之一）。
+  final bool retrySilently;
+  const GuardSolveResult(
+      {this.cookie = '', this.fetched, this.retrySilently = false});
 }
+
+/// 已保存的验证 cookie + 验证时用的 UA。cf_clearance 与 UA
+/// 绑定，注入 cookie 时必须把请求 UA 换成验证时的 UA，
+/// 否则站点照样拦、反复弹验证。
+typedef GuardCookieInfo = ({String cookie, String ua});
 
 class PluginGuard {
   /// main.dart 把它挂到 MaterialApp，服务层才能弹窗。
@@ -72,9 +83,16 @@ class PluginGuard {
   /// 本次运行内拒绝过的域名（插件键|域名），不再重复弹。
   static final _deniedThisRun = <String>{};
 
-  /// 本次运行内已弹过验证但用户取消/失败的域名，避免同一插件
-  /// 连发请求时反复弹验证页。成功后清除。
+  /// 本次运行内用户取消过验证的根域名（跨插件共享）：不再弹，
+  /// 避免多个插件同域连环弹验证页。
   static final _verifySkippedThisRun = <String>{};
+
+  /// 验证完成但重试仍被拦的根域名冷却截止时间：10 分钟内
+  /// 不再弹（静默 WebView 通道仍会试），防无限循环。
+  static final _verifyFailedUntil = <String, DateTime>{};
+
+  /// 各根域名最近一次验证成功时间：排队弹窗复检用。
+  static final _lastSolvedAt = <String, DateTime>{};
 
   static Future<T> _prompt<T>(Future<T> Function() fn) {
     final run = _promptQueue.then((_) async {
@@ -169,7 +187,7 @@ class PluginGuard {
   // 旧实现每次读 prefs+JSON 解析，串行请求链上白白叠延迟。
 
   static Map<String, List<String>>? _allowedCache;
-  static Map<String, String>? _cookieCache;
+  static Map<String, GuardCookieInfo>? _cookieCache;
 
   static Future<Map<String, List<String>>> _loadAllowed() async {
     final hit = _allowedCache;
@@ -291,42 +309,64 @@ class PluginGuard {
       '请输入验证码',
     ];
     if (markers.any(body.contains)) return true;
-    // 插件声明了 cloudflare 权限：403/429/503 基本就是验证墙，
-    // 哪怕响应体没带特征词（纯 API 403）也弹验证。
-    return cloudflareDeclared;
+    // 插件声明了 cloudflare 权限且响应确来自 Cloudflare
+    // （cf-ray / server: cloudflare）：纯 API 403 也按验证墙。
+    // 没有 CF 痕迹的 403 多半是鉴权/防盗链，弹验证也解不了，
+    // 旧实现无条件弹是重复验证的来源之一。
+    if (!cloudflareDeclared) return false;
+    return h.containsKey('cf-ray') ||
+        (h['server'] ?? '').contains('cloudflare');
   }
 
   /// 已保存的验证 cookie（按域名存，跨插件同域共享）。
-  static Future<String> cookieFor(String host) async {
+  /// 存储 v2：host -> {cookie, ua, ts}；旧版 host -> cookie
+  /// 字符串自动迁移。保存时同时写精确 host 与根域名，
+  /// 查询时 host 未命中回退根域名——CF 的 cookie 多挂在
+  /// 根域名上，插件请求 www/api 子域时旧实现查不到。
+  static Future<Map<String, GuardCookieInfo>> _loadCookies() async {
+    var cache = _cookieCache;
+    if (cache != null) return cache;
     try {
-      var cache = _cookieCache;
-      if (cache == null) {
-        final prefs = await SharedPreferences.getInstance();
-        final raw = prefs.getString(_cookieKey);
-        cache = _cookieCache = (raw == null || raw.isEmpty)
-            ? {}
-            : (jsonDecode(raw) as Map<String, dynamic>)
-                .map((k, v) => MapEntry(k, '$v'));
-      }
-      return cache[host.toLowerCase()] ?? '';
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_cookieKey);
+      if (raw == null || raw.isEmpty) return _cookieCache = {};
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      return _cookieCache = j.map((k, v) {
+        if (v is Map) {
+          return MapEntry(k,
+              (cookie: '${v['cookie'] ?? ''}', ua: '${v['ua'] ?? ''}'));
+        }
+        return MapEntry(k, (cookie: '$v', ua: ''));
+      });
     } catch (_) {
-      return '';
+      return {};
     }
   }
 
-  static Future<void> _saveCookie(String host, String cookie) async {
+  static Future<GuardCookieInfo?> cookieInfoFor(String host) async {
+    final all = await _loadCookies();
+    final h = host.toLowerCase();
+    final hit = all[h] ?? all[rootDomain(h)];
+    if (hit == null || hit.cookie.isEmpty) return null;
+    return hit;
+  }
+
+  static Future<String> cookieFor(String host) async =>
+      (await cookieInfoFor(host))?.cookie ?? '';
+
+  static Future<void> _saveCookie(String host, String cookie,
+      {String ua = ''}) async {
     if (cookie.trim().isEmpty) return;
+    final all = Map<String, GuardCookieInfo>.from(await _loadCookies());
+    final info = (cookie: cookie, ua: ua);
+    all[host.toLowerCase()] = info;
+    all[rootDomain(host)] = info;
+    _cookieCache = all;
     final prefs = await SharedPreferences.getInstance();
-    Map<String, dynamic> j = {};
-    try {
-      final raw = prefs.getString(_cookieKey);
-      if (raw != null && raw.isNotEmpty) {
-        j = jsonDecode(raw) as Map<String, dynamic>;
-      }
-    } catch (_) {}
-    j[host.toLowerCase()] = cookie;
-    _cookieCache = j.map((k, v) => MapEntry(k, '$v'));
-    await prefs.setString(_cookieKey, jsonEncode(j));
+    await prefs.setString(
+        _cookieKey,
+        jsonEncode(all.map((k, v) =>
+            MapEntry(k, {'cookie': v.cookie, 'ua': v.ua}))));
   }
 
   /// 合并 Cookie 头：extra（验证 cookie）同名覆盖 existing。
@@ -345,6 +385,179 @@ class PluginGuard {
     return map.entries.map((e) => '${e.key}=${e.value}').join('; ');
   }
 
+
+  // ---------- 静默 WebView 通道 ----------
+  // cf_clearance 是 HttpOnly，document.cookie 读不到；且它与
+  // UA/IP/TLS 指纹绑定，Dart 侧带 cookie 重试经常仍被拦——
+  // 旧实现于是每个后续请求都再弹一次验证，「始终无法完成」。
+  // 修法：验证页的 WebView 不销毁，挂到 App 树里 1x1 隐藏
+  // 保活（main.dart builder 里 PluginGuard.hiddenWebViews()），
+  // 后续同根域名请求被拦时先静默走这个 WebView 同源 fetch
+  // （浏览器自带全部 cookie），成功就不弹窗。验证一次，
+  // 同域后续请求自动过。
+
+  static final _sessions = <String, _VerifySession>{};
+
+  /// 隐藏 WebView 挂载点（main.dart builder 调用）。
+  static final sessionsNotifier = ValueNotifier<int>(0);
+
+  static Widget hiddenWebViews() {
+    return ValueListenableBuilder<int>(
+      valueListenable: sessionsNotifier,
+      builder: (_, __, ___) => Stack(
+        children: [
+          for (final sess in _sessions.values)
+            Positioned(
+              left: 0,
+              top: 0,
+              width: 1,
+              height: 1,
+              child: IgnorePointer(
+                child: Opacity(
+                  opacity: 0.01,
+                  child: WebViewWidget(controller: sess.controller),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  static void _registerSession(
+      String host, WebViewController controller, String ua) {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) return;
+    final root = rootDomain(host);
+    _sessions[root] = _VerifySession(controller, ua, host.toLowerCase());
+    sessionsNotifier.value++;
+  }
+
+  static bool hasSession(String host) =>
+      _sessions.containsKey(rootDomain(host));
+
+  /// 静默同源 fetch：不弹窗。无会话/失败/仍是验证墙返回 null。
+  static Future<GuardFetched?> silentFetch({
+    required String url,
+    required String method,
+    required Map<String, String> headers,
+    String body = '',
+  }) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return null;
+    final sess = _sessions[rootDomain(uri.host)];
+    if (sess == null) return null;
+    return sess.enqueue(() async {
+      try {
+        final current = await sess.controller.currentUrl();
+        final curHost = Uri.tryParse(current ?? '')?.host.toLowerCase();
+        if (curHost != uri.host.toLowerCase()) {
+          // 切到目标 host 的根路径再 fetch，保证同源（CORS）。
+          final loaded = Completer<void>();
+          await sess.controller.setNavigationDelegate(NavigationDelegate(
+            onPageFinished: (_) {
+              if (!loaded.isCompleted) loaded.complete();
+            },
+            onWebResourceError: (_) {
+              if (!loaded.isCompleted) loaded.complete();
+            },
+          ));
+          await sess.controller
+              .loadRequest(Uri.parse('${uri.scheme}://${uri.host}/'));
+          await loaded.future
+              .timeout(const Duration(seconds: 20), onTimeout: () {});
+        }
+        return await fetchInPage(sess.controller,
+            url: url, method: method, headers: headers, body: body);
+      } catch (_) {
+        return null;
+      }
+    });
+  }
+
+  /// 在 WebView 内同源 fetch：浏览器自动带全部 cookie
+  /// （含读不到的 HttpOnly cf_clearance）。
+  static Future<GuardFetched?> fetchInPage(
+    WebViewController controller, {
+    required String url,
+    required String method,
+    required Map<String, String> headers,
+    String body = '',
+  }) async {
+    final hdrs = Map<String, String>.from(headers)
+      ..removeWhere((k, _) =>
+          const {'cookie', 'host', 'content-length', 'referer'}
+              .contains(k.toLowerCase()));
+    final init = <String, dynamic>{
+      'method': method.toUpperCase(),
+      'headers': hdrs,
+      'credentials': 'include',
+      if (body.isNotEmpty &&
+          method.toUpperCase() != 'GET' &&
+          method.toUpperCase() != 'HEAD')
+        'body': body,
+    };
+    await controller.runJavaScript("""
+window.__sorceVerify = null;
+fetch(${jsonEncode(url)}, ${jsonEncode(init)})
+  .then(function(r) {
+    return r.arrayBuffer().then(function(buf) {
+      if (buf.byteLength > 8 * 1024 * 1024) {
+        window.__sorceVerify = JSON.stringify({error: 'too-large'});
+        return;
+      }
+      var bytes = new Uint8Array(buf), bin = '';
+      for (var i = 0; i < bytes.length; i += 32768) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+      }
+      var hdrs = {};
+      r.headers.forEach(function(v, k) { hdrs[k] = v; });
+      window.__sorceVerify = JSON.stringify(
+        {status: r.status, headers: hdrs, bodyB64: btoa(bin)});
+    });
+  })
+  .catch(function(e) {
+    window.__sorceVerify = JSON.stringify({error: String(e)});
+  });
+""");
+    for (var i = 0; i < 60; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      final str = await jsString(controller, 'window.__sorceVerify || ""');
+      if (str.isEmpty) continue;
+      final j = jsonDecode(str) as Map<String, dynamic>;
+      if (j['error'] != null) return null;
+      return (
+        status: (j['status'] as num).toInt(),
+        headers: ((j['headers'] as Map?) ?? {})
+            .map((k, v) => MapEntry('$k'.toLowerCase(), '$v')),
+        bytes: base64Decode('${j['bodyB64'] ?? ''}'),
+      );
+    }
+    return null;
+  }
+
+  static Future<String> jsString(
+      WebViewController controller, String script) async {
+    try {
+      final r = await controller.runJavaScriptReturningResult(script);
+      var str = '$r';
+      if (str.length >= 2 && str.startsWith('"') && str.endsWith('"')) {
+        try {
+          str = jsonDecode(str) as String;
+        } catch (_) {}
+      }
+      return str == 'null' ? '' : str;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 验证重试仍被拦时调用：同根域名 10 分钟冷却，不再弹窗
+  /// （静默通道照常试），防无限循环。
+  static void markVerifyFailed(String host) {
+    _verifyFailedUntil[rootDomain(host)] =
+        DateTime.now().add(const Duration(minutes: 10));
+  }
+
   /// 弹 WebView 验证。用户完成并点「完成验证」后返回 cookie 与
   /// WebView 内同源 fetch 原请求的结果（可能为 null）；取消返回 null。
   static Future<GuardSolveResult?> solveChallenge({
@@ -356,9 +569,19 @@ class PluginGuard {
   }) async {
     final host = Uri.tryParse(url)?.host.toLowerCase() ?? '';
     if (host.isEmpty) return null;
-    final skipKey = '${ctx?.key ?? ''}|$host';
-    if (_verifySkippedThisRun.contains(skipKey)) return null;
+    final root = rootDomain(host);
+    if (_verifySkippedThisRun.contains(root)) return null;
+    final failedUntil = _verifyFailedUntil[root];
+    if (failedUntil != null && DateTime.now().isBefore(failedUntil)) {
+      return null;
+    }
+    final queuedAt = DateTime.now();
     final result = await _prompt<GuardSolveResult?>(() async {
+      // 排队期间同根域名刚验证成功：不重复弹窗，静默重试。
+      final solvedAt = _lastSolvedAt[root];
+      if (solvedAt != null && solvedAt.isAfter(queuedAt)) {
+        return const GuardSolveResult(retrySilently: true);
+      }
       final nav = navigatorKey.currentState;
       if (nav == null || !nav.mounted) return null;
       if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
@@ -393,12 +616,33 @@ class PluginGuard {
       );
     });
     if (result == null) {
-      _verifySkippedThisRun.add(skipKey);
-    } else {
-      _verifySkippedThisRun.remove(skipKey);
-      if (result.cookie.isNotEmpty) await _saveCookie(host, result.cookie);
+      _verifySkippedThisRun.add(root);
+    } else if (!result.retrySilently) {
+      _verifySkippedThisRun.remove(root);
+      _lastSolvedAt[root] = DateTime.now();
+      final ua = headers.entries
+          .where((e) => e.key.toLowerCase() == 'user-agent')
+          .map((e) => e.value)
+          .firstOrNull;
+      if (result.cookie.isNotEmpty) {
+        await _saveCookie(host, result.cookie, ua: ua ?? '');
+      }
     }
     return result;
+  }
+}
+
+class _VerifySession {
+  final WebViewController controller;
+  final String ua;
+  String host;
+  Future<void> _queue = Future.value();
+  _VerifySession(this.controller, this.ua, this.host);
+
+  Future<T> enqueue<T>(Future<T> Function() fn) {
+    final run = _queue.then((_) => fn());
+    _queue = run.then((_) {}, onError: (_) {});
+    return run;
   }
 }
 
@@ -425,112 +669,120 @@ class _VerifyPage extends StatefulWidget {
 class _VerifyPageState extends State<_VerifyPage> {
   late final WebViewController _controller;
   bool _busy = false;
-  String _status = '完成页面上的验证后，点右上角「完成验证」';
+  bool _passed = false;
+  Timer? _poll;
+  String _status = '完成页面上的验证，通过后会自动返回';
+
+  String get _ua =>
+      widget.headers.entries
+          .where((e) => e.key.toLowerCase() == 'user-agent')
+          .map((e) => e.value)
+          .firstOrNull ??
+      '';
 
   @override
   void initState() {
     super.initState();
-    final ua = widget.headers.entries
-        .where((e) => e.key.toLowerCase() == 'user-agent')
-        .map((e) => e.value)
-        .firstOrNull;
     _controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(NavigationDelegate(
-        onPageFinished: (_) {
-          if (mounted) setState(() => _status = '页面已加载，完成验证后点「完成验证」');
-        },
+        onPageFinished: (_) => _checkPassed(),
       ));
-    if (ua != null && ua.isNotEmpty) _controller.setUserAgent(ua);
+    if (_ua.isNotEmpty) _controller.setUserAgent(_ua);
     _controller.loadRequest(Uri.parse(widget.url));
+    // 自动检测验证通过：旧实现靠用户点「完成验证」，点早了
+    // cookie 还没种下就返回，后续请求继续被拦、反复弹窗。
+    _poll = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (!_busy && !_passed) _checkPassed();
+    });
   }
 
-  Future<String> _jsString(String script) async {
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  /// 页面是否已脱离验证墙：标题/正文不再带挑战特征，
+  /// 或已出现 cf_clearance（部分站点非 HttpOnly 时可见）。
+  Future<void> _checkPassed() async {
+    if (_busy || _passed || !mounted) return;
+    final probe = await PluginGuard.jsString(_controller, r'''
+(function(){
+  var t = (document.title || '').toLowerCase();
+  var b = (document.body ? document.body.innerText.slice(0, 2000) : '')
+      .toLowerCase();
+  var c = document.cookie || '';
+  var challenge = /just a moment|attention required|verify you are human|checking your browser|真人验证|安全验证|人机验证/.test(t + ' ' + b)
+      || !!document.querySelector('script[src*="challenge-platform"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [name="cf-turnstile-response"]');
+  return JSON.stringify({challenge: challenge,
+      clearance: c.indexOf('cf_clearance=') >= 0,
+      ready: document.readyState});
+})()''');
+    if (!mounted || probe.isEmpty) return;
     try {
-      final r = await _controller.runJavaScriptReturningResult(script);
-      var s = '$r';
-      // Android 返回带引号的 JSON 字符串，iOS 返回原值。
-      if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
-        try {
-          s = jsonDecode(s) as String;
-        } catch (_) {}
+      final j = jsonDecode(probe) as Map<String, dynamic>;
+      if (j['clearance'] == true ||
+          (j['challenge'] == false && j['ready'] == 'complete')) {
+        // 首次加载完成也可能误判（挑战页还没渲染）：要求页面
+        // 至少停留过一轮轮询再自动返回。
+        if (_seenChallenge || j['clearance'] == true) {
+          _passed = true;
+          await _done(auto: true);
+        } else {
+          _seenChallenge = true;
+          if (mounted) {
+            setState(() => _status = '页面已加载，完成验证后会自动返回');
+          }
+        }
+      } else {
+        _seenChallenge = true;
       }
-      return s == 'null' ? '' : s;
-    } catch (_) {
-      return '';
-    }
+    } catch (_) {}
   }
 
-  Future<void> _done() async {
+  bool _seenChallenge = false;
+
+  Future<void> _done({bool auto = false, bool force = false}) async {
     if (_busy) return;
     setState(() {
       _busy = true;
       _status = '正在取验证结果并重试原请求…';
     });
-    final cookie = await _jsString('document.cookie');
+    final cookie =
+        await PluginGuard.jsString(_controller, 'document.cookie');
     GuardFetched? fetched;
     try {
-      fetched = await _fetchInPage();
+      fetched = await PluginGuard.fetchInPage(_controller,
+          url: widget.url,
+          method: widget.method,
+          headers: widget.headers,
+          body: widget.body);
     } catch (_) {}
     if (!mounted) return;
+    final stillChallenge = fetched != null &&
+        PluginGuard.isChallenge(
+          status: fetched.status,
+          headers: fetched.headers,
+          bodyText: utf8.decode(fetched.bytes, allowMalformed: true),
+          cloudflareDeclared: true,
+        );
+    if (stillChallenge && !force) {
+      // 还没真通过：留在验证页继续，别返回去让插件再弹一次。
+      setState(() {
+        _busy = false;
+        _passed = false;
+        _status = '验证还没通过，请完成页面上的验证（通过后自动返回）';
+      });
+      return;
+    }
+    // WebView 保活进静默通道：后续同域请求自动过，不再弹窗。
+    final host = Uri.tryParse(widget.url)?.host ?? '';
+    if (host.isNotEmpty) {
+      PluginGuard._registerSession(host, _controller, _ua);
+    }
     Navigator.pop(
         context, GuardSolveResult(cookie: cookie, fetched: fetched));
-  }
-
-  /// 在验证页内同源 fetch 原请求：浏览器自动带全部 cookie
-  /// （含读不到的 HttpOnly cf_clearance）。跨源/CORS/超大响应
-  /// 时返回 null，调用方改走 cookie 重试。
-  Future<GuardFetched?> _fetchInPage() async {
-    final headers = Map<String, String>.from(widget.headers)
-      ..removeWhere((k, _) =>
-          const {'cookie', 'host', 'content-length', 'referer'}
-              .contains(k.toLowerCase()));
-    final init = <String, dynamic>{
-      'method': widget.method.toUpperCase(),
-      'headers': headers,
-      'credentials': 'include',
-      if (widget.body.isNotEmpty &&
-          widget.method.toUpperCase() != 'GET' &&
-          widget.method.toUpperCase() != 'HEAD')
-        'body': widget.body,
-    };
-    await _controller.runJavaScript('''
-window.__sorceVerify = null;
-fetch(${jsonEncode(widget.url)}, ${jsonEncode(init)})
-  .then(function(r) {
-    return r.arrayBuffer().then(function(buf) {
-      if (buf.byteLength > 8 * 1024 * 1024) {
-        window.__sorceVerify = JSON.stringify({error: 'too-large'});
-        return;
-      }
-      var bytes = new Uint8Array(buf), bin = '';
-      for (var i = 0; i < bytes.length; i += 32768) {
-        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
-      }
-      var hdrs = {};
-      r.headers.forEach(function(v, k) { hdrs[k] = v; });
-      window.__sorceVerify = JSON.stringify(
-        {status: r.status, headers: hdrs, bodyB64: btoa(bin)});
-    });
-  })
-  .catch(function(e) {
-    window.__sorceVerify = JSON.stringify({error: String(e)});
-  });
-''');
-    for (var i = 0; i < 40; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      final s = await _jsString('window.__sorceVerify || ""');
-      if (s.isEmpty) continue;
-      final j = jsonDecode(s) as Map<String, dynamic>;
-      if (j['error'] != null) return null;
-      return (
-        status: (j['status'] as num).toInt(),
-        headers: ((j['headers'] as Map?) ?? {})
-            .map((k, v) => MapEntry('$k'.toLowerCase(), '$v')),
-        bytes: base64Decode('${j['bodyB64'] ?? ''}'),
-      );
-    }
-    return null;
   }
 
   @override
@@ -544,7 +796,7 @@ fetch(${jsonEncode(widget.url)}, ${jsonEncode(init)})
         ),
         actions: [
           TextButton(
-            onPressed: _busy ? null : _done,
+            onPressed: _busy ? null : () => _done(force: true),
             child: const Text('完成验证'),
           ),
         ],

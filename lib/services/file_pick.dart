@@ -26,11 +26,18 @@ class FilePick {
         initial = last;
       }
     }
+    // iOS 文档选择器按 UTI 过滤：.db/.py/.idjplugin/.mkv 等没有
+    // 系统 UTI 的扩展名会被灰选、根本点不了。iOS 改不限类型打开，
+    // 选完再按 allowedExtensions 校验，不支持的明确报错。
+    final effType = Platform.isIOS && type == FileType.custom
+        ? FileType.any
+        : type;
+    final effExts = effType == FileType.custom ? allowedExtensions : null;
     FilePickerResult? result;
     try {
       result = await FilePicker.platform.pickFiles(
-        type: type,
-        allowedExtensions: allowedExtensions,
+        type: effType,
+        allowedExtensions: effExts,
         withData: withData,
         allowMultiple: allowMultiple,
         initialDirectory: initial,
@@ -39,11 +46,24 @@ class FilePick {
       if (initial == null) rethrow;
       // 上次目录已失效/无权限：退回系统默认再开一次，不让导入卡死。
       result = await FilePicker.platform.pickFiles(
-        type: type,
-        allowedExtensions: allowedExtensions,
+        type: effType,
+        allowedExtensions: effExts,
         withData: withData,
         allowMultiple: allowMultiple,
       );
+    }
+    if (allowedExtensions != null && result != null) {
+      for (final f in result.files) {
+        final ext = f.name.contains('.')
+            ? f.name.split('.').last.toLowerCase()
+            : '';
+        if (!allowedExtensions
+            .map((e) => e.toLowerCase())
+            .contains(ext)) {
+          throw Exception(
+              '不支持的文件「${f.name}」，请选择 ${allowedExtensions.map((e) => '.$e').join('/')} 文件');
+        }
+      }
     }
     final path = result?.files.firstOrNull?.path;
     if (!Platform.isIOS && path != null && path.isNotEmpty) {

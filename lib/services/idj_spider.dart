@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
@@ -76,21 +77,29 @@ class IdjSpider implements Spider {
       return hit.$1;
     }
     final fut = () async {
-        final uri = Uri.tryParse(manifestUrl);
-        if (uri == null || uri.host.isEmpty) {
-          throw Exception('插件链接不完整（$manifestUrl），'
-              '请重新打开订阅刷新后再试');
+        // 本地导入的单插件文件：直接读文件，不发网络请求。
+        final String raw;
+        if (manifestUrl.startsWith('file://')) {
+          raw = await File(Uri.parse(manifestUrl).toFilePath())
+              .readAsString();
+        } else {
+          final uri = Uri.tryParse(manifestUrl);
+          if (uri == null || uri.host.isEmpty) {
+            throw Exception('插件链接不完整（$manifestUrl），'
+                '请重新打开订阅刷新后再试');
+          }
+          final resp = await http
+              .get(Uri.parse(manifestUrl), headers: const {
+                'User-Agent':
+                    'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36'
+              })
+              .timeout(const Duration(seconds: 30));
+          if (resp.statusCode != 200) {
+            throw Exception('插件下载失败 HTTP ${resp.statusCode}');
+          }
+          raw = utf8.decode(resp.bodyBytes);
         }
-        final resp = await http
-            .get(Uri.parse(manifestUrl), headers: const {
-              'User-Agent':
-                  'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36'
-            })
-            .timeout(const Duration(seconds: 30));
-        if (resp.statusCode != 200) {
-          throw Exception('插件下载失败 HTTP ${resp.statusCode}');
-        }
-        final data = jsonDecode(utf8.decode(resp.bodyBytes));
+        final data = jsonDecode(raw);
         if (data is! Map) throw Exception('插件格式不正确');
         final manifest = (data['manifest'] ?? {}) as Map;
         _guardInfo[manifestUrl] = (

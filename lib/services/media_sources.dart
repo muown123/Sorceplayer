@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -217,6 +218,7 @@ class MediaChapter {
 }
 
 class MediaSources {
+  static final _client = http.Client();
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
 
@@ -277,7 +279,7 @@ class MediaSources {
       ...uri.queryParameters,
       '_sorce_t': '${DateTime.now().millisecondsSinceEpoch}',
     });
-    final resp = await http.get(fresh, headers: {
+    final resp = await _client.get(fresh, headers: {
       'User-Agent': _ua,
       'Cache-Control': 'no-cache',
       'Pragma': 'no-cache',
@@ -768,6 +770,47 @@ class IdjMedia {
 
   IdjMedia(this.plugin);
 
+  /// 首页/详情/章节图结果缓存（5 分钟）+ 在途去重：重复进入秒显，
+  /// 预取与点开共用同一请求。下拉刷新走 clearResultCache。
+  static final _resultCache = <String, (dynamic, int)>{};
+  static final _inflight = <String, Future<dynamic>>{};
+  static const _resultTtlMs = 5 * 60 * 1000;
+
+  static void clearResultCache() {
+    _resultCache.clear();
+    _inflight.clear();
+  }
+
+  Future<dynamic> _cached(String method, Map<String, dynamic> args) {
+    final key =
+        '${plugin.manifestUrl}|$method|${args.values.join(',')}';
+    final hit = _resultCache[key];
+    if (hit != null &&
+        DateTime.now().millisecondsSinceEpoch - hit.$2 < _resultTtlMs) {
+      return Future.value(hit.$1);
+    }
+    return _inflight.putIfAbsent(key, () async {
+      try {
+        final r = await _invoke(method, args);
+        _resultCache[key] = (r, DateTime.now().millisecondsSinceEpoch);
+        return r;
+      } finally {
+        _inflight.remove(key);
+      }
+    });
+  }
+
+  /// 后台预取详情（列表加载完预取前几本，点开秒显）。
+  void prefetchDetail(String id) {
+    unawaited(_cached('detail', {'id': id}).catchError((_) => null));
+  }
+
+  /// 后台预取章节图片列表。
+  void prefetchPages(String id, String chapterId) {
+    unawaited(pages(id, chapterId).catchError(
+        (_) => <({String url, Map<String, String> headers})>[]));
+  }
+
   bool get _isVenera => plugin.format == 'venera';
 
   bool get _isLegado => plugin.format == 'legado';
@@ -845,7 +888,7 @@ class IdjMedia {
           .toList();
 
   Future<(List<({String id, String name})>, List<MediaItem>)> home() async {
-    final r = await _invoke('home', {});
+    final r = await _cached('home', {});
     final cats = (((r as Map?)?['categories'] as List?) ?? [])
         .whereType<Map>()
         .map((c) => (id: '${c['id']}', name: '${c['name']}'))
@@ -872,7 +915,7 @@ class IdjMedia {
         String author,
         List<MediaChapter> chapters
       })> detail(String id) async {
-    final r = await _invoke('detail', {'id': id});
+    final r = await _cached('detail', {'id': id});
     if (r is! Map) throw Exception('详情加载失败');
     final chapters = (((r['chapters'] as List?) ?? []))
         .whereType<Map>()
@@ -892,7 +935,7 @@ class IdjMedia {
   Future<List<({String url, Map<String, String> headers})>> pages(
       String id, String chapterId) async {
     final r =
-        await _invoke('pages', {'id': id, 'chapterId': chapterId});
+        await _cached('pages', {'id': id, 'chapterId': chapterId});
     if (r is! Map) throw Exception('图片加载失败');
     final baseHeaders = <String, String>{};
     ((r['headers'] as Map?) ?? {})
@@ -904,7 +947,19 @@ class IdjMedia {
       } else if (img is Map) {
         final h = Map<String, String>.from(baseHeaders);
         ((img['headers'] as Map?) ?? {}).forEach((k, v) => h['$k'] = '$v');
-        var url = '${img['url'] ?? ''}';
+        // 源给大图字段时优先原图，不拿缩略图下载。
+        var url = '';
+        for (final k in const [
+          'original', 'originalUrl', 'large', 'largeUrl', 'full', 'fullUrl',
+          'hd', 'hdUrl', 'src', 'url', 'image'
+        ]) {
+          final v = '${img[k] ?? ''}'.trim();
+          if (v.startsWith('http')) {
+            url = v;
+            break;
+          }
+        }
+        if (url.isEmpty) url = '${img['url'] ?? ''}';
         if (url.isNotEmpty && img['transform'] == true && _isVenera) {
           await CoverProxy.ensureStarted();
           url = CoverProxy.wrapVeneraImage(

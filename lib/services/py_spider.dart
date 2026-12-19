@@ -195,25 +195,58 @@ class PySpider implements Spider {
   }
 
   Future<String> _fetchCode() async {
-    http.Response resp;
-    try {
-      resp = await http
-          .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
-          .timeout(const Duration(seconds: 20));
-    } on TimeoutException {
-      throw PySpiderException('下载 py 源「$name」超时，请检查网络/代理后重试。');
-    } catch (e) {
-      throw PySpiderException('下载 py 源「$name」失败：$e');
+    final String code;
+    final lower = apiUrl.trim().toLowerCase();
+    if (lower.startsWith('file://') || apiUrl.trim().startsWith('/')) {
+      // 本地导入的 py 源：api 是 file:// 路径（中文名百分号编码），
+      // 直接读文件，不能走 http.get（会报 No host specified in URI）。
+      final path = _localPath(apiUrl.trim());
+      try {
+        code = utf8.decode(await File(path).readAsBytes(),
+            allowMalformed: true);
+      } catch (e) {
+        throw PySpiderException('读取本地 py 源「$name」失败：$e（$path）');
+      }
+    } else {
+      http.Response resp;
+      try {
+        resp = await http
+            .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
+            .timeout(const Duration(seconds: 20));
+      } on TimeoutException {
+        throw PySpiderException('下载 py 源「$name」超时，请检查网络/代理后重试。');
+      } catch (e) {
+        throw PySpiderException('下载 py 源「$name」失败：$e');
+      }
+      if (resp.statusCode != 200) {
+        throw PySpiderException(
+            '下载 py 源「$name」失败：HTTP ${resp.statusCode}（$apiUrl）');
+      }
+      code = utf8.decode(resp.bodyBytes, allowMalformed: true);
     }
-    if (resp.statusCode != 200) {
-      throw PySpiderException(
-          '下载 py 源「$name」失败：HTTP ${resp.statusCode}（$apiUrl）');
-    }
-    final code = utf8.decode(resp.bodyBytes, allowMalformed: true);
     if (!code.contains('class Spider')) {
       throw PySpiderException('py 源「$name」内容异常：文件里没有 Spider 类，可能链接已失效。');
     }
     return code;
+  }
+
+  /// file:// URI / 裸路径 -> 本地文件路径（处理中文名百分号编码，
+  /// 含历史双重编码，与 tvbox.filePath 同口径）。
+  static String _localPath(String uri) {
+    try {
+      return Uri.parse(uri).toFilePath();
+    } catch (_) {}
+    var p = uri.replaceFirst(RegExp(r'^file://'), '');
+    for (var i = 0; i < 2 && p.contains('%'); i++) {
+      try {
+        final d = Uri.decodeComponent(p);
+        if (d == p) break;
+        p = d;
+      } catch (_) {
+        break;
+      }
+    }
+    return p;
   }
 
   // ---------- 宿主接口调用 ----------

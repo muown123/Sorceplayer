@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import 'hd_image.dart';
 import 'hls_proxy.dart';
 import 'store.dart';
 
@@ -70,6 +71,23 @@ class OfflineEntry {
 
 typedef OfflineProgress = void Function(double? fraction, String label);
 
+class DownloadCancelled implements Exception {
+  @override
+  String toString() => '已取消下载';
+}
+
+/// 下载控制：暂停/继续/取消。下载循环在检查点等待。
+class DownloadControl {
+  bool paused = false;
+  bool cancelled = false;
+  Future<void> checkpoint() async {
+    while (paused && !cancelled) {
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    if (cancelled) throw DownloadCancelled();
+  }
+}
+
 class Offline {
   static const _key = 'offline_entries';
   static const _ua =
@@ -112,11 +130,35 @@ class Offline {
     return dir;
   }
 
-  static Future<Directory> _entryDir(String id) async {
+  static Future<Directory> _entryDir(String id,
+      {bool reuse = false}) async {
     final dir = Directory('${(await _root()).path}/$id');
-    if (await dir.exists()) await dir.delete(recursive: true);
+    if (!reuse && await dir.exists()) await dir.delete(recursive: true);
     await dir.create(recursive: true);
     return dir;
+  }
+
+  static String comicId(String title, String episode, String sourceName) =>
+      makeId('comic', title, episode, sourceName);
+
+  /// 某部漫画已下载章节的 entry id 集合（章节标记/跳过重复下载）。
+  static Future<Set<String>> downloadedComicIds(
+      String title, String sourceName) async {
+    final list = await load();
+    return {
+      for (final e in list)
+        if (e.kind == 'comic' && e.title == title && e.sourceName == sourceName)
+          e.id
+    };
+  }
+
+  static Future<OfflineEntry?> comicEntry(
+      String title, String episode, String sourceName) async {
+    final id = comicId(title, episode, sourceName);
+    for (final e in await load()) {
+      if (e.id == id) return e;
+    }
+    return null;
   }
 
   static Future<int> _dirSize(Directory dir) async {
@@ -141,7 +183,8 @@ class Offline {
 
   /// 流式下载单文件，带进度。
   static Future<void> _downloadFile(String url, Map<String, String> headers,
-      File dest, OfflineProgress? onProgress, String label) async {
+      File dest, OfflineProgress? onProgress, String label,
+      {DownloadControl? control}) async {
     final client = http.Client();
     try {
       final req = http.Request('GET', Uri.parse(url))
@@ -154,6 +197,7 @@ class Offline {
       var received = 0;
       final sink = dest.openWrite();
       await for (final chunk in resp.stream) {
+        await control?.checkpoint();
         sink.add(chunk);
         received += chunk.length;
         onProgress?.call(
@@ -171,12 +215,11 @@ class Offline {
       Directory dir, String coverUrl, Map<String, String> headers) async {
     if (coverUrl.isEmpty || coverUrl.startsWith('file://')) return '';
     try {
-      final resp = await http
-          .get(Uri.parse(coverUrl), headers: _withUa(headers))
-          .timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) return '';
+      // 封面也下高清原图（推导去尺寸参数，失败回退原 URL）。
+      final hd = await HdImage.fetchOriginal(coverUrl, _withUa(headers),
+          compareOriginal: false);
       final f = File('${dir.path}/cover.jpg');
-      await f.writeAsBytes(resp.bodyBytes, flush: true);
+      await f.writeAsBytes(hd.bytes, flush: true);
       return f.path;
     } catch (_) {
       return '';
@@ -328,7 +371,8 @@ class Offline {
     return utf8.decode(resp.bodyBytes, allowMalformed: true);
   }
 
-  /// 漫画章节：一组图片逐张下载。
+  /// 漫画章节：图片 4 并发下载，单图失败重试 3 次；
+  /// 已存在的图片跳过（暂停/取消后重下可续）。
   static Future<OfflineEntry> downloadComicChapter({
     required String title,
     required String episode,
@@ -336,42 +380,181 @@ class Offline {
     String sourceName = '',
     required List<({String url, Map<String, String> headers})> images,
     OfflineProgress? onProgress,
+    DownloadControl? control,
   }) async {
-    final id = makeId('comic', title, episode, sourceName);
+    final id = comicId(title, episode, sourceName);
     if (await exists(id)) throw Exception('已在离线缓存中，不重复下载');
     if (images.isEmpty) throw Exception('这一话没有图片');
-    final dir = await _entryDir(id);
-    try {
-      final cover = await _saveCover(
-          dir, coverUrl, images.first.headers);
-      for (var i = 0; i < images.length; i++) {
-        final ext = _extOf(images[i].url, 'jpg');
-        await _downloadFile(
-            images[i].url,
-            images[i].headers,
-            File('${dir.path}/img${i.toString().padLeft(4, '0')}.$ext'),
-            null,
-            '');
+    final dir = await _entryDir(id, reuse: true);
+    // 不删目录：取消/失败保留已下图片，下次续下。
+    final cover = await _saveCover(dir, coverUrl, images.first.headers);
+    var done = 0;
+    var next = 0;
+    Object? firstError;
+    Future<void> worker() async {
+      while (true) {
+        await control?.checkpoint();
+        final i = next++;
+        if (i >= images.length) return;
+        final stem = 'img${i.toString().padLeft(4, '0')}';
+        // 已下过（任意扩展名）跳过，续下不重下。
+        var have = false;
+        await for (final f in dir.list()) {
+          if (f is File &&
+              f.uri.pathSegments.last.startsWith('$stem.') &&
+              await f.length() > 0) {
+            have = true;
+            break;
+          }
+        }
+        if (!have) {
+          Object? err;
+          for (var attempt = 0; attempt < 3; attempt++) {
+            try {
+              await control?.checkpoint();
+              // 高清原图：推导去缩略图参数，校验尺寸，不压缩。
+              final hd = await HdImage.fetchOriginal(
+                  images[i].url, images[i].headers,
+                  compareOriginal: false);
+              final ext =
+                  HdImage.extOfBytes(hd.bytes, _extOf(images[i].url, 'jpg'));
+              await File('${dir.path}/$stem.$ext')
+                  .writeAsBytes(hd.bytes, flush: true);
+              err = null;
+              break;
+            } on DownloadCancelled {
+              rethrow;
+            } catch (e) {
+              err = e;
+              await Future<void>.delayed(
+                  Duration(milliseconds: 600 * (attempt + 1)));
+            }
+          }
+          if (err != null) {
+            firstError ??= err;
+            continue;
+          }
+        }
+        done++;
         onProgress?.call(
-            (i + 1) / images.length, '下载图片 ${i + 1}/${images.length}');
+            done / images.length, '下载图片 $done/${images.length}');
       }
-      final entry = OfflineEntry(
-        id: id,
-        title: title,
-        kind: 'comic',
-        cover: cover,
-        episode: episode,
-        sourceName: sourceName,
-        localPath: dir.path,
-        createdAtMs: DateTime.now().millisecondsSinceEpoch,
-        sizeBytes: await _dirSize(dir),
-      );
-      await _add(entry);
-      return entry;
-    } catch (e) {
-      if (await dir.exists()) await dir.delete(recursive: true);
-      rethrow;
     }
+
+    await Future.wait([for (var w = 0; w < 4; w++) worker()]);
+    if (done < images.length) {
+      throw Exception('有 ${images.length - done} 张图片下载失败'
+          '${firstError == null ? '' : '：$firstError'}（重下可续）');
+    }
+    final entry = OfflineEntry(
+      id: id,
+      title: title,
+      kind: 'comic',
+      cover: cover,
+      episode: episode,
+      sourceName: sourceName,
+      localPath: dir.path,
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      sizeBytes: await _dirSize(dir),
+    );
+    await _add(entry);
+    return entry;
+  }
+
+  /// 单张漫画图片下载到离线（长按单图）：存成 1 图的漫画条目，
+  /// episode 带页码，不会误标整章已下载。本地 file:// 直接拷贝。
+  static Future<OfflineEntry> downloadComicImage({
+    required String title,
+    required String episode,
+    required int pageIndex,
+    String coverUrl = '',
+    String sourceName = '',
+    required ({String url, Map<String, String> headers}) image,
+  }) async {
+    final label = '$episode · 第${pageIndex + 1}张';
+    if (!image.url.startsWith('file://')) {
+      return downloadComicChapter(
+        title: title,
+        episode: label,
+        coverUrl: coverUrl,
+        sourceName: sourceName,
+        images: [image],
+      );
+    }
+    final id = comicId(title, label, sourceName);
+    if (await exists(id)) throw Exception('已在离线缓存中，不重复下载');
+    final src = File(Uri.parse(image.url).toFilePath());
+    if (!await src.exists()) throw Exception('本地图片不存在');
+    final dir = await _entryDir(id, reuse: true);
+    final ext = _extOf(src.path, 'jpg');
+    await src.copy('${dir.path}/img0000.$ext');
+    final entry = OfflineEntry(
+      id: id,
+      title: title,
+      kind: 'comic',
+      cover: await _saveCover(dir, coverUrl, image.headers),
+      episode: label,
+      sourceName: sourceName,
+      localPath: dir.path,
+      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      sizeBytes: await _dirSize(dir),
+    );
+    await _add(entry);
+    return entry;
+  }
+
+  /// 批量下载漫画章节：逐章进行（章内 4 并发），已下载跳过，
+  /// 单章失败记录后继续下一章。返回 (完成, 跳过, 失败章节名)。
+  static Future<({int done, int skipped, List<String> failed})>
+      downloadComicChapters({
+    required String title,
+    String coverUrl = '',
+    String sourceName = '',
+    required List<
+            ({
+              String name,
+              Future<List<({String url, Map<String, String> headers})>>
+                  Function() fetchImages
+            })>
+        chapters,
+    OfflineProgress? onProgress,
+    DownloadControl? control,
+  }) async {
+    var done = 0;
+    var skipped = 0;
+    final failed = <String>[];
+    for (var i = 0; i < chapters.length; i++) {
+      await control?.checkpoint();
+      final ch = chapters[i];
+      if (await exists(comicId(title, ch.name, sourceName))) {
+        skipped++;
+        onProgress?.call((i + 1) / chapters.length,
+            '第 ${i + 1}/${chapters.length} 章「${ch.name}」已下载，跳过');
+        continue;
+      }
+      try {
+        onProgress?.call(i / chapters.length,
+            '第 ${i + 1}/${chapters.length} 章「${ch.name}」获取图片…');
+        final images = await ch.fetchImages();
+        await downloadComicChapter(
+          title: title,
+          episode: ch.name,
+          coverUrl: coverUrl,
+          sourceName: sourceName,
+          images: images,
+          control: control,
+          onProgress: (f, label) => onProgress?.call(
+              (i + (f ?? 0)) / chapters.length,
+              '第 ${i + 1}/${chapters.length} 章「${ch.name}」$label'),
+        );
+        done++;
+      } on DownloadCancelled {
+        rethrow;
+      } catch (_) {
+        failed.add(ch.name);
+      }
+    }
+    return (done: done, skipped: skipped, failed: failed);
   }
 
   /// 小说章节：段落（+图片版正文图片）存 JSON。
@@ -391,10 +574,11 @@ class Offline {
       final cover = await _saveCover(dir, coverUrl, const {});
       final localImages = <String>[];
       for (var i = 0; i < images.length; i++) {
-        final ext = _extOf(images[i], 'jpg');
+        final hd = await HdImage.fetchOriginal(images[i], const {},
+            compareOriginal: false);
+        final ext = HdImage.extOfBytes(hd.bytes, _extOf(images[i], 'jpg'));
         final name = 'img${i.toString().padLeft(4, '0')}.$ext';
-        await _downloadFile(
-            images[i], const {}, File('${dir.path}/$name'), null, '');
+        await File('${dir.path}/$name').writeAsBytes(hd.bytes, flush: true);
         localImages.add(name);
         onProgress?.call(
             (i + 1) / images.length, '下载图片 ${i + 1}/${images.length}');
@@ -495,5 +679,84 @@ Future<void> runOfflineDownload(
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text('下载失败：$e')));
     }
+  }
+}
+
+/// 漫画批量下载对话框：进度 + 暂停/继续 + 取消，结束汇总提示。
+Future<void> runComicDownload(
+  BuildContext context,
+  String title,
+  Future<({int done, int skipped, List<String> failed})> Function(
+          OfflineProgress onProgress, DownloadControl control)
+      task,
+) async {
+  final control = DownloadControl();
+  final progress = ValueNotifier<({double? fraction, String label})>(
+      (fraction: null, label: '准备下载…'));
+  final paused = ValueNotifier(false);
+  var dialogOpen = true;
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => AlertDialog(
+      title: Text('下载「$title」',
+          maxLines: 1, overflow: TextOverflow.ellipsis),
+      content: ValueListenableBuilder<({double? fraction, String label})>(
+        valueListenable: progress,
+        builder: (ctx, v, _) => Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LinearProgressIndicator(value: v.fraction),
+            const SizedBox(height: 12),
+            Text(v.label),
+            if (v.fraction != null) ...[
+              const SizedBox(height: 4),
+              Text('${(v.fraction! * 100).toStringAsFixed(0)}%',
+                  style: TextStyle(
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () {
+            control.cancelled = true;
+            control.paused = false;
+          },
+          child: const Text('取消下载'),
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: paused,
+          builder: (ctx, p, _) => FilledButton(
+            onPressed: () {
+              control.paused = !p;
+              paused.value = !p;
+            },
+            child: Text(p ? '继续' : '暂停'),
+          ),
+        ),
+      ],
+    ),
+  ).then((_) => dialogOpen = false);
+  String msg;
+  try {
+    final r = await task(
+        (fraction, label) =>
+            progress.value = (fraction: fraction, label: label),
+        control);
+    msg = '下载完成：${r.done} 章'
+        '${r.skipped > 0 ? '，跳过已下载 ${r.skipped} 章' : ''}'
+        '${r.failed.isEmpty ? '' : '，失败 ${r.failed.length} 章（${r.failed.take(3).join('、')}）可重下续传'}';
+  } on DownloadCancelled {
+    msg = '已取消下载，已下的图片保留，重下可续';
+  } catch (e) {
+    msg = '下载失败：$e';
+  }
+  if (context.mounted && dialogOpen) Navigator.pop(context);
+  if (context.mounted) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
   }
 }

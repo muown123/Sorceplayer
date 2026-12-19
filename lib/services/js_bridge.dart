@@ -540,6 +540,15 @@ try {
     }
   }
 
+  http.Request _cloneRequest(http.Request orig, Map a) {
+    final r = http.Request(orig.method, orig.url)
+      ..headers.addAll(orig.headers)
+      ..followRedirects = orig.followRedirects
+      ..maxRedirects = orig.maxRedirects;
+    if (orig.bodyBytes.isNotEmpty) r.bodyBytes = orig.bodyBytes;
+    return r;
+  }
+
   Future<({int status, Map<String, String> headers, List<int> bytes})>
       _fetchBytes(Map a, PluginGuardContext? guard,
           {bool isVerifyRetry = false}) async {
@@ -599,37 +608,80 @@ try {
         a['redirect'] == 'manual') {
       req.followRedirects = false;
     }
-    // 注入此前真人验证拿到的 cookie（同域名），验证过一次后
-    // 后续请求直接带上，不再反复被拦。
-    final savedCookie = await PluginGuard.cookieFor(uri.host);
-    if (savedCookie.isNotEmpty) {
+    // 注入此前真人验证拿到的 cookie（同根域名），验证过一次后
+    // 后续请求直接带上。cf_clearance 与 UA 绑定：同时把 UA
+    // 换成验证时的 UA，否则带了 cookie 照样被拦、反复弹窗。
+    final saved = await PluginGuard.cookieInfoFor(uri.host);
+    if (saved != null) {
       final existing = headers.entries
           .where((e) => e.key.toLowerCase() == 'cookie')
           .map((e) => e.value)
           .firstOrNull;
       headers.removeWhere((k, _) => k.toLowerCase() == 'cookie');
       headers['Cookie'] =
-          PluginGuard.mergeCookie(existing ?? '', savedCookie);
+          PluginGuard.mergeCookie(existing ?? '', saved.cookie);
       req.headers
         ..removeWhere((k, _) => k.toLowerCase() == 'cookie')
         ..['Cookie'] = headers['Cookie']!;
+      if (saved.ua.isNotEmpty) {
+        headers.removeWhere((k, _) => k.toLowerCase() == 'user-agent');
+        headers['User-Agent'] = saved.ua;
+        req.headers
+          ..removeWhere((k, _) => k.toLowerCase() == 'user-agent')
+          ..['User-Agent'] = saved.ua;
+      }
     }
-    final resp = await _sharedClient.send(req).timeout(
-        Duration(milliseconds: ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 15000));
-    final bytes = await resp.stream.toBytes();
+    // 插件自带超时常写 15000（如短剧剧 timeout:15000），慢站/
+    // 验证墙下必超时且报错是裸 TimeoutException。宿主给下限
+    // 30 秒、上限 60 秒；超时覆盖响应头+正文全程（旧实现只
+    // 管 send，正文流可无限挂）；GET/HEAD 超时自动重试一次。
+    final pluginMs =
+        ((a['timeoutMs'] ?? a['timeout']) as num?)?.toInt() ?? 30000;
+    final effMs = pluginMs < 30000 ? 30000 : (pluginMs > 60000 ? 60000 : pluginMs);
+    final idempotent =
+        method.toUpperCase() == 'GET' || method.toUpperCase() == 'HEAD';
+    http.StreamedResponse resp;
+    List<int> bytes;
+    var attempt = 0;
+    while (true) {
+      attempt++;
+      try {
+        final r = attempt == 1 ? req : _cloneRequest(req, a);
+        resp = await _sharedClient
+            .send(r)
+            .timeout(Duration(milliseconds: effMs));
+        bytes = await resp.stream
+            .toBytes()
+            .timeout(Duration(milliseconds: effMs));
+        break;
+      } on TimeoutException {
+        if (idempotent && attempt == 1) continue;
+        throw Exception(
+            '请求超时（${effMs ~/ 1000} 秒，站点响应慢或被验证墙拦）：${uri.host}');
+      }
+    }
     final hdrs = <String, String>{};
     resp.headers.forEach((k, v) => hdrs[k.toLowerCase()] = v);
     final result = (status: resp.statusCode, headers: hdrs, bytes: bytes);
-    // 真人验证：403/验证码/Cloudflare 特征时弹 WebView 让用户
-    // 完成验证，拿到 cookie 后重试原请求（只重试一次防死循环），
-    // 而不是把 403 空白页丢给插件。
-    if (!isVerifyRetry &&
+    // 真人验证：403/验证码/Cloudflare 特征时先试静默 WebView
+    // 通道（此前验证过的同根域名，浏览器自带 HttpOnly 的
+    // cf_clearance），不行再弹 WebView 让用户完成验证；
+    // 验证后 cookie 重试 + 静默通道兜底，仍被拦则冷却
+    // 10 分钟不再弹窗，防无限循环。
+    bool challenged(({int status, Map<String, String> headers, List<int> bytes}) r) =>
         PluginGuard.isChallenge(
-          status: result.status,
-          headers: result.headers,
-          bodyText: utf8.decode(result.bytes, allowMalformed: true),
+          status: r.status,
+          headers: r.headers,
+          bodyText: utf8.decode(r.bytes, allowMalformed: true),
           cloudflareDeclared: guard?.cloudflare ?? false,
-        )) {
+        );
+    if (!isVerifyRetry && challenged(result)) {
+      final silent = await PluginGuard.silentFetch(
+          url: uri.toString(),
+          method: method,
+          headers: headers,
+          body: a['body'] is String ? a['body'] as String : '');
+      if (silent != null && !challenged(silent)) return silent;
       final solved = await PluginGuard.solveChallenge(
         ctx: guard,
         url: uri.toString(),
@@ -639,18 +691,20 @@ try {
       );
       if (solved != null) {
         final fetched = solved.fetched;
-        if (fetched != null &&
-            !PluginGuard.isChallenge(
-              status: fetched.status,
-              headers: fetched.headers,
-              bodyText: utf8.decode(fetched.bytes, allowMalformed: true),
-              cloudflareDeclared: guard?.cloudflare ?? false,
-            )) {
-          return fetched;
-        }
-        if (solved.cookie.isNotEmpty) {
-          return _fetchBytes(a, guard, isVerifyRetry: true);
-        }
+        if (fetched != null && !challenged(fetched)) return fetched;
+        // 排队期间已验证 / 刚拿到 cookie：Dart 重试一次。
+        final retry = await _fetchBytes(a, guard, isVerifyRetry: true);
+        if (!challenged(retry)) return retry;
+        // Dart 侧仍被拦（TLS 指纹/cf_clearance 读不到）：
+        // 走刚保活的静默 WebView 通道。
+        final silent2 = await PluginGuard.silentFetch(
+            url: uri.toString(),
+            method: method,
+            headers: headers,
+            body: a['body'] is String ? a['body'] as String : '');
+        if (silent2 != null && !challenged(silent2)) return silent2;
+        PluginGuard.markVerifyFailed(uri.host);
+        return retry;
       }
     }
     return result;
