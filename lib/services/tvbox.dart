@@ -87,10 +87,20 @@ class TvBox {
   static Future<String> localPath(String ref) =>
       LocalFiles.resolvePath(ref);
 
-  static Future<dynamic> _getJson(String url) async {
-    final resp = await _client
-        .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
-        .timeout(const Duration(seconds: 20));
+  static Future<dynamic> _getJson(String url,
+      {Duration timeout = const Duration(seconds: 15)}) async {
+    http.Response resp;
+    try {
+      resp = await _client
+          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
+          .timeout(timeout);
+    } catch (_) {
+      // 幂等 GET：连接被重置/偶发超时重试一次，慢站不叠加等待
+      // （第二次仍用同一超时上限，最坏 2×timeout）。
+      resp = await _client
+          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
+          .timeout(timeout);
+    }
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode}');
     }
@@ -792,11 +802,27 @@ class TvBox {
           .toList();
     }
     if (data is! Map<String, dynamic>) throw Exception('订阅格式不正确');
+    // 顶层 spider = jar 爬虫包（url 或 url;md5），挂到每个
+    // 没自带 jar 的站点上，安卓 jar 引擎下载加载用。
+    final topJar = '${data['spider'] ?? ''}'.trim();
     final sites = ((data['sites'] as List?) ?? [])
         .whereType<Map<String, dynamic>>()
         .map(Site.fromJson)
         .where((s) => s.api.isNotEmpty)
-        .map((s) => _resolveSite(s, subscriptionUrl))
+        .map((s) => _resolveSite(
+            s.jar.isEmpty && topJar.isNotEmpty
+                ? Site(
+                    key: s.key,
+                    name: s.name,
+                    type: s.type,
+                    api: s.api,
+                    ext: s.ext,
+                    searchable: s.searchable,
+                    quickSearch: s.quickSearch,
+                    version: s.version,
+                    jar: topJar)
+                : s,
+            subscriptionUrl))
         .toList();
     if (sites.isNotEmpty) return sites;
     // 多仓：子订阅并发拉取（6 并发）再按原序合并，串行时
@@ -865,6 +891,18 @@ class TvBox {
       searchable: s.searchable,
       quickSearch: s.quickSearch,
       version: s.version,
+      // jar 可能是相对路径（./spider.jar;md5），解析 url 部分
+      jar: s.jar.isEmpty
+          ? ''
+          : () {
+              final parts = s.jar.split(';');
+              final u = parts.first.trim();
+              final resolved =
+                  pathLike(u) ? resolveRelative(subscriptionUrl, u) : u;
+              return parts.length > 1
+                  ? '$resolved;${parts.sublist(1).join(';')}'
+                  : resolved;
+            }(),
     );
   }
 
@@ -875,31 +913,106 @@ class TvBox {
     return base.replace(queryParameters: merged).toString();
   }
 
-  /// 首页：分类 + 最新列表。CMS: ?ac=list
-  static Future<(List<Category>, List<Vod>)> home(Site site) async {
-    final data = await _getJson(_api(site, {'ac': 'list'}));
-    final cats = <Category>[];
-    for (final c in (data['class'] as List?) ?? []) {
-      if (c is Map<String, dynamic>) {
-        cats.add(Category(
-            id: '${c['type_id']}', name: (c['type_name'] ?? '') as String));
+  /// CMS 影片解析：封面常是相对路径 / 协议相对 //cdn / 带
+  /// &amp; 实体 / 空格中文，不规范化 CoverImage 直接判不可缓存
+  /// 走 Image.network 必失败（封面大面积不显示的主因之一）。
+  /// 防盗链 Referer 用站点域名根（图片域名根很多站不认）。
+  static Vod _vod(Site site, Map<String, dynamic> j) {
+    final v = Vod.fromJson(j);
+    var pic = v.pic.replaceAll('&amp;', '&').trim();
+    if (pic.startsWith('//')) pic = 'https:$pic';
+    if (pic.isNotEmpty && !pic.startsWith('http')) {
+      pic = resolveRelative(site.api, pic);
+    }
+    if (pic.contains(' ') || pic.runes.any((r) => r > 127)) {
+      pic = Uri.encodeFull(pic);
+    }
+    final apiUri = Uri.tryParse(site.api);
+    final referer = (apiUri != null && apiUri.host.isNotEmpty)
+        ? '${apiUri.scheme}://${apiUri.host}/'
+        : '';
+    return Vod(
+      id: v.id,
+      name: v.name,
+      pic: pic,
+      picHeaders: referer.isEmpty ? const {} : {'Referer': referer},
+      remarks: v.remarks,
+      year: v.year,
+      area: v.area,
+      director: v.director,
+      actor: v.actor,
+      content: v.content,
+      playFrom: v.playFrom,
+      playUrl: v.playUrl,
+      backdrops: v.backdrops,
+    );
+  }
+
+  static List<Vod> _vods(Site site, dynamic data) =>
+      ((data is Map ? data['list'] : null) as List? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map((j) => _vod(site, j))
+          .toList();
+
+  /// 首页：分类 + 最新列表并行拉（ac=list 拿分类、ac=videolist
+  /// 拿最新），谁先到谁先经 onPartial 上屏，不串行等两轮；
+  /// 不少 CMS 的 ac=list 只回分类不回 list，旧实现首页直接
+  /// 「暂无内容」。任一失败用另一路结果兜底，两路都失败才抛。
+  static Future<(List<Category>, List<Vod>)> home(Site site,
+      {void Function(List<Category>? cats, List<Vod>? vods)? onPartial}) async {
+    List<Category>? cats;
+    List<Vod>? vods;
+    Object? firstError;
+    Future<void> loadCats() async {
+      try {
+        final data = await _getJson(_api(site, {'ac': 'list'}));
+        cats = <Category>[];
+        for (final c in (data['class'] as List?) ?? []) {
+          if (c is Map<String, dynamic>) {
+            cats!.add(Category(
+                id: '${c['type_id']}',
+                name: '${c['type_name'] ?? ''}'));
+          }
+        }
+        // ac=list 自带 list 时先上屏，videolist 到达再覆盖
+        final own = _vods(site, data);
+        if (own.isNotEmpty && vods == null) {
+          vods = own;
+          onPartial?.call(cats, vods);
+        } else {
+          onPartial?.call(cats, null);
+        }
+      } catch (e) {
+        firstError ??= e;
       }
     }
-    final vods = ((data['list'] as List?) ?? [])
-        .whereType<Map<String, dynamic>>()
-        .map(Vod.fromJson)
-        .toList();
-    return (cats, vods);
+
+    Future<void> loadLatest() async {
+      try {
+        final data =
+            await _getJson(_api(site, {'ac': 'videolist', 'pg': '1'}));
+        final list = _vods(site, data);
+        if (list.isNotEmpty || vods == null) {
+          vods = list;
+          onPartial?.call(null, vods);
+        }
+      } catch (e) {
+        firstError ??= e;
+      }
+    }
+
+    await Future.wait([loadCats(), loadLatest()]);
+    if (cats == null && vods == null) {
+      throw firstError ?? Exception('站点首页加载失败');
+    }
+    return (cats ?? [], vods ?? []);
   }
 
   /// 分类列表。CMS: ?ac=videolist&t=<分类>&pg=<页>
   static Future<List<Vod>> category(Site site, String typeId, int page) async {
     final data = await _getJson(
         _api(site, {'ac': 'videolist', 't': typeId, 'pg': '$page'}));
-    return ((data['list'] as List?) ?? [])
-        .whereType<Map<String, dynamic>>()
-        .map(Vod.fromJson)
-        .toList();
+    return _vods(site, data);
   }
 
   /// 详情（含选集）。CMS: ?ac=detail&ids=<id>，部分站用 ac=videolist。
@@ -907,10 +1020,7 @@ class TvBox {
     for (final ac in ['detail', 'videolist']) {
       try {
         final data = await _getJson(_api(site, {'ac': ac, 'ids': id}));
-        final list = ((data['list'] as List?) ?? [])
-            .whereType<Map<String, dynamic>>()
-            .map(Vod.fromJson)
-            .toList();
+        final list = _vods(site, data);
         if (list.isNotEmpty && (list.first.playUrl ?? '').isNotEmpty) {
           return list.first;
         }
@@ -925,9 +1035,6 @@ class TvBox {
   /// 搜索。CMS: ?ac=videolist&wd=<关键词>
   static Future<List<Vod>> search(Site site, String keyword) async {
     final data = await _getJson(_api(site, {'ac': 'videolist', 'wd': keyword}));
-    return ((data['list'] as List?) ?? [])
-        .whereType<Map<String, dynamic>>()
-        .map(Vod.fromJson)
-        .toList();
+    return _vods(site, data);
   }
 }

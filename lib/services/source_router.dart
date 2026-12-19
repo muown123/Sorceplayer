@@ -10,6 +10,8 @@ import 'sqlite_spider.dart';
 import 'py_spider.dart';
 import 'rex_spider.dart';
 import 'spider.dart';
+import 'jar_hint.dart';
+import 'jar_spider.dart';
 import 'local_files.dart';
 import 'tvbox.dart';
 import 'webox_spider.dart';
@@ -52,9 +54,12 @@ Spider? spiderFor(Site site) {
         return PySpider(name: site.name, apiUrl: api, ext: site.ext);
       }
       if (lower.startsWith('csp_')) {
-        throw Exception(
-            '「${site.name}」是 jar 爬虫源（$api），iOS 无法运行 Java jar，'
-            '该站跳过；同订阅里的 CMS/drpy/py 站可正常使用');
+        // 安卓走原生 jar 引擎（DexClassLoader），iOS/Windows 提示
+        if (JarSpider.supported) {
+          return JarSpider(
+              name: site.name, api: api, ext: site.ext, jar: site.jar);
+        }
+        throw Exception(JarHint.message(site.name, api));
       }
       if (LocalFiles.isLocalRef(api)) {
         throw Exception(LocalFiles.hasEncName(api)

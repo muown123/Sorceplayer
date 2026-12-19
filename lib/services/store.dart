@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import 'local_files.dart';
+import 'ad_block.dart';
 
 /// 本地存储：订阅列表、直播源列表。
 class Store {
@@ -95,6 +96,37 @@ class Store {
   static Future<void> saveEmbyCurrent(String server) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_embyCurrentKey, server);
+  }
+
+  /// 更新某个服务器的展示信息（图标/锁/统计/上次播放等），
+  /// 返回更新后的完整列表；服务器不存在返回 null。
+  static Future<List<EmbyServer>?> updateEmbyServer(
+      String server, EmbyServer Function(EmbyServer) update) async {
+    final servers = await loadEmbyServers();
+    final i = servers.indexWhere((e) => e.server == server);
+    if (i < 0) return null;
+    servers[i] = update(servers[i]);
+    await saveEmbyServers(servers);
+    return servers;
+  }
+
+  /// 记录某服上次播放时间（资源库卡片右下相对时间）。
+  static Future<void> touchEmbyPlayed(String server) async {
+    await updateEmbyServer(server,
+        (e) => e.copyWith(
+            lastPlayedAtMs: DateTime.now().millisecondsSinceEpoch));
+  }
+
+  /// 缓存某服电影/节目总数（资源库卡片统计）。
+  static Future<void> saveEmbyCounts(
+      String server, int movies, int series) async {
+    await updateEmbyServer(
+        server,
+        (e) => e.copyWith(
+              movieCount: movies,
+              seriesCount: series,
+              countsAtMs: DateTime.now().millisecondsSinceEpoch,
+            ));
   }
 
   /// 直播源：[(名称, 链接)]，链接可为 M3U 或 TXT。
@@ -367,14 +399,25 @@ class Store {
     await prefs.setBool(_pipKey, v);
   }
 
-  // ---- 站点置顶/禁用/改名/备注：键 = 订阅链接|站点key|api，
-  // 值 {pinned, enabled, name(显示名覆盖，空=原名), remark} ----
+  // ---- 广告屏蔽开关（默认开；实际读写走 AdBlock，这里转发）----
+  static Future<bool> loadAdBlockEnabled() => AdBlock.load();
+  static Future<void> saveAdBlockEnabled(bool v) => AdBlock.save(v);
+
+  // ---- 站点置顶/禁用/改名/备注/分组：键 = 订阅链接|站点key|api，
+  // 值 {pinned, enabled, name(显示名覆盖，空=原名), remark, group} ----
   static String sitePrefKey(String subUrl, Site site) =>
       '$subUrl|${site.key}|${site.api}';
 
   static Future<
-      Map<String, ({bool pinned, bool enabled, String name, String remark})>>
-      loadSitePrefs() async {
+      Map<
+          String,
+          ({
+            bool pinned,
+            bool enabled,
+            String name,
+            String remark,
+            String group
+          })>> loadSitePrefs() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_sitePrefsKey);
     if (raw == null) return {};
@@ -386,7 +429,8 @@ class Store {
           pinned: m['pinned'] == true,
           enabled: m['enabled'] != false,
           name: '${m['name'] ?? ''}',
-          remark: '${m['remark'] ?? ''}'
+          remark: '${m['remark'] ?? ''}',
+          group: '${m['group'] ?? ''}'
         ));
       });
     } catch (_) {
@@ -394,13 +438,21 @@ class Store {
     }
   }
 
-  static Future<void> saveSitePref(String key,
-      ({bool pinned, bool enabled, String name, String remark}) pref) async {
+  static Future<void> saveSitePref(
+      String key,
+      ({
+        bool pinned,
+        bool enabled,
+        String name,
+        String remark,
+        String group
+      }) pref) async {
     final all = await loadSitePrefs();
     if (!pref.pinned &&
         pref.enabled &&
         pref.name.isEmpty &&
-        pref.remark.isEmpty) {
+        pref.remark.isEmpty &&
+        pref.group.isEmpty) {
       all.remove(key);
     } else {
       all[key] = pref;
@@ -412,8 +464,29 @@ class Store {
               'pinned': v.pinned,
               'enabled': v.enabled,
               'name': v.name,
-              'remark': v.remark
+              'remark': v.remark,
+              'group': v.group
             }))));
+  }
+
+  // ---- 「隐藏失效」开关按订阅持久化：检测失效源被隐藏后，
+  // 重进订阅仍隐藏；设置→源管理可恢复显示（清失效标记）。----
+  static const _hideFailedKey = 'hide_failed_subs';
+
+  static Future<Set<String>> loadHideFailedSubs() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_hideFailedKey) ?? []).toSet();
+  }
+
+  static Future<void> saveHideFailed(String subUrl, bool hide) async {
+    final prefs = await SharedPreferences.getInstance();
+    final all = (prefs.getStringList(_hideFailedKey) ?? []).toSet();
+    if (hide) {
+      all.add(subUrl);
+    } else {
+      all.remove(subUrl);
+    }
+    await prefs.setStringList(_hideFailedKey, all.toList());
   }
 
   // ---- 无痕模式（开启后不记观看/搜索历史）----
@@ -502,6 +575,20 @@ class Store {
       await saveLiveSources([
         for (final s in lives) s.group == from ? s.copyWith(group: to) : s
       ]);
+    }
+    // 订阅内单源的分组偏好一并同步改名/回未分组。
+    final sitePrefs = await loadSitePrefs();
+    if (sitePrefs.values.any((p) => p.group == from)) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          _sitePrefsKey,
+          jsonEncode(sitePrefs.map((k, v) => MapEntry(k, {
+                'pinned': v.pinned,
+                'enabled': v.enabled,
+                'name': v.name,
+                'remark': v.remark,
+                'group': v.group == from ? to : v.group,
+              }))));
     }
     // 媒体源条目是 JSON 列表，直接改 group 字段（避免与 media_sources 循环依赖）
     for (final kind in ['music', 'comic', 'novel']) {
