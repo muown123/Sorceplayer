@@ -11,8 +11,8 @@ import 'package:path_provider/path_provider.dart';
 import '../models/models.dart';
 import '../services/deep_link.dart';
 import '../services/file_pick.dart';
-import '../services/emby_spider.dart';
 import '../services/source_router.dart';
+import '../services/source_check.dart';
 import '../services/store.dart';
 import '../services/media_sources.dart';
 import '../services/source_detect.dart';
@@ -20,7 +20,8 @@ import '../services/zip_import.dart';
 import '../services/tvbox.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
-import 'emby_add_page.dart';
+import 'emby_page.dart';
+import 'guangya_page.dart';
 import 'group_picker.dart';
 import 'html_page.dart';
 import 'live_page.dart';
@@ -67,6 +68,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _load() async {
+    // Emby 独立分类：先迁移旧订阅里的服务器（搬走不丢），
+    // 点播源列表不再出现 Emby/Jellyfin。
+    await Store.loadEmbyServers();
     final subs = await Store.loadSubscriptions();
     final lives = await Store.loadLiveSources();
     final history = await Store.loadHistory();
@@ -333,7 +337,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 添加源菜单：一个链接入口自动识别全格式分流 + 导入文件
-  /// + Emby/Jellyfin 服务器（需账号密码，单独入口）。
+  /// Emby/Jellyfin 不在这里添加，走底栏独立 Emby 分类。
   Future<void> _showAddMenu() async {
     final v = await showModalBottomSheet<String>(
       context: context,
@@ -373,12 +377,6 @@ class _HomePageState extends State<HomePage> {
               subtitle: const Text('粘贴网页链接在 App 内浏览，可提取视频/图片'),
               onTap: () => Navigator.pop(ctx, 'html'),
             ),
-            ListTile(
-              leading: const Icon(Icons.dns_outlined),
-              title: const Text('添加 Emby / Jellyfin 服务器'),
-              subtitle: const Text('服务器地址 + 账号密码登录'),
-              onTap: () => Navigator.pop(ctx, 'emby'),
-            ),
           ],
         ),
       ),
@@ -390,7 +388,6 @@ class _HomePageState extends State<HomePage> {
     }
     if (v == 'pyfile') await _importFile();
     if (v == 'dbfolder') await _importDbFolder();
-    if (v == 'emby') await _addEmby();
     if (v == 'html') {
       final asked = await _askSource('打开网页 / HTML', '粘贴网页链接');
       if (asked != null && mounted) {
@@ -810,41 +807,6 @@ class _HomePageState extends State<HomePage> {
         : '已识别${detected.label}并保存，引擎待接入');
   }
 
-  /// 添加 Emby/Jellyfin 服务器：独立添加页（主机/路径/端口/HTTPS/
-  /// 备用线路，剪贴板地址自动填），登录成功存 token 到源配置，
-  /// 订阅条目 url 形如 emby://https://host。
-  Future<void> _addEmby() async {
-    final r = await Navigator.push<EmbyAddResult>(
-      context,
-      MaterialPageRoute(builder: (_) => const EmbyAddPage()),
-    );
-    if (r == null || !mounted) return;
-    _toast('正在登录服务器…');
-    try {
-      final serverName = await EmbySpider.login(
-        server: r.server,
-        username: r.username,
-        password: r.password,
-        backups: r.backups,
-      );
-      final name = r.name.isNotEmpty
-          ? r.name
-          : (serverName.isNotEmpty
-              ? serverName
-              : (Uri.tryParse(r.server)?.host ?? r.server));
-      await _saveSub(Subscription(
-        name: name,
-        url: 'emby://${r.server}',
-        remark: r.remark,
-        userNamed: r.name.isNotEmpty,
-      ));
-      await _load();
-      _toast('已添加服务器「$name」');
-    } catch (e) {
-      _toast('添加失败：${EmbySpider.friendlyError(e, r.server)}');
-    }
-  }
-
   /// 保存直播源条目（统一链接入口分流进来，含重复覆盖提示）。
   Future<void> _saveLive(Subscription asked) async {
     var live = await _withAutoName(asked);
@@ -1153,6 +1115,8 @@ class _HomePageState extends State<HomePage> {
           episode: h.episode,
           url: h.url,
           pic: h.pic,
+          sourceName: h.sourceName,
+          historyKind: h.kind,
         ),
       ),
     );
@@ -1715,7 +1679,6 @@ class _HomePageState extends State<HomePage> {
                         ('115 网盘', Icons.storage, Colors.teal),
                         ('天翼云盘', Icons.cloud, Colors.redAccent),
                         ('123 云盘', Icons.storage, Colors.green),
-                        ('光鸭云盘', Icons.wb_sunny, Colors.amber),
                         ('移动云盘', Icons.cloud, Colors.blue),
                         ('百度网盘', Icons.cloud, Colors.indigoAccent),
                         ('阿里云盘', Icons.cloud, Colors.deepPurpleAccent),
@@ -1723,12 +1686,21 @@ class _HomePageState extends State<HomePage> {
                       ])
                         _gridCard(icon, color, name, '登录',
                             () => _soon('$name 登录')),
-                      _gridCard(Icons.add, cs.onSurfaceVariant, '添加服务器',
-                          'Emby/Jellyfin', _addEmby),
+                      _gridCard(Icons.wb_sunny, Colors.amber, '光鸭云盘',
+                          '短信/扫码登录',
+                          () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const GuangyaPage()))),
+                      _gridCard(Icons.dns_rounded, Colors.greenAccent, '资源库',
+                          '独立分类', () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const EmbyPage()))),
                     ]),
                     Padding(
                       padding: const EdgeInsets.only(top: 10),
-                      child: Text('网盘登录还没接入，后续版本加上。',
+                      child: Text('光鸭已接入；其余网盘登录后续版本加上。',
                           style: TextStyle(color: cs.onSurfaceVariant)),
                     ),
                   ],
@@ -1940,14 +1912,11 @@ class _SiteListPage extends StatefulWidget {
   State<_SiteListPage> createState() => _SiteListPageState();
 }
 
-class _CheckResult {
-  final bool ok;
-  final String msg;
-  const _CheckResult(this.ok, this.msg);
-}
+
 
 class _SiteListPageState extends State<_SiteListPage> {
-  final Map<int, _CheckResult> _results = {};
+  final Map<int, SourceCheckResult> _results = {};
+  bool _hideFailed = false;
   Map<String, ({bool pinned, bool enabled, String name, String remark})>
       _prefs = {};
 
@@ -1983,6 +1952,15 @@ class _SiteListPageState extends State<_SiteListPage> {
     super.initState();
     Store.loadSitePrefs().then((v) {
       if (mounted) setState(() => _prefs = v);
+    });
+    SourceChecker.loadAll().then((all) {
+      if (!mounted) return;
+      setState(() {
+        for (var i = 0; i < widget.sites.length; i++) {
+          final r = all[SourceChecker.keyOf(widget.sub.url, widget.sites[i])];
+          if (r != null) _results[i] = r;
+        }
+      });
     });
   }
 
@@ -2027,9 +2005,17 @@ class _SiteListPageState extends State<_SiteListPage> {
   int _done = 0;
   final Set<int> _inFlight = {};
 
-  /// 检测分队列并发：CMS/直连 10 并发、JS spider 3 并发（桥不完全
-  /// 并发安全）、py 串行（单实例）、jar 直接标不支持不耗时。
-  /// 单站 20 秒超时，只测首页第一页。
+  Future<void> _persistResults() async {
+    final all = await SourceChecker.loadAll();
+    for (final e in _results.entries) {
+      all[SourceChecker.keyOf(widget.sub.url, widget.sites[e.key])] = e.value;
+    }
+    await SourceChecker.saveAll(all);
+  }
+
+  /// 批量检测：单站 20 秒、多队列并发、进度可取消，
+  /// 探针模式不弹验证/授权窗，命中标黄。结果持久化，
+  /// 下次进订阅直接看上次状态。
   Future<void> _checkAll() async {
     setState(() {
       _checking = true;
@@ -2039,89 +2025,93 @@ class _SiteListPageState extends State<_SiteListPage> {
       _inFlight.clear();
     });
     final totalSw = Stopwatch()..start();
-    final cmsQ = <int>[], jsQ = <int>[], pyQ = <int>[];
-    for (var i = 0; i < widget.sites.length; i++) {
-      final site = widget.sites[i];
-      if (!_pref(site).enabled) {
-        _results[i] = const _CheckResult(false, '已禁用 · 跳过检测');
-        _done++;
-        continue;
-      }
-      final api = site.api.trim().toLowerCase();
-      if (site.type == 3 && api.startsWith('csp_')) {
-        _results[i] = const _CheckResult(false, '不支持 · jar 爬虫源 iOS 无法运行');
-        _done++;
-      } else if (site.type == 3 && api.endsWith('.py')) {
-        pyQ.add(i);
-      } else if (site.type == 5 ||
-          site.type == 6 ||
-          site.type == 7 ||
-          site.type == 8 ||
-          site.type == 9 ||
-          site.type == 3) {
-        jsQ.add(i);
-      } else {
-        cmsQ.add(i);
-      }
-    }
-    if (mounted) setState(() {});
-
-    Future<void> checkOne(int i) async {
-      final site = widget.sites[i];
-      _inFlight.add(i);
-      if (mounted) setState(() {});
-      final sw = Stopwatch()..start();
-      try {
-        final spider = await spiderForAsync(site);
-        final (cats, vods) = spider != null
-            ? await spider.home().timeout(const Duration(seconds: 20))
-            : await TvBox.home(site).timeout(const Duration(seconds: 20));
-        sw.stop();
-        final ok = cats.isNotEmpty || vods.isNotEmpty;
-        _results[i] = _CheckResult(
-            ok, ok ? '可用 · ${sw.elapsedMilliseconds}ms' : '失效 · 无内容');
-      } catch (e) {
-        sw.stop();
-        var msg = '$e'.replaceAll('Exception: ', '');
-        if (msg.contains('TimeoutException')) msg = '超时（20 秒无响应）';
-        if (msg.length > 60) msg = '${msg.substring(0, 60)}…';
-        _results[i] = _CheckResult(false, '失效 · $msg');
-      }
-      _inFlight.remove(i);
-      _done++;
-      if (mounted) setState(() {});
-    }
-
-    Future<void> runQueue(List<int> q, int workers) async {
-      var next = 0;
-      Future<void> worker() async {
-        while (next < q.length) {
-          if (_cancel || !mounted) return;
-          final i = q[next++];
-          await checkOne(i);
-        }
-      }
-
-      await Future.wait(
-          List.generate(workers.clamp(1, q.isEmpty ? 1 : q.length),
-              (_) => worker()));
-    }
-
-    await Future.wait([
-      runQueue(cmsQ, 10),
-      runQueue(jsQ, 3),
-      runQueue(pyQ, 1),
-    ]);
+    await SourceChecker.checkAll(
+      widget.sites,
+      enabledOf: (i) => _pref(widget.sites[i]).enabled,
+      isCancelled: () => _cancel || !mounted,
+      onProgress: (done, i, r) {
+        _done = done;
+        _results[i] = r;
+        if (mounted) setState(() {});
+      },
+    );
     totalSw.stop();
+    await _persistResults();
     if (!mounted) return;
     setState(() => _checking = false);
-    final okCount = _results.values.where((r) => r.ok).length;
+    final ok = _results.values.where((r) => r.ok).length;
+    final warn = _results.values
+        .where((r) => r.status == SourceCheckStatus.needAction)
+        .length;
     final secs = (totalSw.elapsedMilliseconds / 1000).toStringAsFixed(1);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(_cancel
-            ? '检测已取消：已测 $_done/${widget.sites.length}，可用 $okCount（耗时 $secs 秒）'
-            : '检测完成：可用 $okCount / ${widget.sites.length}（耗时 $secs 秒）')));
+            ? '检测已取消：已测 $_done/${widget.sites.length}，可用 $ok，需处理 $warn（$secs 秒）'
+            : '检测完成：可用 $ok · 需处理 $warn / ${widget.sites.length}（$secs 秒）')));
   }
+
+  Future<void> _checkOne(int i) async {
+    setState(() => _inFlight.add(i));
+    final r = await SourceChecker.checkOne(widget.sites[i],
+        enabled: _pref(widget.sites[i]).enabled);
+    _results[i] = r;
+    _inFlight.remove(i);
+    await _persistResults();
+    if (mounted) setState(() {});
+  }
+
+  /// 一键禁用全部失效源（红标；黄标需验证的不动）。
+  Future<void> _disableFailed() async {
+    final failed = [
+      for (final e in _results.entries)
+        if (e.value.status == SourceCheckStatus.failed &&
+            _pref(widget.sites[e.key]).enabled)
+          e.key
+    ];
+    if (failed.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('禁用失效源'),
+        content: Text('将禁用 ${failed.length} 个检测失效的源'
+            '（需验证的不会禁用）。禁用后仍在列表里，可随时启用。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('禁用')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    for (final i in failed) {
+      final site = widget.sites[i];
+      final cur = _pref(site);
+      final next = (
+        pinned: cur.pinned,
+        enabled: false,
+        name: cur.name,
+        remark: cur.remark
+      );
+      final key = Store.sitePrefKey(widget.sub.url, site);
+      _prefs = {..._prefs, key: next};
+      await Store.saveSitePref(key, next);
+    }
+    if (mounted) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已禁用 ${failed.length} 个失效源')));
+    }
+  }
+
+  List<int> get _visibleOrder => _hideFailed
+      ? _order
+          .where((i) =>
+              _results[i]?.status != SourceCheckStatus.failed)
+          .toList()
+      : _order;
 
   @override
   Widget build(BuildContext context) {
@@ -2155,28 +2145,55 @@ class _SiteListPageState extends State<_SiteListPage> {
                       value: sites.isEmpty ? null : _done / sites.length),
                   const SizedBox(height: 6),
                   Text(_checking
-                      ? '检测中 $_done/${sites.length}…'
-                      : '可用 ${_results.values.where((r) => r.ok).length} · 失效 ${_results.values.where((r) => !r.ok).length} / 共 ${sites.length}'),
+                      ? '检测中 $_done/${sites.length}…（单站最多 20 秒，可取消）'
+                      : '可用 ${_results.values.where((r) => r.ok).length} · '
+                          '需处理 ${_results.values.where((r) => r.status == SourceCheckStatus.needAction).length} · '
+                          '失效 ${_results.values.where((r) => r.status == SourceCheckStatus.failed).length} / 共 ${sites.length}'),
+                  if (!_checking && _results.isNotEmpty)
+                    Wrap(spacing: 8, children: [
+                      FilterChip(
+                        label: const Text('隐藏失效'),
+                        selected: _hideFailed,
+                        onSelected: (v) =>
+                            setState(() => _hideFailed = v),
+                      ),
+                      ActionChip(
+                        label: const Text('一键禁用失效源'),
+                        onPressed: _disableFailed,
+                      ),
+                    ]),
                 ],
               ),
             ),
           Expanded(
             child: ListView.builder(
-              itemCount: sites.length,
+              itemCount: _visibleOrder.length,
               itemBuilder: (ctx, pos) {
-                final i = _order[pos];
+                final i = _visibleOrder[pos];
                 final site = sites[i];
                 final pref = _pref(site);
                 final r = _results[i];
                 return ListTile(
                   leading: Icon(
                     r != null
-                        ? (r.ok ? Icons.check_circle : Icons.cancel)
+                        ? switch (r.status) {
+                            SourceCheckStatus.ok => Icons.check_circle,
+                            SourceCheckStatus.needAction =>
+                              Icons.warning_amber_rounded,
+                            SourceCheckStatus.failed => Icons.cancel,
+                            SourceCheckStatus.skipped =>
+                              Icons.remove_circle_outline,
+                          }
                         : (pref.pinned
                             ? Icons.push_pin
                             : Icons.movie_outlined),
                     color: r != null
-                        ? (r.ok ? Colors.green : Colors.red)
+                        ? switch (r.status) {
+                            SourceCheckStatus.ok => Colors.green,
+                            SourceCheckStatus.needAction => Colors.orange,
+                            SourceCheckStatus.failed => Colors.red,
+                            SourceCheckStatus.skipped => Colors.grey,
+                          }
                         : (pref.enabled ? null : Colors.grey),
                   ),
                   title: Text(pref.name.isEmpty ? site.name : pref.name),
@@ -2190,15 +2207,18 @@ class _SiteListPageState extends State<_SiteListPage> {
                                       ? _spiderLabel(site)
                                       : 'CMS 源'))),
                       pref.remark)),
-                  trailing: _checking && r == null && _inFlight.contains(i)
+                  trailing: _inFlight.contains(i) || (_checking && r == null)
                       ? const SizedBox(
                           width: 20,
                           height: 20,
                           child: CircularProgressIndicator(strokeWidth: 2))
                       : PopupMenuButton<String>(
                           icon: const Icon(Icons.more_vert),
-                          onSelected: (v) => _togglePref(site, v),
+                          onSelected: (v) =>
+                              v == 'recheck' ? _checkOne(i) : _togglePref(site, v),
                           itemBuilder: (_) => [
+                            const PopupMenuItem(
+                                value: 'recheck', child: Text('重新检测')),
                             const PopupMenuItem(
                                 value: 'rename', child: Text('改名 / 备注')),
                             PopupMenuItem(

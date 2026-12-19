@@ -5,6 +5,7 @@ import '../models/models.dart';
 import '../services/favorites.dart';
 import '../services/angellive_spider.dart';
 import '../services/live.dart';
+import '../services/store.dart';
 import 'player_page.dart';
 
 /// 直播页：M3U/TXT 频道按分组展示，点击播放，爱心/长按收藏频道。
@@ -113,13 +114,27 @@ class _LivePageState extends State<LivePage> {
                               subtitle: ch.urls.length > 1
                                   ? Text('${ch.urls.length} 条线路')
                                   : null,
-                              onTap: () => Navigator.push(
+                              onTap: () async {
+                                // 直播不记续播进度，但记浏览记录
+                                // （类型·源名·时间，仿截图）。
+                                await Store.upsertHistory(WatchHistory(
+                                  title: ch.name,
+                                  url: ch.url,
+                                  updatedAtMs:
+                                      DateTime.now().millisecondsSinceEpoch,
+                                  kind: 'live',
+                                  sourceName: widget.source.name,
+                                ));
+                                if (!context.mounted) return;
+                                Navigator.push(
                                 context,
                                 MaterialPageRoute(
                                   builder: (_) => PlayerPage(
                                     title: ch.name,
                                     url: ch.url,
                                     record: false,
+                                    sourceName: widget.source.name,
+                                    historyKind: 'live',
                                     // 同名多线路：播放页右上切线路
                                     lines: [
                                       for (var i = 0; i < ch.urls.length; i++)
@@ -137,7 +152,8 @@ class _LivePageState extends State<LivePage> {
                                     },
                                   ),
                                 ),
-                              ),
+                                );
+                              },
                             ),
                         ],
                       ),

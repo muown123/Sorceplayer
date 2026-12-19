@@ -52,6 +52,14 @@ class _DetailPageState extends State<DetailPage> {
 
   /// 媒体信息展开后才探测（Emby 查 MediaSources，普通源解析
   /// 第一集看 HLS variant/链接），不打开不花流量。
+  // 截图式详情：当前线路 / 选集顺序 / 查找 / 简介展开 / 智能推荐排序
+  int _lineIndex = 0;
+  bool _epAscending = true;
+  bool _smartLines = true;
+  bool _overviewExpanded = false;
+  String _epQuery = '';
+  final _epSearch = TextEditingController();
+
   bool _mediaLoading = false;
   List<({String title, List<(String, String)> rows})>? _mediaSections;
   String? _mediaNote;
@@ -64,6 +72,12 @@ class _DetailPageState extends State<DetailPage> {
         remarks: (_detail ?? widget.vod).remarks,
         addedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
+
+  @override
+  void dispose() {
+    _epSearch.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -940,6 +954,7 @@ class _DetailPageState extends State<DetailPage> {
           url: r.url,
           pic: widget.vod.pic,
           headers: r.headers,
+          sourceName: widget.site.name,
           // 播放上下文：选集抽屉/下一集/切线路靠它
           lines: lines,
           lineIndex: lineIdx,
@@ -950,12 +965,62 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
+  /// 线路智能推荐评分：4K/蓝光/原画/推荐靠前，备用/低清靠后，
+  /// 集数多的略加分（更新全）。只排序展示，不改原始线路下标。
+  int _lineScore(String name, int epCount) {
+    var score = epCount;
+    final n = name.toLowerCase();
+    if (n.contains('4k')) score += 400;
+    if (n.contains('蓝光') || n.contains('bluray')) score += 300;
+    if (n.contains('原画') || n.contains('uhd')) score += 250;
+    if (n.contains('推荐')) score += 200;
+    if (n.contains('高清') || n.contains('hd')) score += 100;
+    if (n.contains('备用') || n.contains('低清') || n.contains('标清')) {
+      score -= 300;
+    }
+    return score;
+  }
+
+  List<int> _orderedLineIndexes(Vod vod) {
+    final idx = [for (var i = 0; i < vod.episodes.length; i++) i];
+    if (_smartLines) {
+      idx.sort((a, b) => _lineScore(
+              vod.episodes[b].$1, vod.episodes[b].$2.length)
+          .compareTo(
+              _lineScore(vod.episodes[a].$1, vod.episodes[a].$2.length)));
+    }
+    return idx;
+  }
+
+  static String _fmtPos(int sec) {
+    if (sec <= 0) return '';
+    final m = sec ~/ 60;
+    final r = sec % 60;
+    return '$m:${r.toString().padLeft(2, '0')}';
+  }
+
+  /// 继续播放目标：历史集名匹配优先，其次追剧进度，其次第一集。
+  (int, int) _continueTarget(Vod vod) {
+    if (vod.episodes.isEmpty) return (0, 0);
+    final line = _lineIndex.clamp(0, vod.episodes.length - 1);
+    final eps = vod.episodes[line].$2;
+    final h = _historyHit;
+    if (h != null && h.episode.isNotEmpty) {
+      final i = eps.indexWhere((e) => e.$1 == h.episode);
+      if (i >= 0) return (line, i);
+    }
+    if (_watchedEp > 0 && _watchedEp <= eps.length) {
+      return (line, _watchedEp - 1);
+    }
+    return (line, 0);
+  }
+
   @override
   Widget build(BuildContext context) {
     final vod = _detail ?? widget.vod;
     return Scaffold(
       appBar: AppBar(
-        title: Text(vod.name),
+        title: const SizedBox.shrink(),
         actions: [
           IconButton(
             tooltip: _tmdb == null ? 'TMDB 匹配' : 'TMDB 重新匹配',
@@ -970,8 +1035,11 @@ class _DetailPageState extends State<DetailPage> {
           ),
           IconButton(
             tooltip: _watch ? '移出待看' : '加入待看',
-            icon: Icon(_watch ? Icons.bookmark : Icons.bookmark_border,
-                color: _watch ? Colors.tealAccent : null),
+            icon: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(_watch ? Icons.bookmark : Icons.bookmark_border,
+                  size: 20, color: _watch ? Colors.tealAccent : null),
+              const Text('待看', style: TextStyle(fontSize: 9, height: 1.1)),
+            ]),
             onPressed: () async {
               final now = await Store.toggleWatchlist(_favorite);
               if (!mounted) return;
@@ -982,8 +1050,11 @@ class _DetailPageState extends State<DetailPage> {
           ),
           IconButton(
             tooltip: _fav ? '取消收藏' : '收藏/追剧',
-            icon: Icon(_fav ? Icons.star : Icons.star_border,
-                color: _fav ? Colors.amber : null),
+            icon: Column(mainAxisSize: MainAxisSize.min, children: [
+              Icon(_fav ? Icons.star : Icons.star_border,
+                  size: 20, color: _fav ? Colors.amber : null),
+              const Text('收藏', style: TextStyle(fontSize: 9, height: 1.1)),
+            ]),
             onPressed: () async {
               final now = await Store.toggleFavorite(_favorite);
               if (!mounted) return;
@@ -1044,57 +1115,190 @@ class _DetailPageState extends State<DetailPage> {
                     for (final b in tmdb.backdrops)
                       if (!vod.backdrops.contains(b)) b,
                 ];
+                final cs = Theme.of(context).colorScheme;
+                final lineOrder = _orderedLineIndexes(vod);
+                final curLine = vod.episodes.isEmpty
+                    ? 0
+                    : _lineIndex.clamp(0, vod.episodes.length - 1);
+                final totalEps = vod.episodes.fold(
+                    0, (m, l) => l.$2.length > m ? l.$2.length : m);
+                final (contLine, contEp) = _continueTarget(vod);
+                final contPos = _historyHit?.positionSec ?? 0;
+                final metaLine = [
+                  if ((vod.year ?? '').isNotEmpty) vod.year!,
+                  if ((vod.area ?? '').isNotEmpty) vod.area!,
+                  if (vod.remarks.isNotEmpty) vod.remarks,
+                  if (tmdb != null && tmdb.rating > 0)
+                    '★ ${tmdb.rating.toStringAsFixed(1)}',
+                ].join(' · ');
                 final header = <Widget>[
                 if (_error != null)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 12),
                     child: Text(_error!,
-                        style: TextStyle(
-                            color: Theme.of(context).colorScheme.error)),
+                        style: TextStyle(color: cs.error)),
                   ),
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (posterUrl.isNotEmpty)
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: CoverImage(
-                            url: posterUrl,
-                            headers: posterHeaders,
-                            width: wide ? 160 : 110,
-                            height: wide ? 224 : 154,
-                            fit: BoxFit.cover,
-                            cacheWidth: 330,
-                            placeholder: SizedBox(
-                                width: wide ? 160 : 110,
-                                height: wide ? 224 : 154)),
-                      ),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(14),
+                      child: posterUrl.isEmpty
+                          ? Container(
+                              width: wide ? 160 : 118,
+                              height: wide ? 224 : 165,
+                              color: cs.surfaceContainerHighest,
+                              child: const Icon(Icons.movie_outlined,
+                                  size: 40),
+                            )
+                          : CoverImage(
+                              url: posterUrl,
+                              headers: posterHeaders,
+                              width: wide ? 160 : 118,
+                              height: wide ? 224 : 165,
+                              fit: BoxFit.cover,
+                              cacheWidth: 360,
+                              placeholder: SizedBox(
+                                  width: wide ? 160 : 118,
+                                  height: wide ? 224 : 165)),
+                    ),
                     const SizedBox(width: 16),
                     Expanded(
-                      child: Text(
-                        [
-                          if (tmdb != null && tmdb.rating > 0)
-                            'TMDB 评分：★ ${tmdb.rating.toStringAsFixed(1)}'
-                                '${tmdb.voteCount > 0 ? '（${tmdb.voteCount} 票）' : ''}',
-                          if (tmdb != null && tmdb.genres.isNotEmpty)
-                            '类型：${tmdb.genres.join(' / ')}',
-                          if (tmdb != null && tmdb.releaseDate.isNotEmpty)
-                            '上映日期：${tmdb.releaseDate}'
-                          else if (vod.year != null)
-                            '年份：${vod.year}',
-                          if (vod.area != null) '地区：${vod.area}',
-                          if (vod.director != null) '导演：${vod.director}',
-                          if (vod.actor != null) '演员：${vod.actor}',
-                        ].join('\n'),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(vod.name,
+                              style: const TextStyle(
+                                  fontSize: 25, fontWeight: FontWeight.w800)),
+                          const SizedBox(height: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: cs.primaryContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(widget.site.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onPrimaryContainer)),
+                          ),
+                          if (metaLine.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Text(metaLine,
+                                style: TextStyle(
+                                    fontSize: 14,
+                                    color: cs.onSurfaceVariant)),
+                          ],
+                          if (vod.episodes.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                                '${vod.episodes.length} 条线路 · $totalEps 个选集',
+                                style: TextStyle(
+                                    fontSize: 14,
+                                    color: cs.onSurfaceVariant)),
+                          ],
+                          if (tmdb != null && tmdb.genres.isNotEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(tmdb.genres.join(' / '),
+                                style: TextStyle(
+                                    fontSize: 13,
+                                    color: cs.onSurfaceVariant)),
+                          ],
+                        ],
                       ),
                     ),
                   ],
                 ),
-                if (overview.isNotEmpty) ...[
-                  const SizedBox(height: 16),
-                  Text(overview),
+                const SizedBox(height: 18),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: vod.episodes.isEmpty
+                            ? null
+                            : () => _play(contLine, contEp),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(vertical: 15),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(28)),
+                          textStyle: const TextStyle(
+                              fontSize: 16, fontWeight: FontWeight.w700),
+                        ),
+                        icon: const Icon(Icons.play_arrow),
+                        label: Text(contPos > 0
+                            ? '继续播放 · ${_fmtPos(contPos)}'
+                            : (vod.episodes.isEmpty
+                                ? '暂无选集'
+                                : '播放 ${vod.episodes[contLine].$2[contEp].$1}')),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        final now = await Store.toggleFavorite(_favorite);
+                        if (!mounted) return;
+                        setState(() => _fav = now);
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                                content:
+                                    Text(now ? '已收藏' : '已取消收藏')));
+                      },
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 20, vertical: 15),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(28)),
+                      ),
+                      icon: Icon(_fav
+                          ? Icons.favorite
+                          : Icons.favorite_border),
+                      label: const Text('收藏'),
+                    ),
+                  ],
+                ),
+                if (overview.isNotEmpty ||
+                    (vod.director ?? '').isNotEmpty ||
+                    (vod.actor ?? '').isNotEmpty) ...[
+                  const SizedBox(height: 22),
+                  const Text('剧情简介',
+                      style:
+                          TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 8),
+                  if ((vod.director ?? '').isNotEmpty)
+                    Text('导演：${vod.director}',
+                        style: TextStyle(color: cs.onSurfaceVariant)),
+                  if ((vod.actor ?? '').isNotEmpty)
+                    Text('主演：${vod.actor}',
+                        style: TextStyle(color: cs.onSurfaceVariant)),
+                  if (overview.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(overview,
+                        maxLines: _overviewExpanded ? null : 3,
+                        overflow: _overviewExpanded
+                            ? TextOverflow.visible
+                            : TextOverflow.ellipsis,
+                        style: TextStyle(
+                            height: 1.45, color: cs.onSurfaceVariant)),
+                    if (overview.length > 90)
+                      TextButton(
+                        onPressed: () => setState(
+                            () => _overviewExpanded = !_overviewExpanded),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Text(_overviewExpanded ? '收起简介' : '展开简介'),
+                          Icon(
+                              _overviewExpanded
+                                  ? Icons.keyboard_arrow_up
+                                  : Icons.keyboard_arrow_down,
+                              size: 18),
+                        ]),
+                      ),
+                  ],
                 ],
-                const SizedBox(height: 16),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -1242,35 +1446,210 @@ class _DetailPageState extends State<DetailPage> {
                     ],
                   ],
                 ),
-                const SizedBox(height: 12),
-                for (var li = 0; li < vod.episodes.length; li++) ...[
-                  Text(vod.episodes[li].$1,
-                      style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
+                const SizedBox(height: 16),
+                if (vod.episodes.isNotEmpty) ...[
+                  Row(
                     children: [
-                      for (var ei = 0; ei < vod.episodes[li].$2.length; ei++)
-                        OutlinedButton(
-                          onPressed: () => _play(li, ei),
-                          style: (_watchedAll || ei < _watchedEp)
-                              ? OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.tealAccent)
-                              : null,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (_watchedAll || ei < _watchedEp) ...[
-                                const Icon(Icons.check, size: 14),
-                                const SizedBox(width: 2),
-                              ],
-                              Text(vod.episodes[li].$2[ei].$1),
-                            ],
-                          ),
-                        ),
+                      const Expanded(
+                        child: Text('选择播放线路',
+                            style: TextStyle(
+                                fontSize: 20, fontWeight: FontWeight.w700)),
+                      ),
+                      TextButton.icon(
+                        onPressed: () =>
+                            setState(() => _smartLines = !_smartLines),
+                        icon: const Icon(Icons.swap_vert, size: 18),
+                        label: Text(_smartLines ? '智能推荐' : '原始顺序'),
+                      ),
                     ],
                   ),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 48,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: lineOrder.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 10),
+                      itemBuilder: (ctx, i) {
+                        final li = lineOrder[i];
+                        final selected = li == curLine;
+                        var label = vod.episodes[li].$1;
+                        if (_smartLines &&
+                            i == 0 &&
+                            vod.episodes.length > 1 &&
+                            !label.contains('推荐')) {
+                          label = '$label【推荐】';
+                        }
+                        return Material(
+                          color: selected
+                              ? cs.primaryContainer
+                              : cs.surfaceContainerHighest
+                                  .withValues(alpha: 0.7),
+                          borderRadius: BorderRadius.circular(24),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(24),
+                            onTap: () => setState(() => _lineIndex = li),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 20, vertical: 13),
+                              child: Text(label,
+                                  style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: selected
+                                          ? FontWeight.w700
+                                          : FontWeight.w500,
+                                      color: selected
+                                          ? cs.onPrimaryContainer
+                                          : cs.onSurface)),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text('选集',
+                            style: TextStyle(
+                                fontSize: 20, fontWeight: FontWeight.w700)),
+                      ),
+                      Material(
+                        color:
+                            cs.surfaceContainerHighest.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(20),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(20),
+                          onTap: () =>
+                              setState(() => _epAscending = !_epAscending),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 8),
+                            child: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Text(_epAscending ? '正序' : '倒序'),
+                              Icon(
+                                  _epAscending
+                                      ? Icons.arrow_upward
+                                      : Icons.arrow_downward,
+                                  size: 16),
+                            ]),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _epSearch,
+                    decoration: InputDecoration(
+                      hintText: '查找选集',
+                      prefixIcon: const Icon(Icons.search),
+                      filled: true,
+                      fillColor:
+                          cs.surfaceContainerHighest.withValues(alpha: 0.55),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(16),
+                        borderSide: BorderSide.none,
+                      ),
+                      suffixIcon: _epQuery.isEmpty
+                          ? null
+                          : IconButton(
+                              icon: const Icon(Icons.clear),
+                              onPressed: () {
+                                _epSearch.clear();
+                                setState(() => _epQuery = '');
+                              },
+                            ),
+                    ),
+                    onChanged: (v) => setState(() => _epQuery = v.trim()),
+                  ),
+                  const SizedBox(height: 12),
+                  Builder(builder: (ctx) {
+                    final eps = vod.episodes[curLine].$2;
+                    var indexes = [for (var i = 0; i < eps.length; i++) i];
+                    if (!_epAscending) indexes = indexes.reversed.toList();
+                    if (_epQuery.isNotEmpty) {
+                      indexes = indexes
+                          .where((i) =>
+                              eps[i].$1.contains(_epQuery) ||
+                              '${i + 1}' == _epQuery)
+                          .toList();
+                    }
+                    if (indexes.isEmpty) {
+                      return const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Text('没有找到这一集'),
+                      );
+                    }
+                    return GridView.builder(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      gridDelegate:
+                          SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: wide ? 6 : 4,
+                        mainAxisSpacing: 10,
+                        crossAxisSpacing: 10,
+                        childAspectRatio: 1.55,
+                      ),
+                      itemCount: indexes.length,
+                      itemBuilder: (ctx, k) {
+                        final ei = indexes[k];
+                        final watched = _watchedAll || ei < _watchedEp;
+                        final isCurrent = curLine == contLine &&
+                            ei == contEp &&
+                            contPos > 0;
+                        return Material(
+                          color: isCurrent
+                              ? cs.primaryContainer
+                              : cs.surfaceContainerHighest
+                                  .withValues(alpha: 0.7),
+                          borderRadius: BorderRadius.circular(14),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () => _play(curLine, ei),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (watched && !isCurrent) ...[
+                                      const Icon(Icons.check,
+                                          size: 14, color: Colors.tealAccent),
+                                      const SizedBox(width: 2),
+                                    ],
+                                    Flexible(
+                                      child: Text(eps[ei].$1,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              fontSize: 15,
+                                              fontWeight: isCurrent
+                                                  ? FontWeight.w700
+                                                  : FontWeight.w500)),
+                                    ),
+                                  ],
+                                ),
+                                if (isCurrent)
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.play_arrow, size: 14),
+                                      Text(_fmtPos(contPos),
+                                          style:
+                                              const TextStyle(fontSize: 12)),
+                                    ],
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    );
+                  }),
                   const SizedBox(height: 20),
                 ],
                 if (vod.episodes.isEmpty && allBackdrops.isEmpty)
