@@ -7,6 +7,8 @@ import '../models/models.dart';
 /// 本地存储：订阅列表、直播源列表。
 class Store {
   static const _subsKey = 'subscriptions';
+  static const _embyServersKey = 'emby_servers';
+  static const _embyCurrentKey = 'emby_current_server';
   static const _livesKey = 'live_sources';
   static const _historyKey = 'watch_history';
   static const _historyCap = 100;
@@ -23,6 +25,69 @@ class Store {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(
         _subsKey, subs.map((s) => jsonEncode(s.toJson())).toList());
+  }
+
+  /// Emby/Jellyfin 服务器列表（独立分类）。
+  /// 迁移：旧版服务器存在点播源订阅里（url=emby://https://host），
+  /// 首次读取时搬到独立列表并从订阅移除，名称/备注保留，
+  /// 账号/token 在 SourceConfigs 里以 server 为键，不受影响。
+  static Future<List<EmbyServer>> loadEmbyServers() async {
+    final prefs = await SharedPreferences.getInstance();
+    final servers = <EmbyServer>[];
+    for (final raw in prefs.getStringList(_embyServersKey) ?? []) {
+      try {
+        final sv = EmbyServer.fromJson(
+            jsonDecode(raw) as Map<String, dynamic>);
+        if (sv.server.isNotEmpty &&
+            !servers.any((e) => e.server == sv.server)) {
+          servers.add(sv);
+        }
+      } catch (_) {}
+    }
+    final subs = await loadSubscriptions();
+    final legacy = subs
+        .where((e) =>
+            e.url.startsWith('emby://') || e.url.startsWith('jellyfin://'))
+        .toList();
+    if (legacy.isNotEmpty) {
+      for (final e in legacy) {
+        final server = e.url
+            .replaceFirst(RegExp(r'^(emby|jellyfin)://'), '')
+            .replaceAll(RegExp(r'/+$'), '');
+        if (server.isEmpty || servers.any((x) => x.server == server)) {
+          continue;
+        }
+        servers.add(EmbyServer(
+            name: e.name.isEmpty
+                ? (Uri.tryParse(server)?.host ?? server)
+                : e.name,
+            server: server,
+            remark: e.remark));
+      }
+      await saveEmbyServers(servers);
+      await saveSubscriptions(subs
+          .where((e) =>
+              !e.url.startsWith('emby://') &&
+              !e.url.startsWith('jellyfin://'))
+          .toList());
+    }
+    return servers;
+  }
+
+  static Future<void> saveEmbyServers(List<EmbyServer> servers) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+        _embyServersKey, servers.map((e) => jsonEncode(e.toJson())).toList());
+  }
+
+  static Future<String> loadEmbyCurrent() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_embyCurrentKey) ?? '';
+  }
+
+  static Future<void> saveEmbyCurrent(String server) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_embyCurrentKey, server);
   }
 
   /// 直播源：[(名称, 链接)]，链接可为 M3U 或 TXT。
