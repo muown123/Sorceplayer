@@ -1069,7 +1069,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                   : () async {
                       final now = await Favorites.toggleMedia(
                           Favorites.musicEntry(plugin, t));
-                      _favs = (await favsF)
+                      _favs = (await _loadMediaFavs())
                           .where((e) => e['kind'] == 'music')
                           .toList();
                       if (mounted) {
