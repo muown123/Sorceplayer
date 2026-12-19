@@ -241,3 +241,43 @@ class GlassCapsule extends StatelessWidget {
     );
   }
 }
+
+/// 固定毛玻璃顶栏：压在沉浸头图/滚动内容之上，滚动时不随内容滚走。
+/// 调用方用 Positioned(top:0,left:0,right:0) 固定；内部按
+/// MediaQuery 顶部安全区留白（已被外层 SafeArea 消费时为 0，
+/// 只留 4 的紧凑间距，让按钮尽量居上）。
+class StickyGlassTopBar extends StatelessWidget {
+  final Widget child;
+
+  /// 是否再加状态栏安全区。tab 页外层已让出状态栏高度，
+  /// 再加会把顶栏推到头图中段（截图问题），故 tab 页传 false，
+  /// 只留 4 的小间距紧贴状态栏下方；push 的详情页传 true。
+  final bool includeTopInset;
+  const StickyGlassTopBar(
+      {super.key, required this.child, this.includeTopInset = true});
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final topInset =
+        includeTopInset ? MediaQuery.paddingOf(context).top : 0.0;
+    return ClipRect(
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+        child: Container(
+          padding: EdgeInsets.fromLTRB(16, topInset + 4, 16, 8),
+          decoration: BoxDecoration(
+            color: cs.surface.withValues(
+                alpha: cs.brightness == Brightness.dark ? 0.42 : 0.45),
+            border: Border(
+              bottom: BorderSide(
+                  color: cs.outlineVariant.withValues(alpha: 0.35),
+                  width: 0.6),
+            ),
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+}
