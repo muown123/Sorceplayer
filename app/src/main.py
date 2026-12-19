@@ -45,8 +45,8 @@ try:
     _log("[stage] main.py start, python=" + sys.version.split()[0])
     import _socket  # noqa: F401
     _log("[stage] _socket ok")
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    _log("[stage] http.server ok")
+    import socket
+    _log("[stage] socket ok")
 except BaseException:
     _log("[fatal] import failed:\n" + traceback.format_exc())
     raise
@@ -180,43 +180,86 @@ def _merge_home():
     return home
 
 
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *a):
-        pass
-
-    def _send(self, obj, status=200):
-        body = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def do_GET(self):
-        if self.path == "/health":
-            self._send({"ok": True, "loaded": _spider is not None})
-        else:
-            self._send({"error": "not found"}, 404)
-
-    def do_POST(self):
+def _handle_conn(conn):
+    try:
+        conn.settimeout(120)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(65536)
+            if not chunk:
+                return
+            buf += chunk
+            if len(buf) > 1048576:
+                return
+        head, _, body = buf.partition(b"\r\n\r\n")
+        lines = head.decode("iso-8859-1").split("\r\n")
+        method, path = (lines[0].split(" ") + ["", ""])[:2]
+        length = 0
+        for line in lines[1:]:
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip() or 0)
+        while len(body) < length:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body += chunk
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length) or b"{}")
-            route = ROUTES.get(self.path)
-            if route is None:
-                return self._send({"error": "not found"}, 404)
-            self._send(route(body))
+            if method == "GET" and path == "/health":
+                obj, status = {"ok": True, "loaded": _spider is not None}, 200
+            elif method == "POST" and path in ROUTES:
+                obj, status = ROUTES[path](json.loads(body or b"{}")), 200
+            else:
+                obj, status = {"error": "not found"}, 404
         except Exception as e:
-            traceback.print_exc()
-            self._send({"error": f"{type(e).__name__}: {e}"}, 500)
+            _log("[error] " + path + ":\n" + traceback.format_exc())
+            obj, status = {"error": f"{type(e).__name__}: {e}"}, 500
+        payload = json.dumps(obj, ensure_ascii=False).encode()
+        conn.sendall(
+            f"HTTP/1.1 {status} OK\r\nContent-Type: application/json; charset=utf-8\r\n"
+            f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode()
+            + payload)
+    except Exception:
+        _log("[error] conn:\n" + traceback.format_exc())
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _serve_once():
+    # 裸 socket 而不用 http.server.ThreadingHTTPServer：后者构造时
+    # server_bind 里调 socket.getfqdn() 做反向解析，iOS 上这一步
+    # 无日志地让程序结束（Build #32 现场：日志停在 main() 后、
+    # 无 listening、无 fatal、run() 正常返回）。裸 socket 每步打日志。
+    _log("[stage] creating socket")
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _log(f"[stage] binding {HOST}:{PORT}")
+    srv.bind((HOST, PORT))
+    srv.listen(16)
+    _log(f"[stage] listening {HOST}:{PORT}")
+    print(f"[sorce-py] listening {HOST}:{PORT}", flush=True)
+    while True:
+        conn, _addr = srv.accept()
+        threading.Thread(target=_handle_conn, args=(conn,),
+                         daemon=True).start()
 
 
 def main():
     _log("[stage] main() cwd=" + os.getcwd())
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    _log(f"[stage] listening {HOST}:{PORT}")
-    print(f"[sorce-py] listening {HOST}:{PORT}", flush=True)
-    server.serve_forever()
+    # 永不返回：serious_python 的 run() 以 main 结束为程序退出，
+    # bind 失败（端口被旧实例占）/accept 异常都记日志后重试，
+    # 而不是让整个 Python 程序退出、Dart 侧只看到「已退出」。
+    import time
+    while True:
+        try:
+            _serve_once()
+            _log("[stage] serve loop returned, restarting")
+        except BaseException:
+            _log("[fatal] serve failed, retry in 1s:\n"
+                 + traceback.format_exc())
+        time.sleep(1)
 
 
 if __name__ == "__main__":
