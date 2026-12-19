@@ -2,6 +2,7 @@ import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
 
 import 'screens/shell_page.dart';
+import 'services/ad_block.dart';
 import 'services/app_settings.dart';
 import 'services/deep_link.dart';
 import 'services/local_files.dart';
@@ -16,6 +17,7 @@ Future<void> main() async {
   PaintingBinding.instance.imageCache.maximumSize = 400;
   await LocalFiles.init();
   await AppSettings.load();
+  await AdBlock.load(); // 广告屏蔽开关（默认开）
   runApp(const SorceApp());
   // sorce:// 专用链接：冷启动链接等首帧 Navigator 就绪再处理
   WidgetsBinding.instance.addPostFrameCallback((_) => DeepLink.init());
