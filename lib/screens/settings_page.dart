@@ -12,13 +12,16 @@ import '../services/store.dart';
 import 'backup_page.dart';
 import 'discover_edit_page.dart';
 import 'data_resources_page.dart';
+import 'icon_library_page.dart';
 import 'deep_link_page.dart';
 import 'player_controls_page.dart';
+import 'player_gestures_page.dart';
 import 'player_interface_page.dart';
 import 'source_manage_page.dart';
 import '../services/player_controls.dart';
 
-/// 设置页：主题、默认倍速、缓存清理、检测版本。
+/// 设置页：只放大类入口——主题、首页（收起，点击展开）、播放器设置（点进去）、
+/// 数据与资源、缓存与数据、关于。默认倍速等播放相关项都在播放器设置里。
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
 
@@ -27,39 +30,16 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  static const List<double> _speeds = [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 6.0, 8.0];
-  double _speed = 1.0;
-  int _skipIntro = 0;
-  int _skipOutro = 0;
-  bool _pipEnabled = true;
-  bool _adBlockEnabled = true;
   bool _homeContinueWatching = true;
   bool _homeFavorites = true;
   bool _homeWatchlist = true;
+  bool _mediaContinue = true;
+  bool _mediaFavorites = true;
   bool _checking = false;
-  bool _autoLandscape = true;
 
   @override
   void initState() {
     super.initState();
-    Store.loadDefaultSpeed().then((s) {
-      if (mounted) setState(() => _speed = s);
-    });
-    Store.loadSkipIntro().then((v) {
-      if (mounted) setState(() => _skipIntro = v);
-    });
-    Store.loadSkipOutro().then((v) {
-      if (mounted) setState(() => _skipOutro = v);
-    });
-    Store.loadPipEnabled().then((v) {
-      if (mounted) setState(() => _pipEnabled = v);
-    });
-    Store.loadAdBlockEnabled().then((v) {
-      if (mounted) setState(() => _adBlockEnabled = v);
-    });
-    PlayerControls.load().then((c) {
-      if (mounted) setState(() => _autoLandscape = c.autoLandscape);
-    });
     DiscoverLayout.loadHomeToggles().then((t) {
       if (mounted) {
         setState(() {
@@ -69,10 +49,15 @@ class _SettingsPageState extends State<SettingsPage> {
         });
       }
     });
+    DiscoverLayout.loadMediaHomeToggles().then((t) {
+      if (mounted) {
+        setState(() {
+          _mediaContinue = t.continueReading;
+          _mediaFavorites = t.favorites;
+        });
+      }
+    });
   }
-
-  String _speedLabel(double s) =>
-      s == s.truncateToDouble() ? '${s.toInt()}x' : '${s}x';
 
   void _toast(String msg) {
     if (!mounted) return;
@@ -256,29 +241,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _toast(done);
   }
 
-  Widget _skipRow(String label, int value, ValueChanged<int> onChanged) {
-    return Row(
-      children: [
-        Expanded(child: Text(label)),
-        IconButton(
-          icon: const Icon(Icons.remove_circle_outline),
-          onPressed: value <= 0
-              ? null
-              : () => onChanged((value - 5).clamp(0, 600)),
-        ),
-        SizedBox(
-          width: 64,
-          child: Text(value == 0 ? '关闭' : '$value 秒',
-              textAlign: TextAlign.center),
-        ),
-        IconButton(
-          icon: const Icon(Icons.add_circle_outline),
-          onPressed: () => onChanged((value + 5).clamp(0, 600)),
-        ),
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -301,10 +263,13 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           ),
           const SizedBox(height: 24),
-          Text('首页', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
           Card(
-            child: Column(
+            child: ExpansionTile(
+              leading: const Icon(Icons.home_outlined),
+              title: const Text('首页设置'),
+              subtitle: const Text('继续观看 / 收藏 / 待看 / 自定义首页，点击展开'),
+              shape: const Border(),
+              collapsedShape: const Border(),
               children: [
                 SwitchListTile(
                   secondary: const Icon(Icons.play_circle_outline),
@@ -340,6 +305,29 @@ class _SettingsPageState extends State<SettingsPage> {
                   },
                 ),
                 const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.menu_book_outlined),
+                  title: const Text('漫画/小说/音乐显示继续阅读'),
+                  subtitle: const Text('源首页顶部小一行展示；关掉整栏不显示，进度不删'),
+                  value: _mediaContinue,
+                  onChanged: (v) async {
+                    setState(() => _mediaContinue = v);
+                    await DiscoverLayout.saveMediaHomeToggle(
+                        continueReading: v);
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.favorite_border),
+                  title: const Text('漫画/小说/音乐显示收藏'),
+                  subtitle: const Text('源首页顶部小一行展示；关掉整栏不显示，收藏不删'),
+                  value: _mediaFavorites,
+                  onChanged: (v) async {
+                    setState(() => _mediaFavorites = v);
+                    await DiscoverLayout.saveMediaHomeToggle(favorites: v);
+                  },
+                ),
+                const Divider(height: 1),
                 ListTile(
                   leading: const Icon(Icons.dashboard_customize_outlined),
                   title: const Text('自定义首页'),
@@ -355,128 +343,28 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
             ),
           ),
-          const SizedBox(height: 24),
-          Text('默认倍速', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            children: [
-              for (final s in _speeds)
-                ChoiceChip(
-                  label: Text(_speedLabel(s)),
-                  selected: s == _speed,
-                  onSelected: (_) async {
-                    setState(() => _speed = s);
-                    await Store.saveDefaultSpeed(s);
-                  },
-                ),
-            ],
-          ),
-          const SizedBox(height: 24),
-          Text('跳片头/片尾', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          _skipRow('跳片头', _skipIntro, (v) async {
-            setState(() => _skipIntro = v);
-            await Store.saveSkipIntro(v);
-          }),
-          _skipRow('跳片尾（到点自动下一集）', _skipOutro, (v) async {
-            setState(() => _skipOutro = v);
-            await Store.saveSkipOutro(v);
-          }),
-          const SizedBox(height: 24),
-          Text('画中画', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
+          const SizedBox(height: 12),
           Card(
-            child: SwitchListTile(
-              secondary: const Icon(Icons.picture_in_picture_alt_outlined),
-              title: const Text('画中画'),
-              subtitle: const Text('看剧时退出或切到桌面自动小窗播放；关闭后不自动进入，播放页也不显示画中画按钮'),
-              value: _pipEnabled,
-              onChanged: (v) async {
-                setState(() => _pipEnabled = v);
-                await Store.savePipEnabled(v);
-              },
-            ),
-          ),
-          const SizedBox(height: 24),
-          Text('播放器', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 8),
-          Card(
-            child: Column(
-              children: [
-                SwitchListTile(
-                  secondary: const Icon(Icons.block_outlined),
-                  title: const Text('广告屏蔽'),
-                  subtitle: const Text('去除插件/HLS 的前贴、中插、后贴广告段与广告线路；保守判定不误杀正片'),
-                  value: _adBlockEnabled,
-                  onChanged: (v) async {
-                    setState(() => _adBlockEnabled = v);
-                    await Store.saveAdBlockEnabled(v);
-                  },
-                ),
-                const Divider(height: 1),
-                SwitchListTile(
-                  secondary: const Icon(Icons.screen_rotation_outlined),
-                  title: const Text('观看视频时自动横屏'),
-                  subtitle: const Text('进入播放器自动转横屏；方向细节在「界面偏好」'),
-                  value: _autoLandscape,
-                  onChanged: (v) async {
-                    setState(() => _autoLandscape = v);
-                    final c = await PlayerControls.load();
-                    c.autoLandscape = v;
-                    await c.save();
-                  },
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.touch_app_outlined),
-                  title: const Text('操控'),
-                  subtitle: const Text('手势、倍速快进、旋转、播放器按钮'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                        builder: (_) => const PlayerControlsPage()),
-                  ),
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.tune_outlined),
-                  title: const Text('界面偏好'),
-                  subtitle: const Text('进度条时间、自动隐藏、屏幕方向、提示信息'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () async {
-                    await Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                          builder: (_) => const PlayerInterfacePage()),
-                    );
-                    final c = await PlayerControls.load();
-                    if (mounted) {
-                      setState(() => _autoLandscape = c.autoLandscape);
-                    }
-                  },
-                ),
-                const Divider(height: 1),
-                ListTile(
-                  leading: const Icon(Icons.info_outline),
-                  title: const Text('OSD信息显示'),
-                  subtitle: const Text('时间、帧率、网速、播放速度、电量等常驻小字'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                        builder: (_) => const PlayerOsdPage()),
-                  ),
-                ),
-              ],
+            child: ListTile(
+              leading: const Icon(Icons.play_circle_outline),
+              title: const Text('播放器设置'),
+              subtitle: const Text(
+                  '默认倍速、跳片头/片尾、画中画、广告屏蔽、操控、手势、界面偏好、OSD'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const PlayerSettingsPage()),
+              ),
             ),
           ),
           const SizedBox(height: 24),
           Text('数据与资源', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: 8),
           Card(
-            child: ListTile(
+            child: Column(
+              children: [
+                ListTile(
               leading: const Icon(Icons.movie_outlined),
               title: const Text('数据与资源'),
               subtitle: const Text('自定义 TMDB API、图片加载修复、弹幕 API'),
@@ -486,11 +374,9 @@ class _SettingsPageState extends State<SettingsPage> {
                 MaterialPageRoute(
                     builder: (_) => const DataResourcesPage()),
               ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Card(
-            child: ListTile(
+                ),
+                const Divider(height: 1),
+                ListTile(
               leading: const Icon(Icons.link),
               title: const Text('专用链接'),
               subtitle: const Text('生成 sorce:// 链接，点一下唤起 Sorce 添加源/打开订阅/播放'),
@@ -499,11 +385,21 @@ class _SettingsPageState extends State<SettingsPage> {
                 context,
                 MaterialPageRoute(builder: (_) => const DeepLinkPage()),
               ),
-            ),
-          ),
-          const SizedBox(height: 12),
-          Card(
-            child: ListTile(
+                ),
+                const Divider(height: 1),
+                ListTile(
+              leading: const Icon(Icons.collections_outlined),
+              title: const Text('自定义图标库'),
+              subtitle: const Text('可添加多个图标库链接，给 Emby 服务器选自定义图标'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const IconLibraryPage(pick: false)),
+              ),
+                ),
+                const Divider(height: 1),
+                ListTile(
               leading: const Icon(Icons.restore_outlined),
               title: const Text('源管理'),
               subtitle: const Text('恢复被禁用/隐藏的源与停用插件（检测失效后可在这里恢复）'),
@@ -512,6 +408,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 context,
                 MaterialPageRoute(builder: (_) => const SourceManagePage()),
               ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 24),
@@ -571,6 +469,233 @@ class _SettingsPageState extends State<SettingsPage> {
                       child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.open_in_new),
               onTap: _checking ? null : _checkVersion,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 播放器设置：默认倍速、跳片头/片尾、画中画、广告屏蔽、自动横屏，
+/// 以及操控 / 播放手势 / 界面偏好 / OSD 的入口。点进来才展示，不占设置首页。
+class PlayerSettingsPage extends StatefulWidget {
+  const PlayerSettingsPage({super.key});
+
+  @override
+  State<PlayerSettingsPage> createState() => _PlayerSettingsPageState();
+}
+
+class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
+  static const List<double> _speeds = [0.5, 1.0, 1.25, 1.5, 2.0, 3.0, 6.0, 8.0];
+  double _speed = 1.0;
+  int _skipIntro = 0;
+  int _skipOutro = 0;
+  bool _pipEnabled = true;
+  bool _adBlockEnabled = true;
+  bool _autoLandscape = true;
+
+  @override
+  void initState() {
+    super.initState();
+    Store.loadDefaultSpeed().then((s) {
+      if (mounted) setState(() => _speed = s);
+    });
+    Store.loadSkipIntro().then((v) {
+      if (mounted) setState(() => _skipIntro = v);
+    });
+    Store.loadSkipOutro().then((v) {
+      if (mounted) setState(() => _skipOutro = v);
+    });
+    Store.loadPipEnabled().then((v) {
+      if (mounted) setState(() => _pipEnabled = v);
+    });
+    Store.loadAdBlockEnabled().then((v) {
+      if (mounted) setState(() => _adBlockEnabled = v);
+    });
+    PlayerControls.load().then((c) {
+      if (mounted) setState(() => _autoLandscape = c.autoLandscape);
+    });
+  }
+
+  String _speedLabel(double s) =>
+      s == s.truncateToDouble() ? '${s.toInt()}x' : '${s}x';
+
+  Widget _skipRow(String label, int value, ValueChanged<int> onChanged) {
+    return Row(
+      children: [
+        Expanded(child: Text(label)),
+        IconButton(
+          icon: const Icon(Icons.remove_circle_outline),
+          onPressed: value <= 0
+              ? null
+              : () => onChanged((value - 5).clamp(0, 600)),
+        ),
+        SizedBox(
+          width: 64,
+          child: Text(value == 0 ? '关闭' : '$value 秒',
+              textAlign: TextAlign.center),
+        ),
+        IconButton(
+          icon: const Icon(Icons.add_circle_outline),
+          onPressed: () => onChanged((value + 5).clamp(0, 600)),
+        ),
+      ],
+    );
+  }
+
+  Widget _section(String title) => Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('播放器设置')),
+      body: ListView(
+        padding: centeredPadding(context, bottom: 32),
+        children: [
+          _section('默认倍速'),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Wrap(
+                spacing: 8,
+                children: [
+                  for (final s in _speeds)
+                    ChoiceChip(
+                      label: Text(_speedLabel(s)),
+                      selected: s == _speed,
+                      onSelected: (_) async {
+                        setState(() => _speed = s);
+                        await Store.saveDefaultSpeed(s);
+                      },
+                    ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+          _section('跳片头/片尾'),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: Column(
+                children: [
+                  _skipRow('跳片头', _skipIntro, (v) async {
+                    setState(() => _skipIntro = v);
+                    await Store.saveSkipIntro(v);
+                  }),
+                  _skipRow('跳片尾（到点自动下一集）', _skipOutro, (v) async {
+                    setState(() => _skipOutro = v);
+                    await Store.saveSkipOutro(v);
+                  }),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 24),
+          _section('播放'),
+          Card(
+            child: Column(
+              children: [
+                SwitchListTile(
+                  secondary: const Icon(Icons.picture_in_picture_alt_outlined),
+                  title: const Text('画中画'),
+                  subtitle: const Text(
+                      '看剧时退出或切到桌面自动小窗播放；关闭后不自动进入，播放页也不显示画中画按钮'),
+                  value: _pipEnabled,
+                  onChanged: (v) async {
+                    setState(() => _pipEnabled = v);
+                    await Store.savePipEnabled(v);
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.block_outlined),
+                  title: const Text('广告屏蔽'),
+                  subtitle: const Text('去除插件/HLS 的前贴、中插、后贴广告段与广告线路；保守判定不误杀正片'),
+                  value: _adBlockEnabled,
+                  onChanged: (v) async {
+                    setState(() => _adBlockEnabled = v);
+                    await Store.saveAdBlockEnabled(v);
+                  },
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.screen_rotation_outlined),
+                  title: const Text('观看视频时自动横屏'),
+                  subtitle: const Text('进入播放器自动转横屏；方向细节在「界面偏好」'),
+                  value: _autoLandscape,
+                  onChanged: (v) async {
+                    setState(() => _autoLandscape = v);
+                    final c = await PlayerControls.load();
+                    c.autoLandscape = v;
+                    await c.save();
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          _section('操控与界面'),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.touch_app_outlined),
+                  title: const Text('操控'),
+                  subtitle: const Text('手势、倍速快进、旋转、播放器按钮'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const PlayerControlsPage()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.gesture_outlined),
+                  title: const Text('播放手势'),
+                  subtitle: const Text('倍速速度、单击/双击、震动、双指缩放、滑动调节'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const PlayerGesturesPage()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.tune_outlined),
+                  title: const Text('界面偏好'),
+                  subtitle: const Text('进度条时间、自动隐藏、屏幕方向、提示信息'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) => const PlayerInterfacePage()),
+                    );
+                    final c = await PlayerControls.load();
+                    if (mounted) {
+                      setState(() => _autoLandscape = c.autoLandscape);
+                    }
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.info_outline),
+                  title: const Text('OSD信息显示'),
+                  subtitle: const Text('时间、帧率、网速、播放速度、电量等常驻小字'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const PlayerOsdPage()),
+                  ),
+                ),
+              ],
             ),
           ),
         ],

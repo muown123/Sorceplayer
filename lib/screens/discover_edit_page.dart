@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../services/discover_layout.dart';
+import '../services/icon_library.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
@@ -783,16 +784,13 @@ class _PickEmbyServerPage extends StatelessWidget {
         itemBuilder: (ctx, i) {
           final server = servers[i];
           return ListTile(
-            leading: const Icon(Icons.video_library_outlined),
+            leading: EmbyServerIcon(server: server),
             title: Text(server.name,
                 maxLines: 1, overflow: TextOverflow.ellipsis),
-            subtitle: Text(
-              server.remark.isEmpty
-                  ? server.server
-                  : '${server.remark} · ${server.server}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+            subtitle: server.remark.isEmpty
+                ? null
+                : Text(server.remark,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
             onTap: () => Navigator.pop(context, server),
           );
         },

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:webview_flutter/webview_flutter.dart';
 
+import '../services/local_files.dart';
 import 'player_page.dart';
 
 /// HTML 浏览页：本地 .html 文件 / 网页链接在 App 内打开。
@@ -25,6 +26,18 @@ class _HtmlPageState extends State<HtmlPage> {
   WebViewController? _controller;
   bool _loading = true;
   String _pageTitle = '';
+  String? _error;
+
+  /// 规范化后的远程地址（本地文件为空）：无 scheme 的
+  /// 网页链接补 https，协议相对补 https。
+  String get _remoteUrl {
+    var u = widget.url.trim();
+    if (u.startsWith('//')) u = 'https:$u';
+    if (!RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(u)) {
+      u = 'https://$u';
+    }
+    return u;
+  }
 
   bool get _webViewSupported =>
       Platform.isIOS || Platform.isAndroid || Platform.isMacOS;
@@ -50,18 +63,53 @@ class _HtmlPageState extends State<HtmlPage> {
           },
           onWebResourceError: (e) {
             if (mounted && e.isForMainFrame == true) {
-              setState(() => _loading = false);
+              // 主框架加载失败明确报错+重试，不白屏装没反应
+              // （-999 是导航取消，不算失败）。
+              setState(() {
+                _loading = false;
+                if (e.errorCode != -999) {
+                  _error = '网页打开失败：${e.description}';
+                }
+              });
             }
           },
         ));
-      final uri = Uri.tryParse(widget.url);
-      if (uri != null && uri.scheme == 'file') {
-        _controller!.loadFile(uri.toFilePath());
-      } else if (uri != null) {
-        _controller!.loadRequest(uri);
-      }
+      _load();
     } else {
       _loading = false;
+    }
+  }
+
+  /// 打开页面：本地导入的 .html 存的是相对引用
+  /// （imported_files/x.html），必须先拼当前 Documents
+  /// 再 loadFile；旧实现直接 loadRequest 相对 URI，
+  /// WebView 静默失败表现为点源没反应/白屏。远程链接
+  /// 无 scheme 同理补 https。失败明确报错+可重试。
+  Future<void> _load() async {
+    final c = _controller;
+    if (c == null) return;
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    try {
+      if (LocalFiles.isLocalRef(widget.url)) {
+        final path = await LocalFiles.resolvePath(widget.url);
+        if (!await File(path).exists()) {
+          throw Exception(LocalFiles.missingMessage(widget.url));
+        }
+        await c.loadFile(path);
+      } else {
+        await c.loadRequest(Uri.parse(_remoteUrl));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = '网页打开失败：${'$e'.replaceFirst('Exception: ', '')}';
+      });
     }
   }
 
@@ -92,14 +140,14 @@ class _HtmlPageState extends State<HtmlPage> {
         }
       } catch (_) {}
     }
-    if (items.isEmpty && widget.url.startsWith('http')) {
+    if (items.isEmpty && !LocalFiles.isLocalRef(widget.url)) {
       // Windows 无 WebView / JS 提取失败：抓 HTML 正则提取兜底
       try {
         final resp = await http
-            .get(Uri.parse(widget.url))
+            .get(Uri.parse(_remoteUrl))
             .timeout(const Duration(seconds: 15));
         final html = utf8.decode(resp.bodyBytes, allowMalformed: true);
-        final base = Uri.parse(widget.url);
+        final base = Uri.parse(_remoteUrl);
         for (final m in RegExp(
                 r'''(?:src|href)\s*=\s*["']([^"']+\.(?:m3u8|mp4|mkv|mov|webm|flv|jpe?g|png|gif|webp)(?:\?[^"']*)?)["']''',
                 caseSensitive: false)
@@ -148,7 +196,7 @@ class _HtmlPageState extends State<HtmlPage> {
                               title: _pageTitle,
                               url: it.url,
                               headers: {
-                                'Referer': widget.url,
+                                'Referer': _remoteUrl,
                               })));
                 } else {
                   showDialog<void>(
@@ -156,7 +204,7 @@ class _HtmlPageState extends State<HtmlPage> {
                     builder: (d) => Dialog(
                       child: InteractiveViewer(
                           child: Image.network(it.url,
-                              headers: {'Referer': widget.url})),
+                              headers: {'Referer': _remoteUrl})),
                     ),
                   );
                 }
@@ -186,7 +234,7 @@ class _HtmlPageState extends State<HtmlPage> {
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: '刷新',
-            onPressed: () => _controller?.reload(),
+            onPressed: () => _error != null ? _load() : _controller?.reload(),
           ),
           IconButton(
             icon: const Icon(Icons.smart_display_outlined),
@@ -195,11 +243,22 @@ class _HtmlPageState extends State<HtmlPage> {
           ),
         ],
       ),
-      body: _webViewSupported && _controller != null
-          ? Stack(children: [
-              WebViewWidget(controller: _controller!),
-              if (_loading) const LinearProgressIndicator(),
-            ])
+      body: _error != null
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  Text(_error!, textAlign: TextAlign.center),
+                  const SizedBox(height: 12),
+                  FilledButton(onPressed: _load, child: const Text('重试')),
+                ]),
+              ),
+            )
+          : _webViewSupported && _controller != null
+              ? Stack(children: [
+                  WebViewWidget(controller: _controller!),
+                  if (_loading) const LinearProgressIndicator(),
+                ])
           : Center(
               child: Padding(
                 padding: const EdgeInsets.all(24),

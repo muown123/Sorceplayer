@@ -17,6 +17,7 @@ import '../services/spider.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
 import 'detail_page.dart';
+import 'html_page.dart';
 import 'source_config_page.dart';
 
 /// 站点页：分类 chips + 影片网格 + 搜索（type=1 CMS）。
@@ -77,7 +78,10 @@ class _SitePageState extends State<SitePage> {
   @override
   void initState() {
     super.initState();
-    _loadHome();
+    // type=13 HTML 网页站不是爬虫源：不走 CMS/spider 加载，
+    // build 直接转 HtmlPage（首页选源/深链等入口统一兜底，
+    // 以前这类入口把 HTML 当 CMS 拉，点开报错/没反应）。
+    if (widget.site.type != 13) _loadHome();
   }
 
   bool get _isCms =>
@@ -409,6 +413,9 @@ class _SitePageState extends State<SitePage> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.site.type == 13) {
+      return HtmlPage(title: widget.site.name, url: widget.site.api);
+    }
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.site.name),

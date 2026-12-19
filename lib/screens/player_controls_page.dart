@@ -282,6 +282,8 @@ class _PlayerControlsPageState extends State<PlayerControlsPage> {
                     c.doubleTapCenter,
                     const [
                       ('playPause', '播放 / 暂停'),
+                      ('seek', '快退快进'),
+                      ('speed', '倍速播放'),
                       ('none', '无动作'),
                     ],
                     (v) => _apply((c) => c.doubleTapCenter = v),
@@ -292,6 +294,7 @@ class _PlayerControlsPageState extends State<PlayerControlsPage> {
                     const [
                       ('seek', '快进 / 快退'),
                       ('playPause', '播放 / 暂停'),
+                      ('speed', '倍速播放'),
                       ('none', '无动作'),
                     ],
                     (v) => _apply((c) => c.doubleTapSides = v),

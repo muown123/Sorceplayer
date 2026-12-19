@@ -119,6 +119,12 @@ class _PlayerPageState extends State<PlayerPage>
   final List<String> _candidateFailures = [];
   bool _candidateSwitching = false; // _onTick 触发的切换防重复
   bool _playbackErrorShown = false; // hasError 无备用时只报一次
+  // 播放中网络类错误自动重试：同地址保进度重开，最多 2 次；
+  // 位置比上次重试推进 30 秒以上视为已恢复，计数清零，
+  // 避免刚起播就反复断连时无限重开。
+  int _playbackAutoRetries = 0;
+  Duration _lastAutoRetryPos = Duration.zero;
+  bool _autoRetrying = false; // _onTick 重入防护
   int _openDepth = 0; // _open 进行中（含递归切候选），旧播放器 tick 不抢切
   // 卡死看门狗基线：位置最后一次推进的时刻/位置
   Duration _lastProgressPos = Duration.zero;
@@ -149,6 +155,18 @@ class _PlayerPageState extends State<PlayerPage>
   final Map<int, Offset> _pointers = {};
   double _pinchStartDist = 0;
   double _pinchStartScale = 1.0;
+  Offset _zoomOffset = Offset.zero; // 双指移动画面偏移
+  Offset _pinchStartCenter = Offset.zero;
+  Offset _pinchStartOffset = Offset.zero;
+  DateTime? _twoFingerDownAt;
+  Offset? _twoFingerDownCenter;
+  bool _twoFingerMoved = false;
+  Offset _lastTapPos = Offset.zero;
+  double _longPressBaseSpeed = 3.0;
+  double? _speedBeforeGestureToggle;
+  double _verticalDragAccum = 0;
+  bool _verticalSwitchFired = false;
+  DateTime? _lastSeekBarHaptic;
   double _speedBeforeLongPress = 1.0;
   double _longPressCurrentSpeed = 3.0;
   bool _longPressLocked = false; // 上滑锁定倍速，松手保持
@@ -216,6 +234,9 @@ class _PlayerPageState extends State<PlayerPage>
   String _danmakuMatched = '';
   String _danmakuReason = '';
   bool _danmakuOn = true; // 本次播放弹幕显隐（设置里关=连按钮都不显示）
+  Timer? _danmakuRetryTimer; // 自动加载失败后播放中延迟重试
+  int _danmakuRetries = 0;
+  String? _danmakuRetryEpisode;
   // DLNA 投屏：设备非空=投屏中，本地暂停，控制走电视
   CastDevice? _castDevice;
   bool _castPlaying = false;
@@ -229,8 +250,12 @@ class _PlayerPageState extends State<PlayerPage>
   Timer? _clockTimer;
   DateTime _now = DateTime.now();
   int? _batteryLevel;
-  double _netBps = 0; // 显示网速（字节/秒）
+  double _netBps = 0; // 显示网速（字节/秒），常驻显示、平滑衰减
   bool _netMeasured = false; // true=代理实测，false=缓冲估算
+  int _lastNetBytes = 0; // 上次采样时代理累计字节（增量算速）
+  DateTime? _lastNetTickAt;
+  DateTime? _lastMeasuredAt; // 最近一次实测到下载字节的时刻
+  int _clockTicks = 0;
   bool _openedOnce = false; // 首开用进入方向，之后切集用切换方向
   Size _lastVideoSize = Size.zero; // 横竖屏实时判定基线
   bool _manualOrientation = false; // 用户手动转屏后本集不再自动转
@@ -279,6 +304,25 @@ class _PlayerPageState extends State<PlayerPage>
     _lineIdx = widget.lineIndex;
     _epIdx = widget.episodeIndex;
     if (widget.resolveOnOpen) _gestureHint = '正在解析播放地址…';
+    // 网速/时钟采样从进页就开始（不等起播完成）：500ms 一采，
+    // 控制栏显隐都不停，左上角网速常驻持续更新。
+    _lastNetBytes = HlsProxy.netBytesTotal;
+    _lastNetTickAt = DateTime.now();
+    _clockTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+      final prevLabel = _netSpeedLabel;
+      final prevClock = _clockLabel;
+      _now = DateTime.now();
+      _sampleNetSpeed();
+      if (++_clockTicks % 60 == 0) unawaited(_refreshBattery());
+      // 采样不停；仅显示有变化（或控制栏/OSD 播放时间需刷新）时重绘
+      if (mounted &&
+          (_showControls ||
+              _controls.osdPlayTime ||
+              _netSpeedLabel != prevLabel ||
+              _clockLabel != prevClock)) {
+        setState(() {});
+      }
+    });
     _init();
   }
 
@@ -303,6 +347,10 @@ class _PlayerPageState extends State<PlayerPage>
     // 独立播放亮度/音量：沿用上次（遮罩模拟，不改系统亮度）
     _brightness = _controls.playbackBrightness;
     _volume = _controls.playbackVolume;
+    if (_controls.rememberZoom) {
+      _zoomScale = _controls.savedZoomScale;
+      _zoomOffset = Offset(_controls.savedZoomDx, _controls.savedZoomDy);
+    }
     // 视频与音乐互斥：进播放页先停音乐，防双路声音
     if (MusicPlayerService.instance.isPlaying) {
       unawaited(MusicPlayerService.instance.pause());
@@ -340,12 +388,6 @@ class _PlayerPageState extends State<PlayerPage>
       });
     }
     _armHideTimer();
-    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      _now = DateTime.now();
-      _sampleNetSpeed();
-      if (_now.second % 30 == 0) unawaited(_refreshBattery());
-      if (mounted && (_showControls || _osdAnyEnabled)) setState(() {});
-    });
     unawaited(_refreshBattery());
   }
 
@@ -360,45 +402,69 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 网速：代理实测优先（直链计量代理/去广告分片/预取/重封装
-  /// 下载的真实字节；PiP 不计量、投屏转发不计入，不双倍）。
-  /// 无实测数据（HLS 直连/Emby/bypass 直连）时用缓冲终点推进
-  /// 速度 × 流码率估算兜底，顶栏以「估算」小字标注。
+  /// 网速持续采样（500ms）：代理累计字节增量算实测速率并
+  /// EMA 平滑；HLS 分片是突发下载、缓冲够了会停几秒，旧实现
+  /// 一停就归零变「-- KB/s」，看着像偶尔蹦一下。现无下载时
+  /// 平滑衰减到 0 并常驻显示「0 KB/s」，下一片来了立刻回升。
+  /// 长时间无实测字节（直连/bypass）才用缓冲推进×码率估算。
   void _sampleNetSpeed() {
-    final measured = HlsProxy.bytesPerSecond();
-    if (measured > 0) {
-      _netBps = measured;
-      _netMeasured = true;
-      return;
-    }
-    _netMeasured = false;
-    final v = _video;
-    if (v == null || !v.value.isInitialized) {
-      _netBps = 0;
-      return;
-    }
-    var end = Duration.zero;
-    for (final r in v.value.buffered) {
-      if (r.end > end) end = r.end;
-    }
     final now = DateTime.now();
-    final lastAt = _lastBufferSampleAt;
-    if (lastAt != null && end > _lastBufferedEnd) {
-      final dt = now.difference(lastAt).inMilliseconds / 1000.0;
-      final grownSec =
-          (end - _lastBufferedEnd).inMilliseconds / 1000.0;
-      final kbps = _streamBitrateKbps();
-      if (dt > 0.3 && kbps > 0) {
-        // 缓冲每秒多备 grownSec/dt 秒内容 × 码率 ≈ 下载速率
-        _netBps = grownSec / dt * kbps * 1000 / 8;
-      } else {
-        _netBps = 0;
-      }
-    } else if (end <= _lastBufferedEnd) {
-      _netBps = 0;
+    final lastAt = _lastNetTickAt;
+    _lastNetTickAt = now;
+    if (lastAt == null) {
+      _lastNetBytes = HlsProxy.netBytesTotal;
+      return;
     }
-    _lastBufferedEnd = end;
+    final dt = now.difference(lastAt).inMilliseconds / 1000.0;
+    if (dt < 0.2) return;
+    final total = HlsProxy.netBytesTotal;
+    final delta = total - _lastNetBytes;
+    _lastNetBytes = total;
+    // 缓冲终点基线每拍都更新，切估算时不拿旧基线算出假峰值
+    var bufferedEnd = Duration.zero;
+    final v = _video;
+    if (v != null && v.value.isInitialized) {
+      for (final r in v.value.buffered) {
+        if (r.end > bufferedEnd) bufferedEnd = r.end;
+      }
+    }
+    final prevBufferedEnd = _lastBufferedEnd;
+    final prevBufferAt = _lastBufferSampleAt;
+    _lastBufferedEnd = bufferedEnd;
     _lastBufferSampleAt = now;
+    if (delta > 0) {
+      _netMeasured = true;
+      _lastMeasuredAt = now;
+      final inst = delta / dt;
+      _netBps = _netBps <= 0 ? inst : _netBps * 0.45 + inst * 0.55;
+      return;
+    }
+    final measuredAt = _lastMeasuredAt;
+    if (measuredAt != null &&
+        now.difference(measuredAt) < const Duration(seconds: 15)) {
+      // 实测流只是暂时没下（缓冲已够）：衰减显示，不消失
+      _netMeasured = true;
+      _netBps *= 0.72;
+      if (_netBps < 512) _netBps = 0;
+      return;
+    }
+    // 估算兜底：缓冲终点推进速度 × 流码率，同样平滑衰减
+    _netMeasured = false;
+    final kbps = _streamBitrateKbps();
+    if (prevBufferAt != null &&
+        bufferedEnd > prevBufferedEnd &&
+        kbps > 0) {
+      final bdt = now.difference(prevBufferAt).inMilliseconds / 1000.0;
+      final grownSec =
+          (bufferedEnd - prevBufferedEnd).inMilliseconds / 1000.0;
+      if (bdt > 0.2) {
+        final inst = grownSec / bdt * kbps * 1000 / 8;
+        _netBps = _netBps <= 0 ? inst : _netBps * 0.45 + inst * 0.55;
+        return;
+      }
+    }
+    _netBps *= 0.72;
+    if (_netBps < 512) _netBps = 0;
   }
 
   int _streamBitrateKbps() {
@@ -408,7 +474,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   String get _netSpeedLabel {
-    if (_netBps <= 0) return '-- KB/s';
+    if (_netBps <= 0) return '0 KB/s'; // 常驻显示，不闪 --
     final kb = _netBps / 1024;
     if (kb >= 1024) return '${(kb / 1024).toStringAsFixed(1)} MB/s';
     return '${kb.round()} KB/s';
@@ -522,14 +588,16 @@ class _PlayerPageState extends State<PlayerPage>
       {Duration? seekTo,
       bool resume = false,
       bool applySkipIntro = false,
-      bool bypassProxy = false}) async {
+      bool bypassProxy = false,
+      int autoRetry = 0}) async {
     _openDepth++;
     try {
       await _openInternal(url, headers,
           seekTo: seekTo,
           resume: resume,
           applySkipIntro: applySkipIntro,
-          bypassProxy: bypassProxy);
+          bypassProxy: bypassProxy,
+          autoRetry: autoRetry);
     } finally {
       _openDepth--;
     }
@@ -539,7 +607,8 @@ class _PlayerPageState extends State<PlayerPage>
       {Duration? seekTo,
       bool resume = false,
       bool applySkipIntro = false,
-      bool bypassProxy = false}) async {
+      bool bypassProxy = false,
+      int autoRetry = 0}) async {
     if (_castDevice != null && seekTo == null) {
       // 投屏中切集/切线路：新地址直接推电视，本地不播
       // 投屏本地不播，无视频尺寸可判，方向不动
@@ -569,7 +638,26 @@ class _PlayerPageState extends State<PlayerPage>
       // Emby/Jellyfin 转码清单无前置广告，不走去广告探测
       // （旧版 master+variant 串行探测最长 14 秒，起播卡住主因）
       final isEmbyStream = _isEmbyStream(url);
-      if (isEmbyStream) {
+      // Emby mkv/ts/m2ts 候选带 sorceRemux=<容器> 标记：走
+      // 本地重封装免服务器转码冷启动（DV 保留 dvcC/RPU）。
+      final remuxExt =
+          RegExp(r'sorceRemux=(mkv|ts|m2ts)').firstMatch(url)?.group(1);
+      final embyRemux = remuxExt != null;
+      if (embyRemux && !bypassProxy) {
+        if (mounted) {
+          _hint('正在本地重封装 ${remuxExt.toUpperCase()}（免服务器转码）…');
+        }
+        // 重封装准备限时：服务器 Range 读取太慢就切转码候选，
+        // 不在本地解析上干等（后台准备完会进缓存，下次秒开）。
+        playUrl = await RemuxProxy.prepare(url, headers,
+                titleHint: 'video.$remuxExt')
+            .timeout(
+                Duration(seconds: _fallbacks.isNotEmpty ? 10 : 20),
+                onTimeout: () =>
+                    throw Exception('本地重封装准备超时，切换服务器转码'));
+        isRemux = true;
+        if (mounted) _clearHint();
+      } else if (isEmbyStream) {
         // 先探测再 initialize：m3u8 探测会预热转码，失败立刻拿
         // 可读原因走 fallback 自动切换，不等 AVPlayer 超时干等。
         if (mounted) {
@@ -590,7 +678,7 @@ class _PlayerPageState extends State<PlayerPage>
               : await HlsProxy.wrapMetered(url, headers);
         }
       }
-      if (!bypassProxy && !isEmbyStream) { // file:// 的 mkv/ts 也走重封装（RemuxProxy 支持本地文件）
+      if (!bypassProxy && !isEmbyStream && !embyRemux) { // file:// 的 mkv/ts 也走重封装（RemuxProxy 支持本地文件）
         if (RemuxProxy.needsRemux(url, _displayTitle)) {
           // iOS AVPlayer 不认 mkv/ts/m2ts 容器：先本地重封装成
           // HLS 再播。prepare 失败抛中文原因走下方候选/报错逻辑，
@@ -630,11 +718,11 @@ class _PlayerPageState extends State<PlayerPage>
               httpHeaders: headers,
             );
       final c = controller;
-      // 还有备用候选只等 12 秒就切下一条；最后一条给 25 秒
+      // 还有备用候选只等 10 秒就切下一条；最后一条给 20 秒
       // （云盘转码冷启动慢），不再备用一律等满 30 秒。
       final initTimeout = _fallbacks.isNotEmpty
-          ? const Duration(seconds: 12)
-          : const Duration(seconds: 25);
+          ? const Duration(seconds: 10)
+          : const Duration(seconds: 20);
       await c.initialize().timeout(initTimeout,
           onTimeout: () =>
               throw Exception('播放器初始化超时（${initTimeout.inSeconds} 秒），检查网络或换线路重试'));
@@ -654,7 +742,7 @@ class _PlayerPageState extends State<PlayerPage>
             _qualities = preparedQualities;
             // 默认播最高画质（prepare 已选首档 variant）
             if (seekTo == null) _qualityLabel = preparedQualities.first.$1;
-          } else if (isEmbyStream) {
+          } else if (isEmbyStream && !embyRemux) {
             _qualities = _embyQualityOptions(url);
             if (seekTo == null) _qualityLabel = '最高画质';
           }
@@ -812,17 +900,46 @@ class _PlayerPageState extends State<PlayerPage>
       if (mounted && (_gestureHint?.startsWith('正在重封装') ?? false)) {
         _clearHint();
       }
+      // 网络类偶发错误（断连/重置/超时/网关 5xx 等，手动重试
+      // 往往就好）：同地址自动重试再报失败。普通断连最多 2 次，
+      // 超时类每次已等 12–25 秒，只重试 1 次防干等太久；
+      // 格式/编码/403/404 等重试无用，不在这里浪费时间。
+      final retryLimit = _isTimeoutError('$e') ? 1 : 2;
+      // Emby 候选链还有备用时，超时不在原地再等一轮，
+      // 直接切下一候选（直放↔转码），总等待减半。
+      final skipRetryForCandidate = _isEmbyStream(url) &&
+          _fallbacks.isNotEmpty &&
+          _isTimeoutError('$e');
+      if (mounted &&
+          !skipRetryForCandidate &&
+          autoRetry < retryLimit &&
+          _isTransientNetworkError('$e')) {
+        _hint('网络偶发中断，正在自动重试（${autoRetry + 1}/$retryLimit）…');
+        await Future<void>.delayed(
+            Duration(milliseconds: 700 * (autoRetry + 1)));
+        if (!mounted) return;
+        await _open(url, headers,
+            seekTo: seekTo,
+            resume: resume,
+            applySkipIntro: applySkipIntro,
+            bypassProxy: bypassProxy,
+            autoRetry: autoRetry + 1);
+        return;
+      }
       // 代理地址初始化失败（多为 iOS ATS 拦 127.0.0.1）：自动用
       // 原始地址直连重试一次，bypassProxy 防循环，🛡 提示随之去掉。
       // 计量代理同理（代理挂了直连，不回归 ikun 类直链）。
       // 重封装除外：原地址是 mkv/ts/m2ts，喂 AVPlayer 必失败，
       // 直接走候选/报错并保留重封装失败原因。
+      // autoRetry 计数带过去：代理已重试满的，直连只试这一次，
+      // 不再叠加一轮重试把等待翻倍。
       if (!bypassProxy && !isRemux && playUrl != url && mounted) {
         await _open(url, headers,
             seekTo: seekTo,
             resume: resume,
             applySkipIntro: applySkipIntro,
-            bypassProxy: true);
+            bypassProxy: true,
+            autoRetry: autoRetry);
         return;
       }
       // 备用候选（Emby 直放↔转码）：当前候选失败自动切下一条，
@@ -834,7 +951,8 @@ class _PlayerPageState extends State<PlayerPage>
             await _open(next.url, next.headers,
                 seekTo: seekTo,
                 resume: resume,
-                applySkipIntro: applySkipIntro);
+                applySkipIntro: applySkipIntro,
+                autoRetry: autoRetry);
           } finally {
             _clearCandidateHint();
           }
@@ -854,11 +972,14 @@ class _PlayerPageState extends State<PlayerPage>
       if (mounted) {
         _recordCandidateFailure(url, '$e');
         final suggestion = _formatSuggestion(url, '$e');
+        final reason = _cleanReason('$e');
+        final retried =
+            autoRetry > 0 ? '（已自动重试 $autoRetry 次仍失败）' : '';
         setState(() => _error = (_candidateTotal > 1 || _isEmbyStream(url))
             ? _buildCandidateError(suggestion: suggestion)
             : suggestion != null
-                ? '$suggestion\n$e'
-                : '$e');
+                ? '$reason$retried\n$suggestion'
+                : '$reason$retried');
       }
     }
   }
@@ -929,10 +1050,133 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  String _cleanReason(String reason) {
+  /// 超时类错误：每次已等较久，自动重试只给 1 次。
+  bool _isTimeoutError(String reason) {
+    final r = reason.toLowerCase();
+    return r.contains('timed out') ||
+        r.contains('timeout') ||
+        r.contains('超时') ||
+        r.contains('-1001');
+  }
+
+  /// 网络类偶发错误判定：断连/重置/超时/网关 5xx 等手动重试
+  /// 往往就好，值得自动重试；403/404/格式编码类重试无用，
+  /// 不匹配（直接走换候选/换线路/报错）。
+  bool _isTransientNetworkError(String reason) {
+    final r = reason.toLowerCase();
+    // 转码探测内部已等满预算并多次重试，不再叠加一轮
+    if (r.contains('转码探测超时')) return false;
+    if (_isTimeoutError(r)) return true;
+    const patterns = [
+      'network connection was lost',
+      'connection was lost',
+      'connection lost',
+      'connection reset',
+      'connection aborted',
+      'connection closed',
+      'broken pipe',
+      'cannot connect',
+      'connection refused',
+      'network is unreachable',
+      'not connected to the internet',
+      'no internet connection',
+      'failed host lookup',
+      'cannot find host',
+      'name not resolved',
+      'socketexception',
+      'http 502',
+      'http 503',
+      'http 504',
+      'bad gateway',
+      'service unavailable',
+      'gateway timeout',
+      'temporarily unavailable',
+      '-1005', // NSURLErrorNetworkConnectionLost
+      '-1009', // NSURLErrorNotConnectedToInternet
+      '-1004', // NSURLErrorCannotConnectToHost
+      '-1003', // NSURLErrorCannotFindHost
+    ];
+    return patterns.any(r.contains);
+  }
+
+  /// 错误文案中文化：AVPlayer/系统英文报错翻成可读原因，
+  /// 自家中文原因原样保留；未知英文剥掉 PlatformException
+  /// 包装保留内层文本，不把整串英文甩给用户。
+  String _friendlyReason(String reason) {
     var r = reason.trim();
     if (r.startsWith('Exception: ')) r = r.substring(11).trim();
-    if (r.isEmpty) r = '未知原因';
+    if (r.isEmpty) return '未知原因';
+    final lower = r.toLowerCase();
+    // 已是中文且不是系统包装：原样
+    if (RegExp(r'[一-鿿]').hasMatch(r) &&
+        !lower.contains('platformexception')) {
+      return r;
+    }
+    String? mapped;
+    if (lower.contains('network connection was lost') ||
+        lower.contains('connection was lost') ||
+        lower.contains('-1005')) {
+      mapped = '网络连接中断（偶发断连）';
+    } else if (lower.contains('not connected to the internet') ||
+        lower.contains('no internet') ||
+        lower.contains('-1009')) {
+      mapped = '网络未连接，请检查 Wi-Fi/移动网络或代理是否开启';
+    } else if (_isTimeoutError(r)) {
+      mapped = '连接超时（网络太慢或服务器响应太久）';
+    } else if (lower.contains('cannot find host') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('name not resolved') ||
+        lower.contains('-1003')) {
+      mapped = '域名解析失败（检查网络/DNS 或代理规则是否放行源站）';
+    } else if (lower.contains('cannot connect') ||
+        lower.contains('connection refused') ||
+        lower.contains('network is unreachable') ||
+        lower.contains('-1004')) {
+      mapped = '无法连接服务器（服务器离线，或代理规则未放行源站域名）';
+    } else if (lower.contains('connection reset') ||
+        lower.contains('connection aborted') ||
+        lower.contains('connection closed') ||
+        lower.contains('broken pipe')) {
+      mapped = '连接被重置（网络或代理节点不稳定）';
+    } else if (lower.contains('secure connection') ||
+        lower.contains('certificate') ||
+        lower.contains('ssl') ||
+        lower.contains('tls')) {
+      mapped = '安全连接失败（证书异常或被代理拦截）';
+    } else if (lower.contains('http 401') || lower.contains('status 401')) {
+      mapped = '登录已失效（401），请重新登录该源/服务器';
+    } else if (lower.contains('http 403') || lower.contains('status 403')) {
+      mapped = '服务器拒绝访问（403，链接可能已过期或需要登录/真人验证）';
+    } else if (lower.contains('http 404') || lower.contains('status 404')) {
+      mapped = '播放地址不存在（404，链接可能已过期）';
+    } else if (lower.contains('http 502') ||
+        lower.contains('http 503') ||
+        lower.contains('http 504') ||
+        lower.contains('bad gateway') ||
+        lower.contains('service unavailable') ||
+        lower.contains('gateway timeout')) {
+      mapped = '服务器暂时不可用（网关错误，稍后重试）';
+    } else if (lower.contains('unsupported') ||
+        lower.contains('cannot parse') ||
+        lower.contains('-11828') ||
+        lower.contains('avfoundation')) {
+      mapped = '视频格式或编码不受支持，可换线路或转码播放';
+    }
+    if (mapped != null) return mapped;
+    // 未知系统报错：剥 PlatformException(VideoError, …, null, null)
+    // 与 Failed to load video 前缀，保留内层原因便于排查。
+    var inner = r;
+    final m = RegExp(r'PlatformException\([^,]+,\s*(.+?)(?:,\s*null)*\)$')
+        .firstMatch(inner);
+    if (m != null) inner = m.group(1)!.trim();
+    inner = inner
+        .replaceFirst(RegExp(r'^Failed to load video:\s*'), '')
+        .replaceFirst(RegExp(r'^SocketException:\s*'), '网络请求失败：');
+    return inner.isEmpty ? '播放器报错' : inner;
+  }
+
+  String _cleanReason(String reason) {
+    final r = _friendlyReason(reason);
     return r.length > 200 ? '${r.substring(0, 200)}…' : r;
   }
 
@@ -943,6 +1187,8 @@ class _PlayerPageState extends State<PlayerPage>
     _candidateFailures.clear();
     _candidateSwitching = false;
     _playbackErrorShown = false;
+    _playbackAutoRetries = 0;
+    _lastAutoRetryPos = Duration.zero;
     _resetStallWatchdog();
   }
 
@@ -971,6 +1217,7 @@ class _PlayerPageState extends State<PlayerPage>
       hint != null &&
       (hint.startsWith('正在连接服务器') ||
           hint.contains('正在切换候选') ||
+          hint.contains('正在自动重试') ||
           hint.startsWith('缓冲太久') ||
           hint.startsWith('播放卡死'));
 
@@ -1423,8 +1670,41 @@ class _PlayerPageState extends State<PlayerPage>
     // 播放中报错：有备用候选自动切换保进度（防重复触发），
     // 无备用才报错并带 errorDescription 与逐条诊断。
     if (v.value.hasError) {
-      if (_openDepth > 0 || _candidateSwitching) return;
+      if (_openDepth > 0 || _candidateSwitching || _autoRetrying) return;
       final reason = v.value.errorDescription ?? '播放器报错';
+      // 播放中网络类偶发断连：同地址保进度自动重开（断连 2 次、
+      // 超时 1 次）再考虑切候选/报错，手动重试能播的不用手动。
+      // 位置比上次重试推进 30 秒以上视为已恢复，计数清零；
+      // autoRetry 传满值关掉 _open 内部重试，预算只由这里管，
+      // 防两层重试叠加成九次重开。
+      if (pos - _lastAutoRetryPos > const Duration(seconds: 30)) {
+        _playbackAutoRetries = 0;
+      }
+      final retryLimit = _isTimeoutError(reason) ? 1 : 2;
+      if (_castDevice == null &&
+          _playbackAutoRetries < retryLimit &&
+          _isTransientNetworkError(reason)) {
+        _playbackAutoRetries++;
+        _lastAutoRetryPos = pos;
+        _autoRetrying = true;
+        _hint('网络偶发中断，正在自动重试'
+            '（$_playbackAutoRetries/$retryLimit）…');
+        final retryUrl = _url;
+        final retryHeaders = _headers;
+        unawaited(() async {
+          await Future<void>.delayed(
+              Duration(milliseconds: 700 * _playbackAutoRetries));
+          if (mounted) {
+            await _open(retryUrl, retryHeaders,
+                seekTo: pos, autoRetry: 2);
+          }
+        }()
+            .whenComplete(() {
+          _autoRetrying = false;
+          _clearCandidateHint();
+        }));
+        return;
+      }
       if (_switchCandidateAfterPlaybackFailure(
           reason, pos, '当前线路播放出错')) {
         return;
@@ -1769,36 +2049,54 @@ class _PlayerPageState extends State<PlayerPage>
             ? '正在解析「$line」$epName…'
             : '正在试下一线路「$line」…');
       }
-      ({String url, Map<String, String> headers}) main;
+      late ({String url, Map<String, String> headers}) main;
       var fallbacks = const <({String url, Map<String, String> headers})>[];
-      try {
-        if (widget.fallbackResolver != null) {
-          // 只调一次：返回含主地址的全部候选（第一条为主、
-          // 其余备用），不再调 resolver 重复拉 PlaybackInfo。
-          final cands = await widget
-              .fallbackResolver!(line, epName, rawUrl)
-              .timeout(const Duration(seconds: 15),
-                  onTimeout: () =>
-                      throw Exception('解析超时（15 秒），服务器响应太慢'));
-          if (cands.isEmpty) throw Exception('服务器没有返回可播放地址');
-          main = cands.first;
-          fallbacks = cands.skip(1).toList();
-        } else {
-          final r = await widget.resolver!(line, epName, rawUrl).timeout(
-              _resolveTimeout,
-              onTimeout: () => throw Exception(
-                  '解析超时（${_resolveTimeout.inSeconds} 秒），源站响应太慢'));
-          if (r == null) throw Exception('播放页无直链（源可能失效）');
-          main = r;
+      var resolved = false;
+      // 解析遇网络类偶发错误（断连/重置等快速失败）同线路
+      // 自动重试 1 次再换线路；解析超时已等满 12–15 秒，
+      // 不重试直接换下一线路。
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          if (widget.fallbackResolver != null) {
+            // 返回含主地址的全部候选（第一条为主、其余备用），
+            // 不再调 resolver 重复拉 PlaybackInfo。
+            final cands = await widget
+                .fallbackResolver!(line, epName, rawUrl)
+                .timeout(const Duration(seconds: 15),
+                    onTimeout: () =>
+                        throw Exception('解析超时（15 秒），服务器响应太慢'));
+            if (cands.isEmpty) throw Exception('服务器没有返回可播放地址');
+            main = cands.first;
+            fallbacks = cands.skip(1).toList();
+          } else {
+            final r = await widget.resolver!(line, epName, rawUrl).timeout(
+                _resolveTimeout,
+                onTimeout: () => throw Exception(
+                    '解析超时（${_resolveTimeout.inSeconds} 秒），源站响应太慢'));
+            if (r == null) throw Exception('播放页无直链（源可能失效）');
+            main = r;
+          }
+          resolved = true;
+        } catch (e) {
+          if (attempt == 0 &&
+              mounted &&
+              !_isTimeoutError('$e') &&
+              _isTransientNetworkError('$e')) {
+            _hint('网络偶发中断，正在重新解析「$line」…');
+            await Future<void>.delayed(
+                const Duration(milliseconds: 700));
+            if (!mounted) return;
+            continue;
+          }
+          failures.add('「$line」${_cleanReason('$e')}');
+          if (!mounted) return;
+          if (oi + 1 < order.length) {
+            _hint('「$line」解析失败，正在试下一线路…');
+          }
         }
-      } catch (e) {
-        failures.add('「$line」${_cleanReason('$e')}');
-        if (!mounted) return;
-        if (oi + 1 < order.length) {
-          _hint('「$line」解析失败，正在试下一线路…');
-        }
-        continue;
+        break;
       }
+      if (!resolved) continue;
       if (!mounted) return;
       setState(() {
         _lineIdx = li;
@@ -1849,8 +2147,10 @@ class _PlayerPageState extends State<PlayerPage>
     if (!mounted) return;
     final summary = failures.isEmpty
         ? '播放地址解析失败'
-        : '解析失败（已试 ${failures.length} 条线路）\n${failures.join('\n')}'
-            '\n建议：换一集重试，或检查代理规则是否放行源站域名。';
+        : '播放失败（已试 ${failures.length} 条线路，网络类错误已自动重试）'
+            '\n${failures.join('\n')}'
+            '\n建议：检查网络或代理节点后点重试，或换一集/换线路，'
+            '并确认代理规则放行源站域名。';
     if (_video != null && !initial) {
       // 切集/切线全失败：保留当前播放，只快速提示原因
       setState(() {
@@ -2036,6 +2336,24 @@ class _PlayerPageState extends State<PlayerPage>
     });
   }
 
+  void _persistZoom() {
+    if (!_controls.rememberZoom) return;
+    _controls.savedZoomScale = _zoomScale;
+    _controls.savedZoomDx = _zoomOffset.dx;
+    _controls.savedZoomDy = _zoomOffset.dy;
+    unawaited(_controls.save());
+  }
+
+  void _resetZoom() {
+    setState(() {
+      _zoomScale = 1.0;
+      _zoomOffset = Offset.zero;
+    });
+    _persistZoom();
+    _hint('画面已重置');
+    Future.delayed(const Duration(milliseconds: 600), _clearHint);
+  }
+
   void _toggleControls() {
     setState(() => _showControls = !_showControls);
     if (_showControls) _armHideTimer();
@@ -2141,6 +2459,7 @@ class _PlayerPageState extends State<PlayerPage>
     _saveTimer?.cancel();
     _clockTimer?.cancel();
     _castTimer?.cancel();
+    _danmakuRetryTimer?.cancel();
     _hideTimer?.cancel();
     _skipCountdownTimer?.cancel();
     _verticalHintTimer?.cancel();
@@ -2194,7 +2513,18 @@ class _PlayerPageState extends State<PlayerPage>
   Future<void> _loadDanmaku({bool manual = false}) async {
     if (!widget.record) return;
     final settings = _danmakuSettings ??= await DanmakuSettings.load();
+    // API 清单每次现读：设置里刚添加/切换的 API 立即参与
+    // 自动识别，不用重进播放页。
+    final fresh = await DanmakuSettings.load();
+    settings.apis = fresh.apis;
+    settings.customApiEnabled = fresh.customApiEnabled;
+    settings.mergeApis = fresh.mergeApis;
     if (!settings.enabled) return;
+    if (_danmakuRetryEpisode != _episode) {
+      _danmakuRetryEpisode = _episode;
+      _danmakuRetries = 0;
+      _danmakuRetryTimer?.cancel();
+    }
     final seq = ++_danmakuSeq;
     final episode = _episode;
     // 时长已知时带上校验；未知先拉，起播后 _open 完成会再校一遍
@@ -2254,9 +2584,20 @@ class _PlayerPageState extends State<PlayerPage>
       if (result.needsManual && result.candidates.isNotEmpty) {
         _hint('弹幕匹配不确定，长按「弹幕」手动选择');
         Future.delayed(const Duration(seconds: 3), _clearHint);
+      } else if (_danmakuRetries < 2) {
+        // 无结果多半是接口一时无响应：播放中 15 秒后自动
+        // 重试识别加载（最多 2 次），不用手动点。
+        _danmakuRetries++;
+        _danmakuRetryTimer?.cancel();
+        _danmakuRetryTimer = Timer(const Duration(seconds: 15), () {
+          if (mounted && _danmakuItems.isEmpty && _danmakuOn) {
+            unawaited(_loadDanmaku());
+          }
+        });
       }
       return;
     }
+    _danmakuRetryTimer?.cancel();
     setState(() =>
         _danmakuItems = DanmakuService.transform(result.items, settings));
     final hint = '弹幕 ${result.items.length} 条'
@@ -2423,7 +2764,8 @@ class _PlayerPageState extends State<PlayerPage>
                         subtitle: Text(
                             '相似度 ${(c.score * 100).round()}%'
                             '${c.year != null ? ' · ${c.year}' : ''}'
-                            '${c.episodeCount != null ? ' · ${c.episodeCount}集' : ''}'),
+                            '${c.episodeCount != null ? ' · ${c.episodeCount}集' : ''}'
+                            '${c.apiName.isEmpty ? '' : ' · ${c.apiName}'}'),
                         trailing: const Icon(Icons.chevron_right),
                         onTap: () {
                           Navigator.pop(ctx);
@@ -3024,6 +3366,25 @@ class _PlayerPageState extends State<PlayerPage>
                           onPressed: () => Navigator.pop(context),
                         ),
                       ),
+                      // 解析/起播阶段网速也常驻左上角，持续更新
+                      if (_controls.osdNetSpeed)
+                        Positioned(
+                          top: MediaQuery.of(context).padding.top + 14,
+                          left: 52,
+                          child: IgnorePointer(
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.wifi,
+                                    size: 15, color: Colors.white),
+                                const SizedBox(width: 4),
+                                Text(_netSpeedLabel,
+                                    style: const TextStyle(
+                                        color: Colors.white, fontSize: 13)),
+                              ],
+                            ),
+                          ),
+                        ),
                       Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -3056,6 +3417,9 @@ class _PlayerPageState extends State<PlayerPage>
 
   Widget _buildPlayer(
       BuildContext context, VideoPlayerController v, double width) {
+    // OSD「仅横屏」只管时间/电量等项；网速常驻，竖屏也持续显示
+    final osdLandscapeOk = !_controls.osdOnlyLandscape ||
+        MediaQuery.of(context).orientation == Orientation.landscape;
     final pos = _seekPreview ?? v.value.position;
     final dur = v.value.duration;
     // 跳过胶囊/预览气泡的预计算（Positioned 必须直属 Stack，不能包 Builder）
@@ -3083,7 +3447,9 @@ class _PlayerPageState extends State<PlayerPage>
       fit: StackFit.expand,
       children: [
         Center(
-          child: Transform.scale(
+          child: Transform.translate(
+            offset: _zoomOffset,
+            child: Transform.scale(
             scale: _zoomScale,
             child: RepaintBoundary(
               key: _shotKey,
@@ -3092,6 +3458,7 @@ class _PlayerPageState extends State<PlayerPage>
                     v.value.aspectRatio == 0 ? 16 / 9 : v.value.aspectRatio,
                 child: VideoPlayer(v),
               ),
+            ),
             ),
           ),
         ),
@@ -3121,28 +3488,65 @@ class _PlayerPageState extends State<PlayerPage>
               final pts = _pointers.values.toList();
               _pinchStartDist = (pts[0] - pts[1]).distance;
               _pinchStartScale = _zoomScale;
+              _pinchStartCenter = (pts[0] + pts[1]) / 2;
+              _pinchStartOffset = _zoomOffset;
+              _twoFingerDownAt = DateTime.now();
+              _twoFingerDownCenter = _pinchStartCenter;
+              _twoFingerMoved = false;
             }
           },
           onPointerMove: (e) {
             if (!_pointers.containsKey(e.pointer)) return;
             _pointers[e.pointer] = e.localPosition;
-            if (_controls.pinchZoom && _pointers.length == 2 &&
-                _pinchStartDist > 0) {
+            if (_pointers.length == 2) {
               final pts = _pointers.values.toList();
-              final dist = (pts[0] - pts[1]).distance;
-              setState(() => _zoomScale =
-                  (_pinchStartScale * dist / _pinchStartDist)
-                      .clamp(0.5, 4.0));
-              _hint('画面 ${_zoomScale.toStringAsFixed(1)}x');
+              final center = (pts[0] + pts[1]) / 2;
+              if (_twoFingerDownCenter != null &&
+                  (center - _twoFingerDownCenter!).distance > 12) {
+                _twoFingerMoved = true;
+              }
+              if (_controls.pinchZoom && _pinchStartDist > 0) {
+                final dist = (pts[0] - pts[1]).distance;
+                setState(() {
+                  _zoomScale =
+                      (_pinchStartScale * dist / _pinchStartDist)
+                          .clamp(0.5, 4.0);
+                  if (_controls.pinchMove) {
+                    _zoomOffset =
+                        _pinchStartOffset + (center - _pinchStartCenter);
+                  }
+                });
+                _hint('画面 ${_zoomScale.toStringAsFixed(1)}x');
+              } else if (_controls.pinchMove) {
+                setState(() => _zoomOffset =
+                    _pinchStartOffset + (center - _pinchStartCenter));
+              }
             }
           },
           onPointerUp: (e) {
+            final wasTwo = _pointers.length == 2;
             _pointers.remove(e.pointer);
+            if (wasTwo) {
+              // 双指单击（短按、没移动）重置画面
+              final downAt = _twoFingerDownAt;
+              if (_controls.twoFingerTapReset &&
+                  !_locked &&
+                  !_twoFingerMoved &&
+                  downAt != null &&
+                  DateTime.now().difference(downAt) <
+                      const Duration(milliseconds: 350)) {
+                _resetZoom();
+              } else {
+                _persistZoom();
+              }
+              _twoFingerDownAt = null;
+            }
             if (_pointers.isEmpty) _clearHint();
           },
           onPointerCancel: (e) => _pointers.remove(e.pointer),
           child: GestureDetector(
           behavior: HitTestBehavior.opaque,
+          onTapDown: (d) => _lastTapPos = d.localPosition,
           onTap: () {
             if (_longPressLocked) {
               // 上滑锁定的倍速：点一下恢复
@@ -3154,7 +3558,18 @@ class _PlayerPageState extends State<PlayerPage>
               return;
             }
             if (_locked) return;
-            _toggleControls();
+            final side = _lastTapPos.dx < width / 3 ||
+                _lastTapPos.dx > width * 2 / 3;
+            final action =
+                side ? _controls.singleTapSides : _controls.singleTapCenter;
+            if (action == 'playPause') {
+              v.value.isPlaying ? v.pause() : v.play();
+              _hint(v.value.isPlaying ? '播放' : '暂停');
+              Future.delayed(
+                  const Duration(milliseconds: 600), _clearHint);
+            } else if (action == 'toggleControls') {
+              _toggleControls();
+            }
           },
           onDoubleTapDown: (d) {
             if (_locked && !_controls.lockedAllowGestures) return;
@@ -3163,7 +3578,29 @@ class _PlayerPageState extends State<PlayerPage>
             final action =
                 side ? _controls.doubleTapSides : _controls.doubleTapCenter;
             if (action == 'none') return;
-            if (action == 'playPause' || !side) {
+            if (_controls.hapticDoubleTap) {
+              HapticFeedback.selectionClick();
+            }
+            if (action == 'speed') {
+              // 倍速播放：左半屏用左边倍速、右半屏用右边倍速，再双击恢复
+              final target = x < width / 2
+                  ? _controls.gestureLeftSpeed
+                  : _controls.gestureRightSpeed;
+              if ((_speed - target).abs() < 0.01 &&
+                  _speedBeforeGestureToggle != null) {
+                _speed = _speedBeforeGestureToggle!;
+                _speedBeforeGestureToggle = null;
+              } else {
+                _speedBeforeGestureToggle = _speed;
+                _speed = target;
+              }
+              v.setPlaybackSpeed(_speed);
+              _hint('倍速 ${_speedLabel(_speed)}');
+              Future.delayed(
+                  const Duration(milliseconds: 800), _clearHint);
+              return;
+            }
+            if (action == 'playPause') {
               v.value.isPlaying ? v.pause() : v.play();
               _hint(v.value.isPlaying ? '播放' : '暂停');
               Future.delayed(
@@ -3171,7 +3608,7 @@ class _PlayerPageState extends State<PlayerPage>
               return;
             }
             // 双击两侧快进/快退（时长按操控设置），连点累积松手 seek 一次
-            final step = x < width / 3
+            final step = x < width / 2
                 ? -_controls.backSec
                 : _controls.forwardSec;
             final base = _tapSeekTarget ?? v.value.position;
@@ -3192,7 +3629,11 @@ class _PlayerPageState extends State<PlayerPage>
             });
           },
           onHorizontalDragStart: (d) {
+            if (!_controls.horizontalSeek) return;
             if (_locked || _pointers.length > 1) return;
+            if (_controls.hapticSlideSeek) {
+              HapticFeedback.selectionClick();
+            }
             if (_longPressSpeed) return; // 长按中左右滑调速走 longPressMove
             _draggingSeek = true;
             _dragStartX = d.localPosition.dx;
@@ -3213,15 +3654,47 @@ class _PlayerPageState extends State<PlayerPage>
             setState(() => _seekPreview = null);
             _draggingSeek = false;
           },
+          onVerticalDragStart: (d) {
+            _verticalDragAccum = 0;
+            _verticalSwitchFired = false;
+          },
           onVerticalDragUpdate: (d) {
             if (_locked || _pointers.length > 1) return;
-            // 全屏（横屏）上下滑动才调音量亮度
-            if (!_controls.verticalVolumeBrightness) return;
             final size = MediaQuery.of(context).size;
-            if (size.width <= size.height) return;
+            if (size.width <= size.height) return; // 横屏才生效
+            final x = d.localPosition.dx;
+            final centerZone = _controls.verticalCenterSwitchMedia &&
+                x >= width / 3 &&
+                x <= width * 2 / 3;
+            if (centerZone) {
+              // 中间垂直滑动切换媒体：上滑下一集、下滑上一集
+              _verticalDragAccum += d.delta.dy;
+              if (!_verticalSwitchFired &&
+                  _verticalDragAccum.abs() > 80) {
+                _verticalSwitchFired = true;
+                if (_verticalDragAccum < 0 && _hasNext) {
+                  _hint('下一集');
+                  _playEpisode(_lineIdx, _epIdx + 1);
+                } else if (_verticalDragAccum > 0 && _hasPrev) {
+                  _hint('上一集');
+                  _playEpisode(_lineIdx, _epIdx - 1);
+                } else {
+                  _hint(_verticalDragAccum < 0 ? '已是最后一集' : '已是第一集');
+                  Future.delayed(
+                      const Duration(milliseconds: 600), _clearHint);
+                }
+              }
+              return;
+            }
+            // 左边亮度、右边音量（中间切换开启时按三等分，否则半屏）
+            final leftZone = _controls.verticalCenterSwitchMedia
+                ? x < width / 3
+                : x < width / 2;
+            if (leftZone && !_controls.verticalLeftBrightness) return;
+            if (!leftZone && !_controls.verticalRightVolume) return;
             final dy = -d.delta.dy / 200;
             _verticalHintTimer?.cancel();
-            if (d.localPosition.dx < width / 2) {
+            if (leftZone) {
               // 亮度为画面遮罩模拟（零新依赖，不改系统亮度），
               // 松手存入操控设置，下次播放沿用。
               setState(() {
@@ -3248,10 +3721,17 @@ class _PlayerPageState extends State<PlayerPage>
           onLongPressStart: (d) {
             if (!_controls.longPressFast) return;
             if (_locked && !_controls.lockedAllowGestures) return;
+            if (_controls.hapticLongPress) {
+              HapticFeedback.mediumImpact();
+            }
             _longPressSpeed = true;
             _longPressLocked = false;
             _speedBeforeLongPress = _speed;
-            _longPressCurrentSpeed = _controls.longPressSpeed;
+            // 左半屏用左边倍速、右半屏用右边倍速（手势页设置）
+            _longPressBaseSpeed = d.localPosition.dx < width / 2
+                ? _controls.gestureLeftSpeed
+                : _controls.gestureRightSpeed;
+            _longPressCurrentSpeed = _longPressBaseSpeed;
             _longPressStart = d.localPosition;
             v.setPlaybackSpeed(_longPressCurrentSpeed);
             if (_controls.promptSeek) {
@@ -3275,7 +3755,7 @@ class _PlayerPageState extends State<PlayerPage>
             if (_controls.longPressSlideAdjust) {
               // 左右滑动调速：每 40px 一档
               final steps = (dx / 40).round();
-              final s = (_controls.longPressSpeed + steps * 0.5)
+              final s = (_longPressBaseSpeed + steps * 0.5)
                   .clamp(0.5, 8.0);
               if (s != _longPressCurrentSpeed) {
                 _longPressCurrentSpeed = s;
@@ -3612,9 +4092,11 @@ class _PlayerPageState extends State<PlayerPage>
                             child: InkWell(
                               onTap: _toggleDanmaku,
                               onLongPress: _showDanmakuSettings,
-                              child: Container(
-                                width: 26,
-                                height: 26,
+                              child: Padding(
+                                padding: const EdgeInsets.all(4),
+                                child: Container(
+                                width: 20,
+                                height: 20,
                                 alignment: Alignment.center,
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
@@ -3628,11 +4110,12 @@ class _PlayerPageState extends State<PlayerPage>
                                         color: _danmakuOn
                                             ? Colors.white
                                             : Colors.white38,
-                                        fontSize: 12,
+                                        fontSize: 10,
                                         decoration: _danmakuOn
                                             ? null
                                             : TextDecoration.lineThrough,
                                         decorationColor: Colors.white38)),
+                                ),
                               ),
                             ),
                           ),
@@ -3705,6 +4188,17 @@ class _PlayerPageState extends State<PlayerPage>
                                             dur.inMilliseconds)
                                         .clamp(0.0, 1.0),
                                 onChanged: (value) {
+                                  if (_controls.hapticSeekBarDrag) {
+                                    final nowH = DateTime.now();
+                                    if (_lastSeekBarHaptic == null ||
+                                        nowH.difference(
+                                                _lastSeekBarHaptic!) >
+                                            const Duration(
+                                                milliseconds: 120)) {
+                                      _lastSeekBarHaptic = nowH;
+                                      HapticFeedback.selectionClick();
+                                    }
+                                  }
                                   final target = Duration(
                                       milliseconds:
                                           (value * dur.inMilliseconds)
@@ -3798,7 +4292,11 @@ class _PlayerPageState extends State<PlayerPage>
                             ? () => _playEpisode(_lineIdx, _epIdx - 1)
                             : null,
                       ),
-                      IconButton(
+                      GestureDetector(
+                        onLongPress: _controls.longPressPlayPauseExit
+                            ? () => unawaited(_exitWithPip())
+                            : null,
+                        child: IconButton(
                         tooltip: v.value.isPlaying ? '暂停' : '播放',
                         icon: Icon(
                             v.value.isPlaying
@@ -3810,6 +4308,7 @@ class _PlayerPageState extends State<PlayerPage>
                           v.value.isPlaying ? v.pause() : v.play();
                           _armHideTimer();
                         },
+                        ),
                       ),
                       if (_controls.buttonVisible('next'))
                         IconButton(
@@ -3844,9 +4343,7 @@ class _PlayerPageState extends State<PlayerPage>
         // 项/背景/字号/仅横屏按 OSD 设置；CPU 内核不提供，不显示。
         if (!_showControls &&
             _osdAnyEnabled &&
-            (!_controls.osdOnlyLandscape ||
-                MediaQuery.of(context).orientation ==
-                    Orientation.landscape))
+            (osdLandscapeOk || _controls.osdNetSpeed))
           Positioned(
             left: 12,
             top: MediaQuery.of(context).padding.top + 8,
@@ -3863,17 +4360,19 @@ class _PlayerPageState extends State<PlayerPage>
                     : null,
                 child: Text(
                   [
-                    if (_controls.osdTime) _clockLabel,
-                    if (_controls.osdFps) _fpsLabel,
+                    if (osdLandscapeOk && _controls.osdTime) _clockLabel,
+                    if (osdLandscapeOk && _controls.osdFps) _fpsLabel,
                     if (_controls.osdNetSpeed)
                       '$_netSpeedLabel${!_netMeasured && _netBps > 0 ? ' 估算' : ''}',
-                    if (_controls.osdPlaySpeed)
+                    if (osdLandscapeOk && _controls.osdPlaySpeed)
                       _speedLabel(_longPressSpeed
                           ? _longPressCurrentSpeed
                           : _speed),
-                    if (_controls.osdPlayTime)
+                    if (osdLandscapeOk && _controls.osdPlayTime)
                       '${_fmt(pos.inSeconds)}/${_fmt(dur.inSeconds)}',
-                    if (_controls.osdBattery && _batteryLevel != null)
+                    if (osdLandscapeOk &&
+                        _controls.osdBattery &&
+                        _batteryLevel != null)
                       '$_batteryLevel%',
                   ].join('  '),
                   style: TextStyle(

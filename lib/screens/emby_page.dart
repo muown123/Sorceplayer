@@ -10,12 +10,15 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/models.dart';
 import '../services/cover_image.dart';
 import '../services/emby_spider.dart';
+import '../services/icon_library.dart';
 import '../services/source_config.dart';
 import '../services/store.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/expandable_title.dart';
 import '../widgets/glass.dart';
 import '../widgets/responsive.dart';
 import 'emby_add_page.dart';
+import 'icon_library_page.dart';
 import 'player_page.dart';
 import 'source_config_page.dart';
 
@@ -84,7 +87,11 @@ class EmbyPage extends StatefulWidget {
   /// 是否当前 tab：IndexedStack 预建，首次可见才拉数据，
   /// 不在 App 启动时就连服务器。
   final bool active;
-  const EmbyPage({super.key, this.active = true});
+
+  /// 指定服务器地址时直接进入该服务器首页（首页左上选源
+  /// 选中 Emby 后直达，不停在服务器列表二次进入）。
+  final String initialServer;
+  const EmbyPage({super.key, this.active = true, this.initialServer = ''});
 
   @override
   State<EmbyPage> createState() => _EmbyPageState();
@@ -168,6 +175,13 @@ class _EmbyPageState extends State<EmbyPage> {
     });
     // 不自动进某个服：停在资源库服务器列表，点服直达其首页。
     _refreshServerMeta();
+    // 首页选源指定了服务器：直接进入其首页（加密服仍先验 PIN，
+    // 取消则停在服务器列表）。
+    if (widget.initialServer.isNotEmpty && !_entered) {
+      final target =
+          servers.where((e) => e.server == widget.initialServer).firstOrNull;
+      if (target != null) _enterServer(target);
+    }
   }
 
   /// 资源库卡片数据：在线探测 + 备用线路数 + 统计缓存刷新 +
@@ -248,6 +262,27 @@ class _EmbyPageState extends State<EmbyPage> {
       _entered = false;
     });
     _refreshServerMeta();
+  }
+
+  // 服务器首页是同一页内的状态切换（_entered），不是新路由：
+  // 资源库 tab 内没有可 pop 的路由，Cupertino 边缘左滑
+  // 无处可退。返回必须走这里：首页选源直达（initialServer）
+  // 退出整页，其余先回服务器列表。防边缘手势与按钮重复触发。
+  bool _backing = false;
+  double _edgeDragDx = 0;
+
+  Future<void> _handleBack() async {
+    if (_backing || !_entered) return;
+    _backing = true;
+    try {
+      if (widget.initialServer.isNotEmpty && Navigator.canPop(context)) {
+        Navigator.pop(context);
+      } else {
+        await _backToList();
+      }
+    } finally {
+      _backing = false;
+    }
   }
 
   int _loadSeq = 0;
@@ -432,15 +467,12 @@ class _EmbyPageState extends State<EmbyPage> {
           ),
           for (final s in _servers)
             ListTile(
-              leading: Icon(Icons.dns_outlined,
-                  color: s.server == _current?.server
-                      ? Theme.of(ctx).colorScheme.primary
-                      : null),
+              leading: EmbyServerIcon(server: s),
               title: Text(s.name),
-              subtitle: Text(
-                  [s.server, if (s.remark.isNotEmpty) s.remark].join(' · '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis),
+              subtitle: s.remark.isEmpty
+                  ? null
+                  : Text(s.remark,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
               trailing: Row(mainAxisSize: MainAxisSize.min, children: [
                 if (s.server == _current?.server)
                   Icon(Icons.check,
@@ -803,7 +835,7 @@ class _EmbyPageState extends State<EmbyPage> {
                           style: const TextStyle(
                               color: Colors.white,
                               fontSize: 20,
-                              fontWeight: FontWeight.w800)),
+                              fontWeight: FontWeight.w400)),
                     ),
                   ),
                   const SizedBox(height: 2),
@@ -1061,26 +1093,9 @@ class _EmbyPageState extends State<EmbyPage> {
                     ]),
                   ),
                   const SizedBox(width: 8),
-                  // 右上图标：自定义 emoji/单字，默认绿色播放标
-                  Container(
-                    width: 42,
-                    height: 42,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: s.icon.isEmpty
-                          ? const Color(0xFF1FA855).withValues(alpha: 0.92)
-                          : tint.withValues(alpha: dark ? 0.85 : 0.25),
-                    ),
-                    child: s.icon.isEmpty
-                        ? const Icon(Icons.play_arrow,
-                            color: Colors.white, size: 24)
-                        : Text(s.icon,
-                            style: TextStyle(
-                                fontSize: s.icon.length > 1 ? 15 : 20,
-                                fontWeight: FontWeight.w700,
-                                color: dark ? Colors.white : fg)),
-                  ),
+                  // 右上图标：自定义图片/emoji，未自定义默认
+                  // Emby 绿色播放标（与首页选源列表同步）。
+                  EmbyServerIcon(server: s, tint: tint, fg: fg, dark: dark),
                 ],
               ),
               SizedBox(
@@ -1139,6 +1154,16 @@ class _EmbyPageState extends State<EmbyPage> {
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
           children: [
             Row(children: [
+              // 被 push 进来时（非资源库 tab）给明确返回按钮，
+              // 不只靠边缘左滑；tab 内是根页不显示。
+              if (Navigator.canPop(context)) ...[
+                IconButton.filledTonal(
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.arrow_back),
+                  tooltip: '返回',
+                ),
+                const SizedBox(width: 8),
+              ],
               const Expanded(
                 child: Text('资源库',
                     style:
@@ -1413,7 +1438,8 @@ class _EmbyPageState extends State<EmbyPage> {
     }
   }
 
-  /// 修改图标：预设 emoji/首字 + 卡片色调，也可自填 1-2 个字。
+  /// 修改图标：图标库选图/图片链接/预设 emoji/自填字 + 卡片色调。
+  /// 未自定义（空）显示默认 Emby 绿色播放标。
   Future<void> _editIcon(EmbyServer s) async {
     const presets = ['🎬', '🍿', '📺', '⭐', '❤️', '🔥', '🐱', '👑', '🎮', '🎵'];
     var pickedIcon = s.icon;
@@ -1441,6 +1467,28 @@ class _EmbyPageState extends State<EmbyPage> {
                       selected: pickedIcon == e,
                       onSelected: (_) => setLocal(() => pickedIcon = e),
                     ),
+                ]),
+                const SizedBox(height: 14),
+                Row(children: [
+                  // 当前图标预览（图片/emoji/默认绿标）
+                  EmbyServerIcon(server: s.copyWith(icon: pickedIcon)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.collections_outlined),
+                      label: const Text('从图标库选择'),
+                      onPressed: () async {
+                        final picked = await Navigator.push<String>(
+                          ctx,
+                          MaterialPageRoute(
+                              builder: (_) => const IconLibraryPage()),
+                        );
+                        if (picked != null && picked.isNotEmpty) {
+                          setLocal(() => pickedIcon = picked);
+                        }
+                      },
+                    ),
+                  ),
                 ]),
                 const SizedBox(height: 14),
                 TextField(
@@ -1656,7 +1704,9 @@ class _EmbyPageState extends State<EmbyPage> {
           : _serverList());
     }
     return PopScope(
-      canPop: false,
+      // 从首页选源直达时返回即退出本页；资源库 tab 内
+      // 返回先回服务器列表。
+      canPop: widget.initialServer.isNotEmpty,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _backToList();
       },
@@ -1744,15 +1794,42 @@ class _EmbyPageState extends State<EmbyPage> {
               ],
             ),
           ),
-        // 顶栏参考图：服名胶囊左上（左距 16、高 44，紧贴状态栏
-        // 下方与时间行同高，不再下移），右侧搜索+收藏心圆形按钮
-        // 同高对齐。无整条底栏，海报从其下透出；返回走左滑或
-        // 服名菜单里的「返回资源库列表」。
+        // 左边缘返回手势：服首页不是新路由，系统边缘左滑
+        // 无路由可退（曾把人困在服里退不出来），这里自备
+        // 24dp 边缘条：右拖过阈值/快速右甩即返回。只认
+        // 横向拖动，点按与竖滑透传给下层列表/海报。
+        // 首页选源直达时是真路由，系统手势可用，不叠加。
+        if (widget.initialServer.isEmpty)
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            width: 24,
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onHorizontalDragStart: (_) => _edgeDragDx = 0,
+              onHorizontalDragUpdate: (d) => _edgeDragDx += d.delta.dx,
+              onHorizontalDragEnd: (d) {
+                final v = d.primaryVelocity ?? 0;
+                if (_edgeDragDx > 70 || (_edgeDragDx > 24 && v > 350)) {
+                  _handleBack();
+                }
+                _edgeDragDx = 0;
+              },
+              onHorizontalDragCancel: () => _edgeDragDx = 0,
+            ),
+          ),
+        // 顶栏：返回圆钮 + 服名胶囊左上（左距 16、高 44），
+        // 右侧搜索+收藏心圆形按钮同高对齐。整排在状态栏下方，
+        // 不与时间/电池重叠。无整条底栏，海报从其下透出。
+        // 返回按钮常驻可见，不再只藏在服名菜单里。
         Positioned(
-          top: 4,
+          top: MediaQuery.paddingOf(context).top + 4,
           left: 16,
           right: 16,
           child: Row(children: [
+            _topCircle(Icons.arrow_back, '返回', _handleBack),
+            const SizedBox(width: 10),
             GestureDetector(
               onTap: _switchServer,
               child: ClipRRect(
@@ -1781,7 +1858,7 @@ class _EmbyPageState extends State<EmbyPage> {
                       ),
                       const SizedBox(width: 8),
                       ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 150),
+                        constraints: const BoxConstraints(maxWidth: 110),
                         child: Text(_current?.name ?? '资源库',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -2104,8 +2181,10 @@ class _EmbySearchPageState extends State<_EmbySearchPage> {
                               ),
                             ),
                           ),
-                          title: Text(item.name),
-                          subtitle: Text(item.metaLine),
+                          title: Text(item.name,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(item.metaLine,
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
                           onTap: () => Navigator.push(
                             context,
                             MaterialPageRoute(
@@ -2257,6 +2336,30 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     );
   }
 
+  static String _fmtPos(int sec) {
+    if (sec <= 0) return '';
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
+    final r = sec % 60;
+    final mm = h > 0 ? m.toString().padLeft(2, '0') : '$m';
+    return '${h > 0 ? '$h:' : ''}$mm:${r.toString().padLeft(2, '0')}';
+  }
+
+  /// 继续播放目标条目（与 _playMain 同一判定）：剧集取首个有续播
+  /// 位置且未看完的集，电影取自身；无续播返回 null。
+  EmbyItem? get _resumeItem {
+    final seasons = _detail?.seasons ?? const [];
+    if (seasons.isEmpty) {
+      return _item.positionSec > 0 ? _item : null;
+    }
+    for (final s in seasons) {
+      for (final e in s.episodes) {
+        if (e.positionSec > 0 && !e.played) return e;
+      }
+    }
+    return null;
+  }
+
   void _playMain() {
     final seasons = _detail?.seasons ?? const [];
     if (seasons.isEmpty) {
@@ -2301,7 +2404,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
       } else if (v.height > 0) {
         parts.add('${v.height}P');
       }
-      if (v.videoRange.isNotEmpty) parts.add(v.videoRange);
+      if (v.rangeLabel.isNotEmpty) parts.add(v.rangeLabel);
       if (v.frameRate >= 1 && v.frameRate <= 240)
         parts.add('${v.frameRate.round()}FPS');
     }
@@ -2465,7 +2568,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           if (st.frameRate >= 1 && st.frameRate <= 240)
             ('帧率', '${st.frameRate.toStringAsFixed(1)} fps'),
           if (st.bitrate > 0) ('比特率', '${(st.bitrate / 1000).round()}kbps'),
-          if (st.videoRange.isNotEmpty) ('动态范围', st.videoRange),
+          if (st.rangeLabel.isNotEmpty) ('动态范围', st.rangeLabel),
           if (st.profile.isNotEmpty) ('配置', st.profile),
           if (st.language.isNotEmpty) ('语言', _langZh(st.language)),
           if (st.channelLayout.isNotEmpty) ('布局', st.channelLayout),
@@ -2615,14 +2718,14 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     final seasons = _detail?.seasons ?? const [];
     final seasonIdx =
         seasons.isEmpty ? 0 : _seasonIndex.clamp(0, seasons.length - 1);
-    final hasResume = _item.positionSec > 0 ||
-        seasons.any((s) => s.episodes.any((e) => e.positionSec > 0));
+    final resumeItem = _resumeItem;
     return Scaffold(
       body: Stack(children: [
         ListView(
-        padding: const EdgeInsets.only(bottom: 120),
+        // top 明确为 0：封面顶到屏幕最上（含状态栏后方）
+        padding: const EdgeInsets.only(top: 0, bottom: 120),
         children: [
-          // 背景大图（返回/搜索在固定毛玻璃顶栏，见下）
+          // 背景大图接顶（返回/搜索浮在封面上，见下）
           Stack(children: [
             AspectRatio(
               aspectRatio: 4 / 5,
@@ -2640,7 +2743,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
                       colors: [
-                        Colors.black.withValues(alpha: 0.22),
+                        Colors.black.withValues(alpha: 0.35),
                         Colors.transparent,
                         Theme.of(context)
                             .scaffoldBackgroundColor
@@ -2657,7 +2760,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
               left: 24,
               right: 24,
               bottom: 8,
-              child: Text(_item.name,
+              child: ExpandableTitle(_item.name,
                   textAlign: TextAlign.center,
                   style: const TextStyle(
                       fontSize: 34, fontWeight: FontWeight.w800)),
@@ -2687,8 +2790,16 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             child: FilledButton.icon(
               onPressed: _detail == null ? null : _playMain,
               icon: const Icon(Icons.play_arrow, size: 22),
-              label: Text(hasResume ? '继续播放' : '播放',
-                  style: const TextStyle(fontSize: 17)),
+              label: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                    resumeItem == null
+                        ? '播放'
+                        : (resumeItem.runtimeSec > resumeItem.positionSec
+                            ? '继续播放 ${_fmtPos(resumeItem.positionSec)} / 共 ${_fmtPos(resumeItem.runtimeSec)}'
+                            : '继续播放 ${_fmtPos(resumeItem.positionSec)}'),
+                    style: const TextStyle(fontSize: 17)),
+              ),
               style: FilledButton.styleFrom(
                 minimumSize: const Size.fromHeight(48),
                 shape: RoundedRectangleBorder(
@@ -2908,25 +3019,24 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           ..._mediaCards(),
         ],
         ),
+        // 封面接顶：返回/搜索直接浮在封面上，不再单独一排灰底顶栏
         Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
-          child: StickyGlassTopBar(
-            child: Row(children: [
-              IconButton.filledTonal(
-                onPressed: () => Navigator.pop(context),
-                icon: const Icon(Icons.arrow_back_ios_new),
-                tooltip: '返回',
-              ),
-              const Spacer(),
-              IconButton.filledTonal(
-                onPressed: _searchDetail,
-                icon: const Icon(Icons.search),
-                tooltip: '搜索',
-              ),
-            ]),
-          ),
+          top: MediaQuery.paddingOf(context).top + 4,
+          left: 16,
+          right: 16,
+          child: Row(children: [
+            IconButton.filledTonal(
+              onPressed: () => Navigator.pop(context),
+              icon: const Icon(Icons.arrow_back_ios_new),
+              tooltip: '返回',
+            ),
+            const Spacer(),
+            IconButton.filledTonal(
+              onPressed: _searchDetail,
+              icon: const Icon(Icons.search),
+              tooltip: '搜索',
+            ),
+          ]),
         ),
       ]),
     );

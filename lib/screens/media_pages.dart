@@ -7,12 +7,14 @@ import 'package:file_picker/file_picker.dart'
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
+import '../widgets/expandable_title.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../services/cover_image.dart';
+import '../services/discover_layout.dart';
 import '../services/hd_image.dart';
 import '../services/favorites.dart';
 import '../services/plugin_registry.dart';
@@ -884,6 +886,10 @@ class _MediaHomePageState extends State<MediaHomePage> {
   bool _loading = true;
   String? _error;
 
+  /// 源首页继续阅读 / 收藏显隐（设置里可关，默认显示）。
+  bool _showContinue = true;
+  bool _showFavorites = true;
+
   /// 加载步骤（崩溃/卡死时页面能看出卡在哪一步）。
   String _step = '';
   final _searchCtl = TextEditingController();
@@ -918,6 +924,9 @@ class _MediaHomePageState extends State<MediaHomePage> {
       _entries = widget.onlyEntry != null
           ? [widget.onlyEntry!]
           : await MediaSources.load(kind);
+      final toggles = await DiscoverLayout.loadMediaHomeToggles();
+      _showContinue = toggles.continueReading;
+      _showFavorites = toggles.favorites;
       final progressF = _loadProgress();
       final favsF = _loadMediaFavs();
       _progress = (await progressF)
@@ -1121,49 +1130,60 @@ class _MediaHomePageState extends State<MediaHomePage> {
     ));
   }
 
-  Widget _sectionTitle(String title) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
+  /// [compact] 给继续阅读/收藏用：标题小一号、上下收窄，
+  /// 把版面让给源本身的内容。
+  Widget _sectionTitle(String title, {bool compact = false}) => Padding(
+        padding: compact
+            ? const EdgeInsets.fromLTRB(16, 12, 16, 6)
+            : const EdgeInsets.fromLTRB(16, 20, 16, 10),
         child: Row(
           children: [
             Text(title,
-                style:
-                    TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+                style: TextStyle(
+                    fontSize: compact ? 16 : 20,
+                    fontWeight: FontWeight.w600)),
             const Spacer(),
             Icon(Icons.chevron_right,
+                size: compact ? 20 : null,
                 color: Theme.of(context).colorScheme.onSurfaceVariant),
           ],
         ),
       );
 
+  /// [compact] = 继续阅读/收藏的小卡：68 宽、封面 68×90（音乐方图
+  /// 68×68）、标题单行；默认大卡只给浏览网格用。
   Widget _posterCard({
     required String title,
     required String cover,
     required String subtitle,
     required VoidCallback onTap,
+    bool compact = false,
   }) {
+    final w = compact ? 68.0 : 112.0;
+    final h = compact ? (_isMusic ? 68.0 : 90.0) : 150.0;
     return GestureDetector(
       onTap: onTap,
       child: SizedBox(
-        width: 112,
+        width: w,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             ClipRRect(
-              borderRadius: BorderRadius.circular(12),
-              child: _cover(cover, width: 112, height: 150),
+              borderRadius: BorderRadius.circular(compact ? 8 : 12),
+              child: _cover(cover, width: w, height: h),
             ),
-            const SizedBox(height: 6),
+            SizedBox(height: compact ? 4 : 6),
             Text(title,
-                maxLines: 2,
+                maxLines: compact ? 1 : 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 14)),
+                style: TextStyle(fontSize: compact ? 12 : 14)),
             if (subtitle.isNotEmpty)
               Text(subtitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style:
                       TextStyle(
-                          fontSize: 12,
+                          fontSize: compact ? 11 : 12,
                           color: Theme.of(context)
                               .colorScheme
                               .onSurfaceVariant)),
@@ -1266,15 +1286,18 @@ class _MediaHomePageState extends State<MediaHomePage> {
               onRefresh: () async { IdjMedia.clearResultCache(); await _loadAll(); },
               child: ListView(
                 children: [
-                  if (!_isMusic && _progress.isNotEmpty) ...[
-                    _sectionTitle(_isAudiobook ? '继续听' : '继续阅读'),
+                  // 继续阅读/收藏只占小一行（封面 68×90、标题单行），
+                  // 版面主要给下面的源内容；设置里可整栏关掉。
+                  if (!_isMusic && _showContinue && _progress.isNotEmpty) ...[
+                    _sectionTitle(_isAudiobook ? '继续听' : '继续阅读',
+                        compact: true),
                     SizedBox(
-                      height: 205,
+                      height: 126,
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         itemCount: _progress.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 12),
+                        separatorBuilder: (_, __) => const SizedBox(width: 10),
                         itemBuilder: (ctx, i) {
                           final e = _progress[i];
                           return _posterCard(
@@ -1282,20 +1305,22 @@ class _MediaHomePageState extends State<MediaHomePage> {
                             cover: '${e['cover'] ?? ''}',
                             subtitle: '${e['chapterName'] ?? ''}',
                             onTap: () => _openProgress(e),
+                            compact: true,
                           );
                         },
                       ),
                     ),
                   ],
-                  if (_favs.isNotEmpty) ...[
-                    _sectionTitle(_isMusic ? '我喜欢的歌曲' : '收藏'),
+                  if (_showFavorites && _favs.isNotEmpty) ...[
+                    _sectionTitle(_isMusic ? '我喜欢的歌曲' : '收藏',
+                        compact: true),
                     SizedBox(
-                      height: 205,
+                      height: _isMusic ? 104 : 126,
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
                         padding: const EdgeInsets.symmetric(horizontal: 16),
                         itemCount: _favs.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 12),
+                        separatorBuilder: (_, __) => const SizedBox(width: 10),
                         itemBuilder: (ctx, i) {
                           final e = _favs[i];
                           return _posterCard(
@@ -1303,6 +1328,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                             cover: '${e['cover'] ?? ''}',
                             subtitle: '${e['pluginName'] ?? ''}',
                             onTap: () => _openProgress(e),
+                            compact: true,
                           );
                         },
                       ),
@@ -1874,17 +1900,28 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     );
   }
 
-  /// 点预览图进阅读对应页（全屏浮出，左右滑翻本章）。
+  /// 点预览图进阅读对应页（全屏浮出，左右滑翻本章，下滑关闭回去）。
   void _openPreviewImage(int i) {
     Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => ComicImageViewerPage(
+      PageRouteBuilder<void>(
+        // 透明路由：下滑关闭时能看到底下的详情页。
+        opaque: false,
+        transitionDuration: const Duration(milliseconds: 260),
+        pageBuilder: (_, __, ___) => ComicImageViewerPage(
           images: _previewImages,
           initialIndex: i,
           title: '$_title · ${_chapters[_previewIndex].name}',
           onSaveToAlbum: _savePreviewToAlbum,
           onDownloadOffline: _downloadPreviewOffline,
+        ),
+        transitionsBuilder: (_, anim, __, child) => FadeTransition(
+          opacity: anim,
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.92, end: 1).animate(
+                CurvedAnimation(parent: anim, curve: Curves.easeOut)),
+            child: child,
+          ),
         ),
       ),
     );
@@ -2066,14 +2103,14 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                       children: [
                         ClipRRect(
                           borderRadius: BorderRadius.circular(12),
-                          child: _cover(_coverUrl, width: 110, height: 148),
+                          child: _cover(_coverUrl, width: 132, height: 178),
                         ),
                         const SizedBox(width: 16),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(_title,
+                              ExpandableTitle(_title,
                                   style: const TextStyle(
                                       fontSize: 20,
                                       fontWeight: FontWeight.w600)),
@@ -2089,57 +2126,91 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                               Text('共 ${_chapters.length} 章 · ${widget.plugin.name}',
                                   style:
                                       TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
-                              const SizedBox(height: 14),
-                              FilledButton.icon(
-                                onPressed: _chapters.isEmpty
-                                    ? null
-                                    : () => _openChapter(
-                                        continueIndex < 0 ? 0 : continueIndex),
-                                icon: Icon(widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook
-                                    ? Icons.headphones
-                                    : Icons.play_arrow),
-                                label: Text(_progress == null
-                                    ? (widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook
-                                        ? '开始收听'
-                                        : '开始阅读')
-                                    : '${widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}'),
-                              ),
-                              const SizedBox(height: 8),
-                              OutlinedButton.icon(
-                                onPressed: _chapters.isEmpty
-                                    ? null
-                                    : () {
-                                        final cur = continueIndex < 0
-                                            ? 0
-                                            : continueIndex;
-                                        if (widget.kind == MediaKind.comic) {
-                                          showComicDownloadSheet(
-                                            context,
-                                            plugin: widget.plugin,
-                                            itemId: widget.item.id,
-                                            title: _title,
-                                            cover: _coverUrl,
-                                            chapters: _chapters,
-                                            currentIndex: cur,
-                                            onDone: _load,
-                                          );
-                                        } else {
-                                          _downloadChapter(cur);
-                                        }
-                                      },
-                                icon: const Icon(Icons.download),
-                                label: Text(widget.kind == MediaKind.comic
-                                    ? '下载（可选章节）'
-                                    : '下载本章到离线缓存'),
-                              ),
                             ],
                           ),
                         ),
                       ],
                     ),
+                    const SizedBox(height: 14),
+                    // 继续阅读 / 下载横向并排，两个都收窄（不占满整行）：
+                    // 紧凑内边距 + 短文案，长章名省略。
+                    Row(
+                      children: [
+                        Flexible(
+                          child: FilledButton.icon(
+                            style: FilledButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 8),
+                              minimumSize: Size.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              textStyle: const TextStyle(fontSize: 14),
+                            ),
+                            onPressed: _chapters.isEmpty
+                                ? null
+                                : () => _openChapter(
+                                    continueIndex < 0 ? 0 : continueIndex),
+                            icon: Icon(
+                                widget.plugin.audio ||
+                                        widget.audiobook ||
+                                        widget.kind == MediaKind.audiobook
+                                    ? Icons.headphones
+                                    : Icons.play_arrow,
+                                size: 18),
+                            label: Text(
+                                _progress == null
+                                    ? (widget.plugin.audio ||
+                                            widget.audiobook ||
+                                            widget.kind ==
+                                                MediaKind.audiobook
+                                        ? '开始收听'
+                                        : '开始阅读')
+                                    : '${widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 8),
+                            minimumSize: Size.zero,
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            textStyle: const TextStyle(fontSize: 14),
+                          ),
+                          onPressed: _chapters.isEmpty
+                              ? null
+                              : () {
+                                  final cur =
+                                      continueIndex < 0 ? 0 : continueIndex;
+                                  if (widget.kind == MediaKind.comic) {
+                                    showComicDownloadSheet(
+                                      context,
+                                      plugin: widget.plugin,
+                                      itemId: widget.item.id,
+                                      title: _title,
+                                      cover: _coverUrl,
+                                      chapters: _chapters,
+                                      currentIndex: cur,
+                                      onDone: _load,
+                                    );
+                                  } else {
+                                    _downloadChapter(cur);
+                                  }
+                                },
+                          icon: const Icon(Icons.download, size: 18),
+                          label: const Text('下载'),
+                        ),
+                      ],
+                    ),
                     if (_desc.isNotEmpty) ...[
                       SizedBox(height: 16),
-                      Text(_desc,
+                      // 简介太长只留 6 行省略号，点正文/「展开全文」
+                      // 看全文，再点收起；不超 6 行不显示展开提示。
+                      // 漫画/小说/听书详情共用此页，一并生效。
+                      ExpandableTitle(_desc,
+                          maxLines: 6,
+                          showExpandLabel: true,
                           style: TextStyle(
                               color: Theme.of(context).colorScheme.onSurfaceVariant,
                               height: 1.5)),
@@ -2552,11 +2623,13 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
   }
 
   /// 点击单图浮出：全屏查看，左右滑动翻页、双指/双击缩放，
-  /// 长按或顶栏按钮可下载单张（相册/离线）。
+  /// 下滑关闭回去，长按或顶栏按钮可下载单张（相册/离线）。
   void _openImageViewer(int i) {
     Navigator.push(
       context,
       PageRouteBuilder<void>(
+        // 透明路由：下滑关闭时能看到底下的阅读页。
+        opaque: false,
         transitionDuration: const Duration(milliseconds: 260),
         pageBuilder: (_, __, ___) => ComicImageViewerPage(
           images: _images,
@@ -2584,6 +2657,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                     child: _images[i].url.startsWith('file://')
                         ? Image.file(
                             File(TvBox.filePath(_images[i].url)),
+                            width: double.infinity,
                             fit: BoxFit.fitWidth,
                             errorBuilder: (_, __, ___) => const SizedBox(
                               height: 160,
@@ -2595,6 +2669,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                         : CoverImage(
                             url: _images[i].url,
                             headers: _images[i].headers,
+                            width: double.infinity,
                             fit: BoxFit.fitWidth,
                             cacheDirName: 'comic_cache',
                             maxBytes: 25 * 1024 * 1024,
@@ -2641,7 +2716,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                       style: const TextStyle(color: Colors.orangeAccent)))
               : Builder(
                   builder: (ctx) {
-                    // iPad：>=1000dp 双页并排，700~1000 限宽居中单页。
+                    // iPad：>=1000dp 双页并排，其余单页。
+                    // 两边不留边：图片贴边全宽（双页中间也不留缝）。
                     final w = MediaQuery.sizeOf(ctx).width;
                     final doublePage = w >= 1000;
                     final rows =
@@ -2649,10 +2725,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                     return ListView.builder(
                       // 预建前后约 3 屏，滚动不现加载。
                       cacheExtent: 3000,
-                      padding: doublePage
-                          ? const EdgeInsets.symmetric(horizontal: 12)
-                          : centeredPadding(ctx,
-                              maxWidth: 760, top: 0, bottom: 0),
+                      padding: EdgeInsets.zero,
                       itemCount: rows,
                       itemBuilder: (ctx, r) {
                         if (!doublePage) return _pageImage(r);
@@ -2661,7 +2734,6 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Expanded(child: _pageImage(left)),
-                            const SizedBox(width: 8),
                             Expanded(
                               child: left + 1 < _images.length
                                   ? _pageImage(left + 1)
@@ -2705,7 +2777,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 }
 
 /// 漫画单图浮出查看器：全屏黑底，左右滑动翻本章图片，
-/// 双指缩放 / 双击放大还原，单击显隐顶栏，长按下载单张。
+/// 双指缩放 / 双击放大还原，单击显隐顶栏，长按下载单张，
+/// 未放大时下滑跟手关闭回去（放大时下滑是平移图片）。
 class ComicImageViewerPage extends StatefulWidget {
   final List<({String url, Map<String, String> headers})> images;
   final int initialIndex;
@@ -2725,7 +2798,8 @@ class ComicImageViewerPage extends StatefulWidget {
   State<ComicImageViewerPage> createState() => _ComicImageViewerPageState();
 }
 
-class _ComicImageViewerPageState extends State<ComicImageViewerPage> {
+class _ComicImageViewerPageState extends State<ComicImageViewerPage>
+    with SingleTickerProviderStateMixin {
   late final PageController _pageCtl =
       PageController(initialPage: widget.initialIndex);
   late int _index = widget.initialIndex;
@@ -2733,11 +2807,33 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage> {
   final Map<int, TransformationController> _zoomCtls = {};
   TapDownDetails? _doubleTapPos;
 
+  /// 当前页是否已放大：放大时单指拖动归 InteractiveViewer 平移，
+  /// 不触发下滑关闭；未放大时平移关掉，下滑归关闭手势。
+  bool _zoomed = false;
+
+  /// 下滑关闭：跟手位移（只向下），松手过阈值/快甩则滑出关闭，
+  /// 否则弹回。背景随位移变淡，露出底下的阅读/详情页。
+  double _dragDy = 0;
+  bool _closing = false;
+  late final AnimationController _dragAnimCtl = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 200));
+  Animation<double>? _dragAnim;
+
   TransformationController _zoomCtl(int i) =>
       _zoomCtls.putIfAbsent(i, TransformationController.new);
 
   @override
+  void initState() {
+    super.initState();
+    _dragAnimCtl.addListener(() {
+      final anim = _dragAnim;
+      if (anim != null && mounted) setState(() => _dragDy = anim.value);
+    });
+  }
+
+  @override
   void dispose() {
+    _dragAnimCtl.dispose();
     _pageCtl.dispose();
     for (final c in _zoomCtls.values) {
       c.dispose();
@@ -2745,10 +2841,34 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage> {
     super.dispose();
   }
 
+  void _animateDragTo(double target, {required bool thenPop}) {
+    _dragAnimCtl.stop();
+    _dragAnim = Tween<double>(begin: _dragDy, end: target).animate(
+        CurvedAnimation(parent: _dragAnimCtl, curve: Curves.easeOut));
+    _dragAnimCtl.duration =
+        Duration(milliseconds: thenPop ? 180 : 220);
+    _dragAnimCtl.forward(from: 0).whenComplete(() {
+      if (thenPop && mounted) Navigator.pop(context);
+    });
+  }
+
+  void _onDragEnd(DragEndDetails details) {
+    if (_closing) return;
+    final velocity = details.primaryVelocity ?? 0;
+    final height = MediaQuery.sizeOf(context).height;
+    if (_dragDy > 120 || (_dragDy > 40 && velocity > 600)) {
+      _closing = true;
+      _animateDragTo(height, thenPop: true);
+    } else if (_dragDy > 0) {
+      _animateDragTo(0, thenPop: false);
+    }
+  }
+
   void _toggleZoom(int i) {
     final ctl = _zoomCtl(i);
     if (ctl.value.getMaxScaleOnAxis() > 1.01) {
       ctl.value = Matrix4.identity();
+      setState(() => _zoomed = false);
       return;
     }
     final pos = _doubleTapPos?.localPosition ?? Offset.zero;
@@ -2756,6 +2876,7 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage> {
     ctl.value = Matrix4.translationValues(
             -pos.dx * (scale - 1), -pos.dy * (scale - 1), 0) *
         Matrix4.diagonal3Values(scale, scale, 1);
+    setState(() => _zoomed = true);
   }
 
   void _menu(int i) {
@@ -2809,55 +2930,113 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage> {
 
   @override
   Widget build(BuildContext context) {
+    final height = MediaQuery.sizeOf(context).height;
+    final progress = height <= 0 ? 0.0 : (_dragDy / height).clamp(0.0, 1.0);
     return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          PageView.builder(
-            controller: _pageCtl,
-            itemCount: widget.images.length,
-            onPageChanged: (i) => setState(() => _index = i),
-            itemBuilder: (ctx, i) => GestureDetector(
-              onTap: () => setState(() => _barsVisible = !_barsVisible),
-              onDoubleTapDown: (d) => _doubleTapPos = d,
-              onDoubleTap: () => _toggleZoom(i),
-              onLongPress: () => _menu(i),
-              child: InteractiveViewer(
-                transformationController: _zoomCtl(i),
-                minScale: 0.5,
-                maxScale: 5,
-                child: SizedBox.expand(child: _image(i)),
-              ),
-            ),
-          ),
-          if (_barsVisible)
-            Positioned(
-              top: 0,
-              left: 0,
-              right: 0,
-              child: AppBar(
-                backgroundColor: Colors.black54,
-                foregroundColor: Colors.white,
-                title: Text(
-                    '${_index + 1}/${widget.images.length} · ${widget.title}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 14)),
-                actions: [
-                  IconButton(
-                    tooltip: '保存此图到相册',
-                    icon: const Icon(Icons.save_alt),
-                    onPressed: () => widget.onSaveToAlbum(_index),
+      // 透明底 + 自绘黑幕：下滑时黑幕变淡、内容跟手下移，
+      // 露出底下的阅读/详情页（路由 opaque:false）。
+      backgroundColor: Colors.transparent,
+      body: Container(
+        color: Colors.black.withValues(alpha: 1 - progress),
+        child: Transform.translate(
+          offset: Offset(0, _dragDy),
+          child: Transform.scale(
+            scale: 1 - progress * 0.08,
+            child: Stack(
+              children: [
+                PageView.builder(
+                  controller: _pageCtl,
+                  itemCount: widget.images.length,
+                  onPageChanged: (i) => setState(() {
+                    _index = i;
+                    _zoomed =
+                        _zoomCtl(i).value.getMaxScaleOnAxis() > 1.01;
+                  }),
+                  itemBuilder: (ctx, i) => GestureDetector(
+                    onTap: () =>
+                        setState(() => _barsVisible = !_barsVisible),
+                    onDoubleTapDown: (d) => _doubleTapPos = d,
+                    onDoubleTap: () => _toggleZoom(i),
+                    onLongPress: () => _menu(i),
+                    // 下滑关闭：放大时不挂此手势，拖动归图片平移。
+                    onVerticalDragStart: _zoomed || _closing
+                        ? null
+                        : (_) => _dragAnimCtl.stop(),
+                    onVerticalDragUpdate: _zoomed || _closing
+                        ? null
+                        : (d) => setState(() => _dragDy =
+                            (_dragDy + d.delta.dy).clamp(0.0, height)),
+                    onVerticalDragEnd:
+                        _zoomed || _closing ? null : _onDragEnd,
+                    onVerticalDragCancel: _zoomed || _closing
+                        ? null
+                        : () {
+                            if (_dragDy > 0) {
+                              _animateDragTo(0, thenPop: false);
+                            }
+                          },
+                    child: InteractiveViewer(
+                      transformationController: _zoomCtl(i),
+                      minScale: 0.5,
+                      maxScale: 5,
+                      // 未放大关平移，下滑手势才抢得到；
+                      // 双指缩放不受影响，放大后自动恢复平移。
+                      panEnabled: _zoomed,
+                      onInteractionUpdate: (_) {
+                        final zoomed =
+                            _zoomCtl(i).value.getMaxScaleOnAxis() > 1.01;
+                        if (zoomed != _zoomed) {
+                          setState(() => _zoomed = zoomed);
+                        }
+                      },
+                      child: SizedBox.expand(child: _image(i)),
+                    ),
                   ),
-                  IconButton(
-                    tooltip: '下载此图到离线',
-                    icon: const Icon(Icons.download_outlined),
-                    onPressed: () => widget.onDownloadOffline(_index),
+                ),
+                if (_barsVisible) ...[
+                  Positioned(
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    child: AppBar(
+                      backgroundColor: Colors.black54,
+                      foregroundColor: Colors.white,
+                      title: Text(
+                          '${_index + 1}/${widget.images.length} · ${widget.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 14)),
+                      actions: [
+                        IconButton(
+                          tooltip: '保存此图到相册',
+                          icon: const Icon(Icons.save_alt),
+                          onPressed: () => widget.onSaveToAlbum(_index),
+                        ),
+                        IconButton(
+                          tooltip: '下载此图到离线',
+                          icon: const Icon(Icons.download_outlined),
+                          onPressed: () =>
+                              widget.onDownloadOffline(_index),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 24,
+                    child: IgnorePointer(
+                      child: Text('下滑关闭 · 左右滑翻页 · 双击放大',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                              color: Colors.white54, fontSize: 12)),
+                    ),
                   ),
                 ],
-              ),
+              ],
             ),
-        ],
+          ),
+        ),
       ),
     );
   }

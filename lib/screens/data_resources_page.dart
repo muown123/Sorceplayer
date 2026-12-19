@@ -482,7 +482,12 @@ class _DanmakuSettingsPageState extends State<DanmakuSettingsPage> {
                 const SizedBox(height: 16),
                 Card(
                   child: ListTile(
-                    title: const Text('自定义弹幕 API'),
+                    title: const Text('弹幕 API'),
+                    subtitle: Text(s.customApiEnabled && s.apis.isNotEmpty
+                        ? '已添加 ${s.apis.length} 个 · '
+                            '启用 ${s.apis.where((a) => a.enabled).length} 个'
+                            '${s.mergeApis ? ' · 合并查询' : ' · 顺序尝试'}'
+                        : '可添加多个，播放时自动识别加载'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () async {
                       await Navigator.push(
@@ -645,109 +650,277 @@ class _DanmakuApiPage extends StatefulWidget {
   State<_DanmakuApiPage> createState() => _DanmakuApiPageState();
 }
 
+/// 弹幕 API 管理：可添加多条，每条单独启用/停用/测试/
+/// 编辑/删除/排序；合并查询开时启用的并发查询合并去重，
+/// 关时按顺序依次尝试；「单独使用」只启用这一条（切换）。
+/// 设置好后播放时自动识别影片（片名+集数+年份/季严格
+/// 匹配）并自动加载弹幕。
 class _DanmakuApiPageState extends State<_DanmakuApiPage> {
   DanmakuSettings? _s;
-  final _base = TextEditingController();
-  final _key = TextEditingController();
-  bool _testing = false;
+  String? _testingId;
 
   @override
   void initState() {
     super.initState();
     DanmakuSettings.load().then((v) {
-      if (!mounted) return;
-      _base.text = v.apiBase;
-      _key.text = v.apiKey;
-      setState(() => _s = v);
+      if (mounted) setState(() => _s = v);
     });
-  }
-
-  @override
-  void dispose() {
-    _base.dispose();
-    _key.dispose();
-    super.dispose();
   }
 
   Future<void> _save() async {
     final s = _s;
     if (s == null) return;
-    s.apiBase = _base.text.trim().isEmpty
-        ? 'https://api.dandanplay.net'
-        : _base.text.trim();
-    s.apiKey = _key.text.trim();
     await s.save();
     if (mounted) setState(() {});
+  }
+
+  Future<void> _addOrEdit([DanmakuApi? existing]) async {
+    final s = _s;
+    if (s == null) return;
+    final nameCtl = TextEditingController(text: existing?.name ?? '');
+    final baseCtl = TextEditingController(text: existing?.baseUrl ?? '');
+    final keyCtl = TextEditingController(text: existing?.apiKey ?? '');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(existing == null ? '添加弹幕 API' : '编辑弹幕 API'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: nameCtl,
+              decoration: const InputDecoration(
+                  labelText: '名称（可空，自动用域名）'),
+            ),
+            TextField(
+              controller: baseCtl,
+              autofocus: existing == null,
+              keyboardType: TextInputType.url,
+              decoration: const InputDecoration(
+                labelText: 'API 地址',
+                hintText: 'https://…（弹弹 Play 兼容接口）',
+              ),
+            ),
+            TextField(
+              controller: keyCtl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                  labelText: 'API Key（可选）'),
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(existing == null ? '添加' : '保存')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    final base = DanmakuApi.normalizeBase(baseCtl.text);
+    if (base.isEmpty || Uri.tryParse(base)?.host.isEmpty != false) {
+      _toast(context, 'API 地址格式不对');
+      return;
+    }
+    final dup = s.apis.any(
+        (a) => a.base == base && a.id != existing?.id);
+    if (dup) {
+      _toast(context, '这个 API 地址已经添加过了');
+      return;
+    }
+    final name = nameCtl.text.trim().isEmpty
+        ? (Uri.tryParse(base)?.host ?? '弹幕 API')
+        : nameCtl.text.trim();
+    if (existing == null) {
+      s.apis.add(DanmakuApi(
+        id: 'api_${DateTime.now().millisecondsSinceEpoch}',
+        name: name,
+        baseUrl: base,
+        apiKey: keyCtl.text.trim(),
+      ));
+      // 添加即启用自定义 API，播放时自动识别加载
+      s.customApiEnabled = true;
+      _toast(context, '已添加「$name」，播放时自动加载弹幕');
+    } else {
+      existing.name = name;
+      existing.baseUrl = base;
+      existing.apiKey = keyCtl.text.trim();
+    }
+    await _save();
+  }
+
+  Future<void> _test(DanmakuApi api) async {
+    if (_testingId != null) return;
+    setState(() => _testingId = api.id);
+    await _save();
+    final r = await DanmakuService.testConnection(api);
+    if (mounted) setState(() => _testingId = null);
+    if (mounted) _toast(context, '「${api.name}」$r');
   }
 
   @override
   Widget build(BuildContext context) {
     final s = _s;
     return Scaffold(
-      appBar: AppBar(title: const Text('自定义弹幕 API')),
+      appBar: AppBar(
+        title: const Text('弹幕 API'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.add),
+            tooltip: '添加弹幕 API',
+            onPressed: s == null ? null : () => _addOrEdit(),
+          ),
+        ],
+      ),
       body: s == null
           ? const Center(child: CircularProgressIndicator())
           : ListView(
               padding: centeredPadding(context, bottom: 32),
               children: [
                 Card(
-                  child: Column(
-                    children: [
-                      SwitchListTile(
-                        title: const Text('自定义弹幕 API'),
-                        subtitle: const Text(
-                            '使用你填写的弹弹 Play 兼容接口拉弹幕，关闭则用默认地址。'),
-                        value: s.customApiEnabled,
-                        onChanged: (v) {
-                          s.customApiEnabled = v;
-                          _save();
-                        },
-                      ),
-                      const Divider(height: 1),
-                      _fieldRow(
-                        label: 'API 地址',
-                        ctl: _base,
-                        hint: 'https://api.dandanplay.net',
-                        onSaved: (_) => _save(),
-                      ),
-                      const Divider(height: 1),
-                      _fieldRow(
-                        label: 'API Key',
-                        ctl: _key,
-                        hint: '请输入 API Key（可选）',
-                        obscure: true,
-                        onSaved: (_) => _save(),
-                      ),
-                      const Divider(height: 1),
-                      ListTile(
-                        title: const Center(child: Text('测试连接并保存')),
-                        trailing: _testing
-                            ? const SizedBox(
-                                width: 20,
-                                height: 20,
-                                child:
-                                    CircularProgressIndicator(strokeWidth: 2))
-                            : null,
-                        onTap: _testing
-                            ? null
-                            : () async {
-                                setState(() => _testing = true);
-                                await _save();
-                                final r =
-                                    await DanmakuService.testConnection();
-                                if (mounted) {
-                                  setState(() => _testing = false);
-                                }
-                                if (context.mounted) _toast(context, r);
-                              },
-                      ),
-                    ],
-                  ),
+                  child: Column(children: [
+                    SwitchListTile(
+                      title: const Text('自定义弹幕 API'),
+                      subtitle: const Text(
+                          '用下面添加的弹弹 Play 兼容接口；关闭则只用默认地址。'
+                          '设置好后播放时自动识别影片并加载弹幕（严格匹配，'
+                          '不确定时不自动套用）。'),
+                      value: s.customApiEnabled,
+                      onChanged: (v) {
+                        s.customApiEnabled = v;
+                        _save();
+                      },
+                    ),
+                    const Divider(height: 1),
+                    SwitchListTile(
+                      title: const Text('合并查询'),
+                      subtitle: const Text(
+                          '启用的 API 同时查询，弹幕合并去重；'
+                          '关闭则按顺序依次尝试，前一条无结果才试下一条。'),
+                      value: s.mergeApis,
+                      onChanged: (v) {
+                        s.mergeApis = v;
+                        _save();
+                      },
+                    ),
+                  ]),
                 ),
                 const SizedBox(height: 16),
+                if (s.apis.isEmpty)
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(children: [
+                        const Text('还没有添加弹幕 API，当前使用默认地址。'
+                            '可以添加多个，合并查询或单独切换使用。'),
+                        const SizedBox(height: 12),
+                        FilledButton.icon(
+                          onPressed: () => _addOrEdit(),
+                          icon: const Icon(Icons.add),
+                          label: const Text('添加弹幕 API'),
+                        ),
+                      ]),
+                    ),
+                  )
+                else
+                  for (var i = 0; i < s.apis.length; i++) ...[
+                    Card(
+                      child: Column(children: [
+                        ListTile(
+                          leading: Icon(
+                            s.apis[i].enabled && s.customApiEnabled
+                                ? Icons.subtitles
+                                : Icons.subtitles_outlined,
+                          ),
+                          title: Text(s.apis[i].name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            '${s.apis[i].base}'
+                            '${s.apis[i].apiKey.isEmpty ? '' : ' · 已填 Key'}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          trailing: Switch(
+                            value: s.apis[i].enabled,
+                            onChanged: (v) {
+                              s.apis[i].enabled = v;
+                              if (v) s.customApiEnabled = true;
+                              _save();
+                            },
+                          ),
+                        ),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                          child: Wrap(spacing: 4, children: [
+                            TextButton(
+                              onPressed: () {
+                                // 单独使用 = 切换到这一条
+                                for (final a in s.apis) {
+                                  a.enabled = a.id == s.apis[i].id;
+                                }
+                                s.customApiEnabled = true;
+                                _save();
+                                _toast(context,
+                                    '已切换为单独使用「${s.apis[i].name}」');
+                              },
+                              child: const Text('单独使用'),
+                            ),
+                            TextButton(
+                              onPressed: _testingId == null
+                                  ? () => _test(s.apis[i])
+                                  : null,
+                              child: Text(_testingId == s.apis[i].id
+                                  ? '测试中…'
+                                  : '测试连接'),
+                            ),
+                            TextButton(
+                              onPressed: () => _addOrEdit(s.apis[i]),
+                              child: const Text('编辑'),
+                            ),
+                            if (i > 0)
+                              TextButton(
+                                onPressed: () {
+                                  final a = s.apis.removeAt(i);
+                                  s.apis.insert(i - 1, a);
+                                  _save();
+                                },
+                                child: const Text('上移'),
+                              ),
+                            if (i < s.apis.length - 1)
+                              TextButton(
+                                onPressed: () {
+                                  final a = s.apis.removeAt(i);
+                                  s.apis.insert(i + 1, a);
+                                  _save();
+                                },
+                                child: const Text('下移'),
+                              ),
+                            TextButton(
+                              onPressed: () async {
+                                final api = s.apis[i];
+                                final ok = await confirmDelete(context,
+                                    title: '删除弹幕 API',
+                                    content: '删除「${api.name}」？');
+                                if (!ok) return;
+                                s.apis.removeWhere((a) => a.id == api.id);
+                                await _save();
+                              },
+                              child: const Text('删除'),
+                            ),
+                          ]),
+                        ),
+                      ]),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                const SizedBox(height: 8),
                 Text(
                   '弹弹play 官方接口通常需要 AppId 签名，无 Key 可能拉不到；'
-                  '填自建的弹弹 Play 兼容服务地址即可。',
+                  '填自建的弹弹 Play 兼容服务地址即可，可添加多个。'
+                  'Key 只存本机，不进备份。',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
               ],

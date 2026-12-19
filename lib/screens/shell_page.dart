@@ -10,6 +10,7 @@ import '../models/models.dart';
 import '../services/cover_image.dart';
 import '../services/discover_layout.dart';
 import '../services/favorites.dart';
+import '../services/icon_library.dart';
 import '../services/media_sources.dart';
 import '../services/plugin_registry.dart';
 import '../services/source_router.dart';
@@ -20,7 +21,9 @@ import 'deep_link_page.dart';
 import 'detail_page.dart';
 import 'discover_edit_page.dart';
 import 'emby_page.dart';
+import 'group_picker.dart';
 import 'home_page.dart';
+import 'html_page.dart';
 import 'library_pages.dart';
 import 'live_page.dart';
 import 'media_pages.dart';
@@ -652,6 +655,14 @@ class _HomePageState extends State<_HomePage> {
   Future<void> _loadHomeSource({bool force = false}) async {
     final site = _homeSite;
     if (site == null || (_homeLoading && !force)) return;
+    if (site.type == 13) {
+      // 旧版可能把 HTML 存成了首页源：不拉 CMS，给明确提示。
+      setState(() {
+        _homeLoading = false;
+        _homeError = 'HTML 网页源没有首页内容，点左上角换一个源，或到点播源里打开它';
+      });
+      return;
+    }
     final gen = ++_homeLoadGen;
     setState(() {
       _homeLoading = true;
@@ -714,13 +725,15 @@ class _HomePageState extends State<_HomePage> {
   List<Vod> get _homeList =>
       _homeCatId == null ? _homeVods : (_catVods[_homeCatId] ?? const []);
 
-  /// 左上角源选择（Rex 式分组）：顶部 chips 分「源 / Rex模块 /
-  /// 插件 / Emby」四组。源/Rex/插件都从订阅展开站点后按
-  /// type 过滤（源=非 5/6/7/8，Rex=8，插件=5/6/7），
-  /// Emby 直接选已添加的服务器。展开订阅只 fetchSites 拉
-  /// 站点列表，不执行插件/Rex 首页；选中后才拉该源首页。
+  /// 左上角源选择（按点播源界面组织，不平铺所有源）：
+  /// 顶部 chips 分「源 / Rex模块 / 插件 / Emby」四组；
+  /// 源/Rex/插件先展示订阅列表（按分组分段、置顶在前），
+  /// 点订阅再展开该订阅内的源（按 type 过滤）；Emby 先展示
+  /// 服务器列表。选中源后直接进入该源页面（SitePage /
+  /// Emby 服务器首页），同时设为首页源，不用二次进入。
+  /// 展开订阅只 fetchSites 拉站点列表，不执行插件/Rex 首页。
   Future<void> _pickHomeSource() async {
-    final subs = _subs;
+    final subs = _subs.where((e) => e.enabled).toList();
     // Emby 服务器列表是本地存储，打开选择器时读一次即可，
     // 不联网、不执行任何插件。
     var embyServers = <EmbyServer>[];
@@ -736,8 +749,8 @@ class _HomePageState extends State<_HomePage> {
           _ => !const [5, 6, 7, 8, 9].contains(s.type),
         };
     String groupEmptyHint(int g) => switch (g) {
-          1 => '还没有 Rex 模块，先去点播源添加带 Rex 模块的订阅',
-          2 => '还没有插件，先去点播源添加带插件的订阅',
+          1 => '还没有带 Rex 模块的订阅，先去点播源添加',
+          2 => '还没有带插件的订阅，先去点播源添加',
           3 => '还没添加 Emby 服务器，去资源库添加',
           _ => '还没有订阅，先去点播源添加订阅',
         };
@@ -749,9 +762,20 @@ class _HomePageState extends State<_HomePage> {
           _ => '',
         };
 
-    // 选中即切换首页源：清旧内容、存选择、拉新源首页
-    // （轮播/分类胶囊/最新分区随之切换）。
+    // 选中即设为首页源并直接进入该源：清旧内容、存选择、
+    // 后台拉新源首页（轮播/分类随之切换），同时 push 源页面，
+    // 返回首页时内容已是该源，不用再点一次进入。
     void applyPick(Subscription? sub, Site site) {
+      // HTML 网页站没有首页内容：选中直接打开网页，
+      // 不设为首页源（设了首页只会加载失败）。
+      if (site.type == 13) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+              builder: (_) => HtmlPage(title: site.name, url: site.api)),
+        ).then((_) => _load());
+        return;
+      }
       setState(() {
         _homeSub = sub;
         _homeSite = site;
@@ -764,9 +788,22 @@ class _HomePageState extends State<_HomePage> {
       });
       _saveHomeSource();
       _loadHomeSource(force: true);
+      if (site.type == 9) {
+        Navigator.push(
+          context,
+          MaterialPageRoute(
+              builder: (_) => EmbyPage(initialServer: site.api)),
+        ).then((_) => _load());
+      } else {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => SitePage(site: site)),
+        ).then((_) => _load());
+      }
     }
 
-    // 默认落在当前首页源所属分组，打开就能看到打勾项。
+    // 默认落在当前首页源所属分组，打开先看订阅列表，
+    // 当前源所在订阅行带打勾。
     var group = switch (_homeSite?.type) {
       9 => 3,
       8 => 1,
@@ -774,15 +811,19 @@ class _HomePageState extends State<_HomePage> {
       _ => 0,
     };
 
+    final searchCtl = TextEditingController();
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (sheetCtx) {
-        // 按分区平铺：跨全部订阅展开站点后按 type 过滤，
-        // 不再每个分区都先列同一份订阅列表。
-        final allSites = <(Subscription, Site)>[];
-        // 单源偏好：禁用源不进首页选择器，分组名进副标题/搜索。
+        // 每订阅的站点（展开后缓存）：只用于订阅行计数/过滤
+        // 与点开订阅后的源列表，界面上不跨订阅平铺。
+        final sitesBySub = <String, List<Site>>{};
+        final loadingSubs = <String>{};
+        final failedSubs = <String>{};
+        var sourceGroups = <SourceGroup>[];
+        // 单源偏好：禁用源不进选择器，分组名进副标题/搜索/分段。
         var sitePrefs = <String,
             ({
               bool pinned,
@@ -791,23 +832,56 @@ class _HomePageState extends State<_HomePage> {
               String remark,
               String group
             })>{};
-        var loading = true;
         var query = '';
         var loadStarted = false;
+        Subscription? openedSub;
+
         return StatefulBuilder(
           builder: (ctx, setSheet) {
+            bool siteEnabled(Subscription sub, Site site) =>
+                sitePrefs[Store.sitePrefKey(sub.url, site)]?.enabled !=
+                false;
+            List<Site> matchingSites(Subscription sub, int g) =>
+                (sitesBySub[sub.url] ?? const <Site>[])
+                    .where((s) => inGroup(s, g) && siteEnabled(sub, s))
+                    .toList();
+
+            Future<void> loadSub(Subscription sub,
+                {bool force = false}) async {
+              if (loadingSubs.contains(sub.url)) return;
+              if (!force && sitesBySub.containsKey(sub.url)) return;
+              loadingSubs.add(sub.url);
+              failedSubs.remove(sub.url);
+              if (ctx.mounted) setSheet(() {});
+              try {
+                var list = force
+                    ? null
+                    : await TvBox.cachedSites(sub.url);
+                list ??= await TvBox.fetchSites(sub.url)
+                    .timeout(const Duration(seconds: 30));
+                sitesBySub[sub.url] = list;
+              } catch (_) {
+                failedSubs.add(sub.url);
+              } finally {
+                loadingSubs.remove(sub.url);
+                if (ctx.mounted) setSheet(() {});
+              }
+            }
+
             Future<void> loadAll() async {
               sitePrefs = await Store.loadSitePrefs();
-              bool siteEnabled(Subscription sub, Site site) =>
-                  sitePrefs[Store.sitePrefKey(sub.url, site)]?.enabled !=
-                  false;
+              try {
+                sourceGroups = await Store.loadGroups();
+              } catch (_) {}
+              if (ctx.mounted) setSheet(() {});
+              // 缓存先行：有缓存的订阅立刻出计数；没缓存的
+              // 4 路并发拉站点列表（只拉列表不执行插件），
+              // 订阅行逐个更新，界面始终是订阅列表。
               final missing = <Subscription>[];
-              for (final sub in subs.where((e) => e.enabled)) {
+              for (final sub in subs) {
                 final cached = await TvBox.cachedSites(sub.url);
                 if (cached != null && cached.isNotEmpty) {
-                  allSites.addAll(cached
-                      .where((site) => siteEnabled(sub, site))
-                      .map((site) => (sub, site)));
+                  sitesBySub[sub.url] = cached;
                 } else {
                   missing.add(sub);
                 }
@@ -816,45 +890,18 @@ class _HomePageState extends State<_HomePage> {
               var i = 0;
               Future<void> worker() async {
                 while (i < missing.length) {
-                  final sub = missing[i++];
-                  try {
-                    final list = await TvBox.fetchSites(sub.url)
-                        .timeout(const Duration(seconds: 30));
-                    allSites.addAll(list
-                        .where((site) => siteEnabled(sub, site))
-                        .map((site) => (sub, site)));
-                  } catch (_) {}
-                  if (ctx.mounted) setSheet(() {});
+                  await loadSub(missing[i++]);
                 }
               }
 
               await Future.wait([for (var k = 0; k < 4; k++) worker()]);
-              if (ctx.mounted) setSheet(() => loading = false);
             }
 
             if (!loadStarted) {
               loadStarted = true;
               loadAll();
             }
-            final shownSites = allSites
-                .where((e) =>
-                    inGroup(e.$2, group) &&
-                    (query.isEmpty ||
-                        e.$2.name.toLowerCase().contains(query) ||
-                        e.$1.name.toLowerCase().contains(query) ||
-                        (sitePrefs[Store.sitePrefKey(e.$1.url, e.$2)]
-                                    ?.group ??
-                                '')
-                            .toLowerCase()
-                            .contains(query)))
-                .toList();
-            final shownEmby = embyServers
-                .where((e) =>
-                    query.isEmpty ||
-                    e.name.toLowerCase().contains(query) ||
-                    e.server.toLowerCase().contains(query) ||
-                    e.remark.toLowerCase().contains(query))
-                .toList();
+
             final checkIcon = Icon(Icons.check_circle,
                 color: Theme.of(ctx).colorScheme.primary);
             Widget emptyHint(String text) => Padding(
@@ -864,43 +911,288 @@ class _HomePageState extends State<_HomePage> {
                           color:
                               Theme.of(ctx).colorScheme.onSurfaceVariant)),
                 );
+            Widget sectionHead(String text) => Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+                  child: Row(children: [
+                    const Icon(Icons.folder_outlined, size: 18),
+                    const SizedBox(width: 6),
+                    Text(text,
+                        style: const TextStyle(
+                            fontSize: 15, fontWeight: FontWeight.w600)),
+                  ]),
+                );
+
+            // ---- 一级：订阅列表（当前分区）----
+            // 已知该订阅没有本分区源的才隐藏；还没展开完/
+            // 加载失败的先展示（点按可重试），不误藏。
+            bool subVisible(Subscription sub) {
+              final known = sitesBySub.containsKey(sub.url);
+              if (known &&
+                  !loadingSubs.contains(sub.url) &&
+                  matchingSites(sub, group).isEmpty) {
+                return false;
+              }
+              if (query.isEmpty) return true;
+              if (sub.name.toLowerCase().contains(query) ||
+                  sub.remark.toLowerCase().contains(query) ||
+                  sub.group.toLowerCase().contains(query)) {
+                return true;
+              }
+              // 搜源名也能找到所属订阅（仍只展示订阅行）。
+              return matchingSites(sub, group)
+                  .any((s) => s.name.toLowerCase().contains(query));
+            }
+
+            Widget subTile(Subscription sub) {
+              final known = sitesBySub.containsKey(sub.url);
+              final count = matchingSites(sub, group).length;
+              final loading = loadingSubs.contains(sub.url);
+              final failed = failedSubs.contains(sub.url) && !known;
+              final isCurrent = _homeSub?.url == sub.url &&
+                  _homeSite != null &&
+                  inGroup(_homeSite!, group);
+              return ListTile(
+                leading: Icon(switch (group) {
+                  1 => Icons.widgets_outlined,
+                  2 => Icons.extension_outlined,
+                  _ => Icons.movie_filter_outlined,
+                }),
+                title: Text(sub.name,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(
+                    [
+                      if (sub.remark.isNotEmpty) sub.remark,
+                      if (failed)
+                        '加载失败，点按重试'
+                      else if (loading || !known)
+                        '正在确认…'
+                      else
+                        '$count 个${groups[group]}',
+                      if (sub.version.isNotEmpty)
+                        'v${sub.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}',
+                    ].join(' · '),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis),
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  if (isCurrent) checkIcon,
+                  const Icon(Icons.chevron_right),
+                ]),
+                onTap: () {
+                  if (failed) {
+                    loadSub(sub, force: true);
+                    return;
+                  }
+                  setSheet(() {
+                    openedSub = sub;
+                    query = '';
+                    searchCtl.clear();
+                  });
+                  loadSub(sub);
+                },
+              );
+            }
+
+            List<Widget> subList() {
+              final visible = subs.where(subVisible).toList();
+              if (subs.isEmpty) return [emptyHint(groupEmptyHint(group))];
+              if (visible.isEmpty) {
+                final anyLoading =
+                    subs.any((s) => loadingSubs.contains(s.url));
+                return [
+                  emptyHint(anyLoading
+                      ? '正在展开订阅…'
+                      : query.isNotEmpty
+                          ? '没有匹配的订阅'
+                          : groupEmptyHint(group))
+                ];
+              }
+              // 与点播源一致：有分组按分组分段（未分组最后），
+              // 段内保持置顶在前的既有顺序。
+              if (sourceGroups.isEmpty) {
+                return [for (final sub in visible) subTile(sub)];
+              }
+              return [
+                for (final (gname, gsubs) in groupSections(
+                    visible, sourceGroups, (s) => s.group)) ...[
+                  sectionHead(gname),
+                  for (final sub in gsubs) subTile(sub),
+                ],
+              ];
+            }
+
+            // ---- 二级：某订阅内的源 ----
+            Widget siteTile(Subscription sub, Site site) {
+              final prefGroup =
+                  sitePrefs[Store.sitePrefKey(sub.url, site)]?.group ??
+                      '';
+              return ListTile(
+                leading: Icon(switch (group) {
+                  1 => Icons.widgets_outlined,
+                  2 => Icons.extension_outlined,
+                  _ => Icons.play_circle_outline,
+                }),
+                title: Text(site.name,
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: [
+                  if (typeLabel(site).isNotEmpty) typeLabel(site),
+                  if (prefGroup.isNotEmpty) prefGroup,
+                ].isEmpty
+                    ? null
+                    : Text(
+                        [
+                          if (typeLabel(site).isNotEmpty)
+                            typeLabel(site),
+                          if (prefGroup.isNotEmpty) prefGroup,
+                        ].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                trailing: _homeSite?.key == site.key &&
+                        _homeSite?.api == site.api
+                    ? checkIcon
+                    : null,
+                onTap: () {
+                  Navigator.pop(sheetCtx);
+                  applyPick(sub, site);
+                },
+              );
+            }
+
+            List<Widget> siteList(Subscription sub) {
+              final known = sitesBySub.containsKey(sub.url);
+              final loading = loadingSubs.contains(sub.url);
+              final failed = failedSubs.contains(sub.url) && !known;
+              if (failed) {
+                return [
+                  emptyHint('这个订阅加载失败'),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 20),
+                    child: FilledButton(
+                      onPressed: () => loadSub(sub, force: true),
+                      child: const Text('重试'),
+                    ),
+                  ),
+                ];
+              }
+              if (!known || loading && matchingSites(sub, group).isEmpty) {
+                return [
+                  const Padding(
+                    padding: EdgeInsets.all(28),
+                    child: Center(child: CircularProgressIndicator()),
+                  )
+                ];
+              }
+              final sites = matchingSites(sub, group)
+                  .where((s) =>
+                      query.isEmpty ||
+                      s.name.toLowerCase().contains(query) ||
+                      (sitePrefs[Store.sitePrefKey(sub.url, s)]
+                                  ?.group ??
+                              '')
+                          .toLowerCase()
+                          .contains(query))
+                  .toList();
+              if (sites.isEmpty) {
+                return [
+                  emptyHint(query.isNotEmpty
+                      ? '这个订阅里没有匹配的${groups[group]}'
+                      : '这个订阅里没有${groups[group]}')
+                ];
+              }
+              // 单源分了组的按分组分段，与点播源站点列表一致。
+              final anySiteGroup = sites.any((s) =>
+                  (sitePrefs[Store.sitePrefKey(sub.url, s)]?.group ??
+                          '')
+                      .isNotEmpty);
+              if (!anySiteGroup || sourceGroups.isEmpty) {
+                return [for (final site in sites) siteTile(sub, site)];
+              }
+              return [
+                for (final (gname, gsites) in groupSections(
+                    sites,
+                    sourceGroups,
+                    (s) =>
+                        sitePrefs[Store.sitePrefKey(sub.url, s)]
+                            ?.group ??
+                        '')) ...[
+                  sectionHead(gname),
+                  for (final site in gsites) siteTile(sub, site),
+                ],
+              ];
+            }
+
+            final shownEmby = embyServers
+                .where((e) =>
+                    query.isEmpty ||
+                    e.name.toLowerCase().contains(query) ||
+                    e.remark.toLowerCase().contains(query))
+                .toList();
+
             return SafeArea(
               child: SizedBox(
                 height: MediaQuery.sizeOf(ctx).height * 0.78,
                 child: Column(
                   children: [
-                    const Padding(
-                      padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text('选择首页源',
-                            style: TextStyle(
-                                fontSize: 18, fontWeight: FontWeight.w700)),
-                      ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 4, 20, 8),
+                      child: Row(children: [
+                        if (openedSub != null && group != 3)
+                          IconButton(
+                            icon: const Icon(Icons.arrow_back),
+                            tooltip: '返回订阅列表',
+                            onPressed: () => setSheet(() {
+                              openedSub = null;
+                              query = '';
+                              searchCtl.clear();
+                            }),
+                          )
+                        else
+                          const SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                              openedSub != null && group != 3
+                                  ? openedSub!.name
+                                  : '选择首页源',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w700)),
+                        ),
+                      ]),
                     ),
-                    // Rex 式分组 chips：切组不重新拉订阅，
-                    // 已展开的站点列表按 type 重新过滤。
+                    // 分组 chips：切组回一级订阅列表（Emby 为
+                    // 服务器列表），不平铺各订阅里的源。
                     SizedBox(
                       height: 44,
                       child: ListView.separated(
                         scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        padding:
+                            const EdgeInsets.symmetric(horizontal: 16),
                         itemCount: groups.length,
-                        separatorBuilder: (_, __) => const SizedBox(width: 8),
+                        separatorBuilder: (_, __) =>
+                            const SizedBox(width: 8),
                         itemBuilder: (_, i) => ChoiceChip(
                           label: Text(groups[i]),
                           selected: group == i,
-                          onSelected: (_) => setSheet(() => group = i),
+                          onSelected: (_) => setSheet(() {
+                            group = i;
+                            openedSub = null;
+                            query = '';
+                            searchCtl.clear();
+                          }),
                         ),
                       ),
                     ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                       child: TextField(
+                        controller: searchCtl,
                         decoration: InputDecoration(
                           hintText: group == 3
                               ? '搜索 Emby 服务器'
-                              : '搜索${groups[group]}',
+                              : openedSub != null
+                                  ? '搜索这个订阅里的${groups[group]}'
+                                  : '搜索订阅',
                           prefixIcon: const Icon(Icons.search),
                           filled: true,
                           border: OutlineInputBorder(
@@ -908,8 +1200,8 @@ class _HomePageState extends State<_HomePage> {
                             borderSide: BorderSide.none,
                           ),
                         ),
-                        onChanged: (v) =>
-                            setSheet(() => query = v.trim().toLowerCase()),
+                        onChanged: (v) => setSheet(
+                            () => query = v.trim().toLowerCase()),
                       ),
                     ),
                     const SizedBox(height: 8),
@@ -924,24 +1216,29 @@ class _HomePageState extends State<_HomePage> {
                             else
                               for (final server in shownEmby)
                                 ListTile(
-                                  leading: const Icon(Icons.dns_outlined),
+                                  // 左侧图标（自定义/默认 Emby 绿标），
+                                  // 不显示服务器链接。
+                                  leading:
+                                      EmbyServerIcon(server: server),
                                   title: Text(server.name,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis),
-                                  subtitle: Text(
-                                      server.remark.isEmpty
-                                          ? server.server
-                                          : '${server.server} · ${server.remark}',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis),
+                                  subtitle: server.remark.isEmpty
+                                      ? null
+                                      : Text(server.remark,
+                                          maxLines: 1,
+                                          overflow:
+                                              TextOverflow.ellipsis),
                                   trailing: _homeSite?.type == 9 &&
-                                          _homeSite?.api == server.server
+                                          _homeSite?.api ==
+                                              server.server
                                       ? checkIcon
-                                      : null,
+                                      : const Icon(
+                                          Icons.chevron_right),
                                   onTap: () {
                                     Navigator.pop(sheetCtx);
-                                    // Emby 无订阅：type9 快照即完整站点，
-                                    // _homeSub=null、保存时 subUrl 为空。
+                                    // Emby 无订阅：type9 快照即完整
+                                    // 站点，选中直接进该服务器首页。
                                     applyPick(
                                       null,
                                       Site(
@@ -953,48 +1250,10 @@ class _HomePageState extends State<_HomePage> {
                                     );
                                   },
                                 ),
-                          ] else if (shownSites.isEmpty)
-                            emptyHint(loading
-                                ? '正在展开订阅…'
-                                : query.isNotEmpty
-                                    ? '没有匹配的${groups[group]}'
-                                    : groupEmptyHint(group))
+                          ] else if (openedSub != null)
+                            ...siteList(openedSub!)
                           else
-                            for (final (sub, site) in shownSites)
-                              ListTile(
-                                leading: Icon(switch (group) {
-                                  1 => Icons.widgets_outlined,
-                                  2 => Icons.extension_outlined,
-                                  _ => Icons.play_circle_outline,
-                                }),
-                                title: Text(site.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                                subtitle: Text(
-                                    [
-                                      if (typeLabel(site).isNotEmpty)
-                                        typeLabel(site),
-                                      sub.name,
-                                      if ((sitePrefs[Store.sitePrefKey(
-                                                  sub.url, site)]
-                                              ?.group ??
-                                          '')
-                                          .isNotEmpty)
-                                        sitePrefs[Store.sitePrefKey(
-                                                sub.url, site)]!
-                                            .group,
-                                    ].join(' · '),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis),
-                                trailing: _homeSite?.key == site.key &&
-                                        _homeSite?.api == site.api
-                                    ? checkIcon
-                                    : null,
-                                onTap: () {
-                                  Navigator.pop(sheetCtx);
-                                  applyPick(sub, site);
-                                },
-                              ),
+                            ...subList(),
                         ],
                       ),
                     ),
@@ -1006,6 +1265,7 @@ class _HomePageState extends State<_HomePage> {
         );
       },
     );
+    searchCtl.dispose();
   }
 
   /// 轮播条目：优先首页源影片；没选源/没数据时用继续观看+收藏兜底。
@@ -2398,7 +2658,8 @@ class _LiveListPageState extends State<_LiveListPage> {
               itemBuilder: (ctx, i) => Card(
                 child: ListTile(
                   leading: const Icon(Icons.sensors),
-                  title: Text(_lives[i].name),
+                  title: Text(_lives[i].name,
+                      maxLines: 1, overflow: TextOverflow.ellipsis),
                   subtitle: Text(_lives[i].url,
                       maxLines: 1, overflow: TextOverflow.ellipsis),
                   onTap: () => Navigator.push(

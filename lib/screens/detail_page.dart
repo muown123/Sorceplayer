@@ -16,6 +16,7 @@ import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tmdb.dart';
 import '../services/tvbox.dart';
+import '../widgets/expandable_title.dart';
 import '../widgets/responsive.dart';
 import 'player_page.dart';
 
@@ -630,7 +631,7 @@ class _DetailPageState extends State<DetailPage> {
       add(
           '色彩',
           [
-            if (v.videoRange.isNotEmpty) v.videoRange,
+            if (v.rangeLabel.isNotEmpty) v.rangeLabel,
             if (v.colorSpace.isNotEmpty) v.colorSpace,
             if (v.colorTransfer.isNotEmpty) v.colorTransfer,
           ].join(' / '));
@@ -722,6 +723,7 @@ class _DetailPageState extends State<DetailPage> {
             '${probe.frameRate.toStringAsFixed(probe.frameRate % 1 == 0 ? 0 : 3)} fps');
       }
       if (probe.bitDepth > 0) add('位深', '${probe.bitDepth} bit');
+      if (probe.isDolbyVision) add('动态范围', probe.dvLabel);
       add('色彩', probe.range);
       add(
           '音频',
@@ -792,6 +794,7 @@ class _DetailPageState extends State<DetailPage> {
           }
           if (probe != null) {
             if (probe.bitDepth > 0) add('位深', '${probe.bitDepth} bit');
+            if (probe.isDolbyVision) add('动态范围', probe.dvLabel);
             add('色彩', probe.range);
             add('时长', _fmtRuntime(probe.durationSec));
           }
@@ -886,6 +889,8 @@ class _DetailPageState extends State<DetailPage> {
         final t = c.trim().toLowerCase();
         if (t.startsWith('avc1') || t.startsWith('avc3')) {
           names.add('H.264');
+        } else if (t.startsWith('dvh1') || t.startsWith('dvhe')) {
+          names.add('杜比视界');
         } else if (t.startsWith('hvc1') || t.startsWith('hev1')) {
           names.add('HEVC');
         } else if (t.startsWith('av01')) {
@@ -1030,9 +1035,21 @@ class _DetailPageState extends State<DetailPage> {
 
   static String _fmtPos(int sec) {
     if (sec <= 0) return '';
-    final m = sec ~/ 60;
+    final h = sec ~/ 3600;
+    final m = (sec % 3600) ~/ 60;
     final r = sec % 60;
-    return '$m:${r.toString().padLeft(2, '0')}';
+    final mm = h > 0 ? m.toString().padLeft(2, '0') : '$m';
+    return '${h > 0 ? '$h:' : ''}$mm:${r.toString().padLeft(2, '0')}';
+  }
+
+  /// 继续播放按钮文案：带上次进度，总时长已知时一并显示，
+  /// 如「继续播放 12:34 / 共 45:00」；时长未知只显示进度。
+  static String _continueLabel(int posSec, int durationSec) {
+    if (posSec <= 0) return '播放';
+    final pos = _fmtPos(posSec);
+    return durationSec > posSec
+        ? '继续播放 $pos / 共 ${_fmtPos(durationSec)}'
+        : '继续播放 $pos';
   }
 
   /// 继续播放目标：历史集名匹配优先，其次追剧进度，其次第一集。
@@ -1173,6 +1190,7 @@ class _DetailPageState extends State<DetailPage> {
                     0, (m, l) => l.$2.length > m ? l.$2.length : m);
                 final (contLine, contEp) = _continueTarget(vod);
                 final contPos = _historyHit?.positionSec ?? 0;
+                final contDuration = _historyHit?.durationSec ?? 0;
                 final metaLine = [
                   if ((vod.year ?? '').isNotEmpty) vod.year!,
                   if ((vod.area ?? '').isNotEmpty) vod.area!,
@@ -1216,7 +1234,7 @@ class _DetailPageState extends State<DetailPage> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(vod.name,
+                          ExpandableTitle(vod.name,
                               style: const TextStyle(
                                   fontSize: 25, fontWeight: FontWeight.w800)),
                           const SizedBox(height: 8),
@@ -1279,9 +1297,12 @@ class _DetailPageState extends State<DetailPage> {
                               fontSize: 15, fontWeight: FontWeight.w700),
                         ),
                         icon: const Icon(Icons.play_arrow, size: 20),
-                        label: Text(contPos > 0
-                            ? '继续播放'
-                            : (vod.episodes.isEmpty ? '暂无选集' : '播放')),
+                        label: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(vod.episodes.isEmpty
+                              ? '暂无选集'
+                              : _continueLabel(contPos, contDuration)),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 12),

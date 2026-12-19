@@ -275,7 +275,7 @@ class _HomePageState extends State<HomePage> {
     }
     try {
       final text = await MediaSources.fetchText(asked.url);
-      final detected = SourceDetect.detect(text);
+      final detected = SourceDetect.detect(text, fileName: asked.url);
       final mediaKind = switch (detected.target) {
         'music' => MediaKind.music,
         'comic' => MediaKind.comic,
@@ -315,10 +315,10 @@ class _HomePageState extends State<HomePage> {
         _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
         return;
       }
-      if (detected.format == 'rexenc') {
-        // REXENC：AES-256-GCM，内容密钥被 Rex 主密钥包裹，
-        // Sorce 无主密钥无法解密，添加时就说清，不存进去点开才报错。
-        _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
+      if (detected.isEncrypted) {
+        // 确凿加密（文件头/.webox.enc）：按实际种类说清，
+        // 添加时就拦，不存进去点开才报错。
+        _toast(detected.encryptedMessage);
         return;
       }
       if (detected.format == 'rex' && !asked.userNamed) {
@@ -629,7 +629,7 @@ class _HomePageState extends State<HomePage> {
     // 大文件走路径流式复制/解压，小源文件才读字节识别。
     const exts = [
       'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3',
-      'html', 'htm', 'zip'
+      'html', 'htm', 'zip', 'enc'
     ];
     FilePickerResult? result;
     try {
@@ -903,9 +903,9 @@ class _HomePageState extends State<HomePage> {
       String fileName, List<int> bytes, String group) async {
     final text = utf8.decode(bytes, allowMalformed: true);
     final detected = SourceDetect.detect(text, fileName: fileName);
-    if (detected.format == 'rexenc') {
-      _toast('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
-      return ('failed', 'Rex 加密模块，无法解密');
+    if (detected.isEncrypted) {
+      _toast(detected.encryptedMessage);
+      return ('failed', '${detected.label}，无法解密');
     }
     if (detected.format == 'unknown') {
       _toast('识别不了「$fileName」的格式，检查文件是否完整');
@@ -1972,11 +1972,38 @@ class _HomePageState extends State<HomePage> {
                     _sectionHead('账户'),
                     _grid([
                       _gridCard(Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
-                          '未接入', () => _soon('哔哩哔哩登录')),
+                          '免登录 · 热门/搜索/播放',
+                          () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const SitePage(
+                                      site: Site(
+                                          key: 'bilibili',
+                                          name: '哔哩哔哩',
+                                          type: 14,
+                                          api: 'bilibili://'))))),
                       _gridCard(Icons.music_note, cs.onSurfaceVariant, '抖音',
-                          '未接入', () => _soon('抖音登录')),
+                          '热搜榜 · 播放需登录Cookie',
+                          () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const SitePage(
+                                      site: Site(
+                                          key: 'douyin',
+                                          name: '抖音',
+                                          type: 15,
+                                          api: 'douyin://'))))),
                       _gridCard(Icons.person, Colors.indigoAccent, '红果短剧',
-                          '未接入', () => _soon('红果短剧登录')),
+                          '需App签名 · 看说明',
+                          () => Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const SitePage(
+                                      site: Site(
+                                          key: 'hongguo',
+                                          name: '红果短剧',
+                                          type: 16,
+                                          api: 'hongguo://'))))),
                     ]),
                   ],
                   for (final kind in MediaKind.values)
@@ -2308,6 +2335,7 @@ class _SiteListPageState extends State<_SiteListPage> {
       _inFlight.clear();
     });
     final totalSw = Stopwatch()..start();
+    var lastPaintMs = 0;
     await SourceChecker.checkAll(
       widget.sites,
       enabledOf: (i) => _pref(widget.sites[i]).enabled,
@@ -2315,7 +2343,14 @@ class _SiteListPageState extends State<_SiteListPage> {
       onProgress: (done, i, r) {
         _done = done;
         _results[i] = r;
-        if (mounted) setState(() {});
+        // 151 站逐个 setState 重建整列表，与 JS evaluate 抢
+        // 主线程；节流到 300ms 一刷，最后一个必刷。
+        final now = totalSw.elapsedMilliseconds;
+        if (mounted &&
+            (done >= widget.sites.length || now - lastPaintMs >= 300)) {
+          lastPaintMs = now;
+          setState(() {});
+        }
       },
     );
     totalSw.stop();
