@@ -14,6 +14,7 @@ home/category/detail/search/play，与现有 tvbox.dart 的数据结构对齐。
   /play     {flag, id}               -> {parse, url, header}
   /health   GET                      -> {ok:true, loaded:bool}
 """
+import builtins
 import importlib.util
 import json
 import os
@@ -21,6 +22,20 @@ import sys
 import threading
 import traceback
 import types
+
+# serious_python 在真机上是 exec 本文件内容启动的，globals 里没有
+# __file__。之前 load_spider 里引用 __file__ 拼 base 路径，于是任何
+# py 源（哪怕源本身根本不用 __file__，如看剧AI）一加载就
+# NameError: name '__file__' is not defined。先把宿主自己的
+# __file__ 补上，后面所有引用都走 globals().get 兜底。
+try:
+    __file__
+except NameError:
+    __file__ = os.path.join(os.getcwd(), "main.py")
+# 嵌套 exec(decoded) 用全新 globals 时只能从 builtins 找 __file__，
+# 必须在加载源之前就注入（之前注入在 exec_module 之后，太晚）。
+if not getattr(builtins, "__file__", None):
+    builtins.__file__ = __file__
 
 
 def _log(msg):
@@ -124,11 +139,89 @@ def _install_requests_shim():
     sys.modules["requests"] = mod
 
 
+def _ensure_base_spider():
+    """保证 `from base.spider import Spider` 可用。
+
+    随包的 base/ 在真机上未必在 sys.path 里（exec 启动、cwd 是数据
+    目录）。先在 sys.path/cwd 及其 app/src 子目录里找，找不到就用
+    内嵌的最小兼容层注册进 sys.modules，源照样能加载。"""
+    if "base.spider" in sys.modules:
+        return
+    candidates = list(sys.path) + [os.getcwd(),
+                                   os.path.join(os.getcwd(), "app", "src")]
+    host_file = globals().get("__file__")
+    if host_file:
+        candidates.insert(0, os.path.dirname(os.path.abspath(host_file)))
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "base", "spider.py")):
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
+            return
+    try:
+        if importlib.util.find_spec("base.spider") is not None:
+            return
+    except Exception:
+        pass
+
+    class Spider:
+        def getName(self):
+            return ""
+
+        def init(self, extend=""):
+            pass
+
+        def homeContent(self, filter=False):
+            return {}
+
+        def homeVideoContent(self):
+            return {}
+
+        def categoryContent(self, tid, pg, filter=False, extend=None):
+            return {}
+
+        def detailContent(self, ids):
+            return {}
+
+        def searchContent(self, key, quick=False, pg="1"):
+            return {}
+
+        def playerContent(self, flag, id, vipFlags=None):
+            return {}
+
+        def localProxy(self, param=None):
+            return None
+
+        def destroy(self):
+            pass
+
+        def log(self, msg):
+            print("[spider]", msg, flush=True)
+
+        def fetch(self, url, headers=None, timeout=15):
+            import urllib.request
+            req = urllib.request.Request(url, headers=headers or {})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", "ignore")
+
+    base_mod = types.ModuleType("base")
+    base_mod.__path__ = []
+    spider_mod = types.ModuleType("base.spider")
+    spider_mod.Spider = Spider
+    spider_mod.BaseSpider = Spider
+    base_mod.spider = spider_mod
+    sys.modules.setdefault("base", base_mod)
+    sys.modules["base.spider"] = spider_mod
+
+
 def load_spider(name, code, ext=""):
     global _spider
     _install_requests_shim()
-    # 让 `from base.spider import Spider` 能找到随包的兼容层
-    here = os.path.dirname(os.path.abspath(__file__))
+    _ensure_base_spider()
+    # 让 `from base.spider import Spider` 能找到随包的兼容层。
+    # __file__ 在真机 exec 启动时可能不存在，绝不能直接引用。
+    host_file = globals().get("__file__") or os.path.join(os.getcwd(),
+                                                          "main.py")
+    here = os.path.dirname(os.path.abspath(host_file))
     if here not in sys.path:
         sys.path.insert(0, here)
     # 源源码落盘到可写数据目录再按文件加载：不少 py 源在模块顶层
@@ -147,6 +240,9 @@ def load_spider(name, code, ext=""):
     except Exception:
         # 落盘失败退回内存 exec，但 globals 必须手动补齐
         path = os.path.join(here, "user_spider.py")
+    # 兜底必须在 exec_module 之前：混淆源在加载期就 exec(decoded)
+    # 且用全新 globals，__file__ 只能从 builtins 找到。
+    builtins.__file__ = path
     spec = importlib.util.spec_from_file_location("sorce_user_spider", path)
     if spec is not None and spec.loader is not None \
             and os.path.exists(path):
@@ -166,14 +262,6 @@ def load_spider(name, code, ext=""):
         })
         sys.modules["sorce_user_spider"] = mod
         exec(compile(code, path, "exec"), mod.__dict__)
-    # 兜底：部分源（尤其混淆源）自己 exec(decoded) 时用的是全新
-    # globals，__file__ 只能从 builtins 找到。注入后嵌套 exec
-    # 也不会再报 __file__ not defined。
-    try:
-        import builtins
-        builtins.__file__ = path
-    except Exception:
-        pass
     cls = getattr(mod, "Spider", None)
     if cls is None:
         raise ValueError("py 源里没有 Spider 类")
