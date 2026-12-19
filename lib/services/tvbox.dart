@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import '../models/models.dart';
+import 'local_files.dart';
 
 /// TVBox 订阅与 type=1 CMS API 客户端。
 class TvBox {
@@ -22,7 +23,9 @@ class TvBox {
     var u = raw.trim();
     // 本地文件 URI 原样返回：走 http 那套（补 https:// + encodeFull）
     // 会把中文文件名的 %XX 二次编码/校验，报 Illegal percent encoding。
-    if (u.startsWith('file://')) return u;
+    // 本地引用（相对 imported_files/… 或旧绝对 file://）：
+    // 统一成相对路径存储/比较，读取时再拼当前 Documents。
+    if (LocalFiles.isLocalRef(u)) return LocalFiles.storedRef(u);
     final m = RegExp(r"https?://[^\s']+|[^\s']+\.json[^\s']*")
         .firstMatch(u);
     if (m != null) u = m.group(0)!;
@@ -65,8 +68,8 @@ class TvBox {
       return rel;
     }
     try {
-      final b = Uri.parse(base.startsWith('file://')
-          ? base
+      final b = Uri.parse(LocalFiles.isLocalRef(base)
+          ? Uri.file(LocalFiles.syncPath(base)).toString()
           : normalizeUrl(base));
       if (b.host.isEmpty && b.scheme != 'file') return rel;
       return b.resolve(t).toString();
@@ -78,19 +81,11 @@ class TvBox {
   /// file:// URI → 本地路径。存量条目可能存坏（二次编码 %25XX、
   /// 裸中文未编码、% 后非十六进制），逐级兜底自愈，不抛
   /// Illegal percent encoding。
-  static String filePath(String uri) {
-    try {
-      return Uri.parse(uri).toFilePath();
-    } catch (_) {}
-    var p = uri.replaceFirst(RegExp(r'^file://'), '');
-    // 二次编码：%25E7%259C%258B -> %E7%9C%8B -> 中文
-    for (var i = 0; i < 2 && p.contains('%'); i++) {
-      final d = safeDecode(p);
-      if (d == p) break;
-      p = d;
-    }
-    return p;
-  }
+  static String filePath(String uri) => LocalFiles.syncPath(uri);
+
+  /// 本地引用 -> 当前容器实际路径（旧绝对路径迁移/按名找回）。
+  static Future<String> localPath(String ref) =>
+      LocalFiles.resolvePath(ref);
 
   static Future<dynamic> _getJson(String url) async {
     final resp = await _client
@@ -128,7 +123,9 @@ class TvBox {
       return uri?.host ?? url;
     }
 
-    final path = Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
+    final path = LocalFiles.isLocalRef(url)
+        ? LocalFiles.fileNameOf(url).toLowerCase()
+        : Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
     if (path.endsWith('.py') ||
         RegExp(r'\.(db|sqlite3?)$').hasMatch(path)) {
       return fallback();
@@ -242,14 +239,14 @@ class TvBox {
   /// 拉取链接/读取本地文件并解析版本，失败返回 null（不抛错）。
   static Future<String?> fetchVersion(String url) async {
     try {
-      if (url.startsWith('file://')) {
-        final fp = filePath(url);
+      if (LocalFiles.isLocalRef(url)) {
+        final fp = await LocalFiles.resolvePath(url);
         // 本地数据库库/文件夹：二进制大文件不读全文找版本号
         if (RegExp(r'\.(db|sqlite3?)$', caseSensitive: false).hasMatch(fp) ||
             await Directory(fp).exists()) {
           return null;
         }
-        return parseVersion(await File(fp).readAsString());
+        return parseVersion(await LocalFiles.readText(url));
       }
       final resp = await _client
           .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
@@ -314,19 +311,36 @@ class TvBox {
           // 按订阅链接解析自愈，不必等后台刷新才可用。
           .map((s) => _resolveSite(s, url))
           .toList();
-      // 旧缓存自愈：修复前本地单插件文件被存成 type=3 py 站
-      // （api=file://…json），打开/检测都报爬虫类型不支持。
-      // 读文件内容按 siteFromText 重新判定（与打开路径一致）。
+      // 旧缓存自愈：本地单插件文件曾被存成 type=3 py 站
+      // （api=file://…/imported_files/io.dramasq.kr.json，
+      // 容器 UUID 已变），打开/检测都报爬虫类型不支持。
+      // 先把 api 迁移为相对路径，再读当前 Documents 里的
+      // 文件按 siteFromText 重新判定（与打开/检测路径一致）。
       for (var i = 0; i < sites.length; i++) {
-        final s = sites[i];
+        var s = sites[i];
+        if (LocalFiles.isLocalRef(s.api)) {
+          s = Site(
+              key: s.key,
+              name: s.name,
+              type: s.type,
+              api: LocalFiles.storedRef(s.api),
+              ext: s.ext,
+              searchable: s.searchable,
+              quickSearch: s.quickSearch,
+              version: s.version);
+          sites[i] = s;
+        }
         if (s.type == 3 &&
-            s.api.startsWith('file://') &&
+            LocalFiles.isLocalRef(s.api) &&
             !s.api.toLowerCase().endsWith('.py')) {
           try {
-            final text = await File(filePath(s.api)).readAsString();
+            final text = await LocalFiles.readText(s.api);
             final healed = siteFromText(s.api, text);
             if (healed != null) sites[i] = healed;
-          } catch (_) {}
+          } catch (_) {
+            // 文件真丢了/enc 加密：保留原站，检测/打开时
+            // 由 resolveSite 给明确提示，不在这里吞掉。
+          }
         }
       }
       if (sites.isEmpty) return null;
@@ -401,11 +415,14 @@ class TvBox {
           name: (title == null || title.isEmpty) ? 'RSS订阅' : title,
           type: 11,
           api: origin,
-          ext: origin.startsWith('file://') ? t : null);
+          ext: LocalFiles.isLocalRef(origin) ? t : null);
     }
     if (t.startsWith('REXENC') || t.startsWith('FWENC')) {
-      throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
-          '请导入明文版 .js 模块');
+      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
+    }
+    if (t.startsWith('WBXJS1.')) {
+      throw Exception('这是 WeBox 加密源（WBXJS1），Sorce 无法解密，'
+          '请导入明文版源文件');
     }
     if (t.contains('WidgetMetadata')) {
       final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
@@ -476,6 +493,16 @@ class TvBox {
         }
       }
     } catch (_) {}
+    // 糖心Vlog enc.js 这类 enc 加密版：文件名带 enc 标记且
+    // 内容无任何明文源特征，明确说明，不当 py/未知类型硬跑。
+    final plainMarkers = [
+      'WidgetMetadata', 'WeBox.define', 'var rule', 'class Spider',
+      'def homeContent', '"manifest"', "'manifest'",
+    ];
+    if (LocalFiles.hasEncName(origin) &&
+        !plainMarkers.any(t.contains)) {
+      throw Exception(LocalFiles.encryptedMessage(origin));
+    }
     return null;
   }
 
@@ -493,12 +520,18 @@ class TvBox {
         Site(key: 'emby:$host', name: host, type: 9, api: server)
       ];
     }
-    final subPath =
-        Uri.tryParse(normalizeUrl(subscriptionUrl))?.path.toLowerCase() ?? '';
+    // 本地引用统一相对路径（旧绝对容器路径在此迁移），
+    // 后续 Site.api 只存相对引用，读取拼当前 Documents。
+    final isLocal = LocalFiles.isLocalRef(subscriptionUrl);
+    if (isLocal) subscriptionUrl = LocalFiles.storedRef(subscriptionUrl);
+    final subPath = isLocal
+        ? LocalFiles.fileNameOf(subscriptionUrl).toLowerCase()
+        : Uri.tryParse(normalizeUrl(subscriptionUrl))?.path.toLowerCase() ??
+            '';
     // AiniPlayer 式数据库文件夹：订阅是本地目录，递归扫 .db，
     // 每库一个 type=12 站（全球丽影库/女优库放同一文件夹也行）。
-    if (subscriptionUrl.startsWith('file://')) {
-      final dirPath = filePath(subscriptionUrl);
+    if (isLocal) {
+      final dirPath = await LocalFiles.resolvePath(subscriptionUrl);
       if (await Directory(dirPath).exists()) {
         final dbs = <File>[];
         await for (final e in Directory(dirPath)
@@ -518,21 +551,23 @@ class TvBox {
         return [
           for (final f in dbs)
             Site(
-                key: 'sqlite:${f.path}',
+                key: 'sqlite:${LocalFiles.storedRef(f.path)}',
                 name: f.uri.pathSegments.last.replaceAll(
                     RegExp(r'\.(db|sqlite3?)$', caseSensitive: false), ''),
                 type: 12,
-                api: Uri.file(f.path).toString())
+                api: LocalFiles.storedRef(f.path))
         ];
       }
     }
     // SQLite 本地源库 .db：一个 type=12 站（文件导入/链接下载后）。
     if (RegExp(r'\.(db|sqlite3?)$').hasMatch(subPath)) {
-      final seg = Uri.tryParse(subscriptionUrl)
-              ?.pathSegments
-              .where((e) => e.isNotEmpty)
-              .toList() ??
-          [];
+      final seg = isLocal
+          ? [LocalFiles.fileNameOf(subscriptionUrl)]
+          : Uri.tryParse(subscriptionUrl)
+                  ?.pathSegments
+                  .where((e) => e.isNotEmpty)
+                  .toList() ??
+              [];
       final name = seg.isEmpty
           ? '本地源库'
           : safeDecode(seg.last).replaceAll(
@@ -543,7 +578,9 @@ class TvBox {
     }
     // 本地/远程 HTML：一个 type=13 网页站，WebView 打开。
     if (subPath.endsWith('.html') || subPath.endsWith('.htm')) {
-      final seg = Uri.tryParse(subscriptionUrl)?.pathSegments.last ?? 'HTML';
+      final seg = isLocal
+          ? LocalFiles.fileNameOf(subscriptionUrl)
+          : Uri.tryParse(subscriptionUrl)?.pathSegments.last ?? 'HTML';
       return [
         Site(
             key: 'html:$subscriptionUrl',
@@ -553,14 +590,13 @@ class TvBox {
       ];
     }
     // 本地 py 文件 / py 文件链接：直接一个 type=3 站。
-    if (subscriptionUrl.startsWith('file://') &&
-        subPath.endsWith('.js')) {
-      // 本地 Rex 模块文件：读代码识别，明文存 ext，REXENC 明确报错
-      final code = await File(filePath(subscriptionUrl)).readAsString();
+    if (isLocal && subPath.endsWith('.js')) {
+      // 本地 Rex 模块文件：读代码识别，明文存 ext；
+      // 文件丢了/enc 加密由 LocalFiles/siteFromText 明确报错。
+      final code = await LocalFiles.readText(subscriptionUrl);
       if (code.trimLeft().startsWith('REXENC') ||
           code.trimLeft().startsWith('FWENC')) {
-        throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
-            '请导入明文版 .js 模块');
+        throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
       }
       if (code.contains('WidgetMetadata')) {
         final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
@@ -578,25 +614,33 @@ class TvBox {
               ext: code)
         ];
       }
+      // WeBox 明文 / enc 加密等同样走统一识别（enc 在此抛明确说明）
+      final jsSite = siteFromText(subscriptionUrl, code);
+      if (jsSite != null) return [jsSite];
     }
-    if (subscriptionUrl.startsWith('file://') &&
-        !subPath.endsWith('.py')) {
-      // 本地导入的 RSS/AList 配置文件：读内容识别成对应站点，
-      // 不能一律当 py 源（导入文件分流存的就是 file:// 条目）。
-      try {
-        final text = await File(filePath(subscriptionUrl)).readAsString();
-        final site = siteFromText(subscriptionUrl, text);
-        if (site != null) return [site];
-      } catch (e) {
-        if (e is Exception && '$e'.contains('REXENC')) rethrow;
+    if (isLocal && !subPath.endsWith('.py')) {
+      // 本地导入的 HG/RSS/AList 等配置文件：读内容识别成
+      // 对应站点，不能一律当 py 源。文件缺失/加密不吞：
+      // 明确提示重新导入/导入明文版。
+      final text = await LocalFiles.readText(subscriptionUrl);
+      final site = siteFromText(subscriptionUrl, text);
+      if (site != null) return [site];
+      // 内容识别不出且不是 py：不伪装成 py 站报类型不支持，
+      // 直接说明格式问题（enc 加密已在 siteFromText 抛错）。
+      if (!subPath.endsWith('.json') && !subPath.endsWith('.txt')) {
+        throw Exception(
+            '本地源文件「${LocalFiles.fileNameOf(subscriptionUrl)}」'
+            '格式无法识别，请确认文件完整后重新导入');
       }
     }
-    if (subscriptionUrl.startsWith('file://') || subPath.endsWith('.py')) {
-      final seg = Uri.tryParse(subscriptionUrl)
-              ?.pathSegments
-              .where((s) => s.isNotEmpty)
-              .toList() ??
-          [];
+    if (isLocal || subPath.endsWith('.py')) {
+      final seg = isLocal
+          ? [LocalFiles.fileNameOf(subscriptionUrl)]
+          : Uri.tryParse(subscriptionUrl)
+                  ?.pathSegments
+                  .where((s) => s.isNotEmpty)
+                  .toList() ??
+              [];
       final name = seg.isEmpty
           ? 'py源'
           : safeDecode(seg.last)
@@ -637,8 +681,7 @@ class TvBox {
       ];
     }
     if (rawText.startsWith('REXENC') || rawText.startsWith('FWENC')) {
-      throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
-          '请导入明文版 .js 模块');
+      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
     }
     if (rawText.contains('WidgetMetadata')) {
       final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')

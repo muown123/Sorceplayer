@@ -7,6 +7,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../models/models.dart';
 import 'spider.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// SQLite 本地源库（AiniPlayer 式本地数据库库）：
 /// 文件夹/zip 里的 .db 直接作点播源，830 万条级大库靠
@@ -32,21 +33,24 @@ class SqliteSpider implements Spider {
   static final _dbs = <String, Future<_Lib>>{};
   static bool _ffiReady = false;
 
-  String get _path => api.startsWith('file://') ? TvBox.filePath(api) : api;
+  String get _path => LocalFiles.syncPath(api);
 
   Future<_Lib> _lib() => _dbs.putIfAbsent(_path, () async {
+        // 旧绝对路径迁移/按名找回，拼当前 Documents
+        final path = await LocalFiles.resolvePath(api);
         if (!_ffiReady && (Platform.isWindows || Platform.isLinux)) {
           sqfliteFfiInit();
           databaseFactory = databaseFactoryFfi;
           _ffiReady = true;
         }
-        final file = File(_path);
+        final file = File(path);
         if (!await file.exists()) {
           // 失败不缓存，下次打开重试（文件夹权限恢复后可用）
           _dbs.remove(_path);
-          throw Exception('本地源库文件不存在：$_path');
+          throw LocalFileMissingException(
+              LocalFiles.missingMessage(api));
         }
-        final db = await openDatabase(_path, readOnly: true);
+        final db = await openDatabase(path, readOnly: true);
         // 大库只读优化：页缓存 64MB、mmap 256MB、临时表走内存。
         for (final p in [
           'PRAGMA query_only=ON',

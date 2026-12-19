@@ -1,4 +1,3 @@
-import 'dart:io';
 
 import '../models/models.dart';
 import 'drpy_spider.dart';
@@ -11,6 +10,7 @@ import 'sqlite_spider.dart';
 import 'py_spider.dart';
 import 'rex_spider.dart';
 import 'spider.dart';
+import 'local_files.dart';
 import 'tvbox.dart';
 import 'webox_spider.dart';
 
@@ -56,6 +56,12 @@ Spider? spiderFor(Site site) {
             '「${site.name}」是 jar 爬虫源（$api），iOS 无法运行 Java jar，'
             '该站跳过；同订阅里的 CMS/drpy/py 站可正常使用');
       }
+      if (LocalFiles.isLocalRef(api)) {
+        throw Exception(LocalFiles.hasEncName(api)
+            ? LocalFiles.encryptedMessage(api)
+            : '本地源文件「${LocalFiles.fileNameOf(api)}」格式无法识别，'
+                '请确认文件完整后重新导入');
+      }
       throw Exception('「${site.name}」爬虫源类型暂不支持（api=$api）');
     default:
       return null;
@@ -63,22 +69,34 @@ Spider? spiderFor(Site site) {
 }
 
 /// 统一站点类型判定（打开/详情/健康检测共用）：
-/// 旧缓存/收藏快照里本地单插件文件可能仍是 type=3、api=file://，
-/// 读文件内容用 TvBox.siteFromText 重新识别为 HG(5)/WeBox(6)/
-/// iDuanju(7)/Rex(8) 等；识别不出原样返回（py/drpy/jar 照旧）。
+/// 旧缓存/收藏快照里本地单插件文件可能仍是 type=3、
+/// api=file://…/imported_files/io.dramasq.kr.json（容器
+/// UUID 已变）。先把 api 迁移为相对路径，再读当前
+/// Documents 里的文件用 TvBox.siteFromText 重新识别为
+/// HG(5)/WeBox(6)/iDuanju(7)/Rex(8) 等；文件丢了/REXENC
+/// 加密抛明确提示，不判「爬虫类型暂不支持」。
 Future<Site> resolveSite(Site site) async {
   final api = site.api.trim();
-  if (site.type == 3 &&
-      api.startsWith('file://') &&
-      !api.toLowerCase().endsWith('.py')) {
-    try {
-      final text = await File(TvBox.filePath(api)).readAsString();
-      return TvBox.siteFromText(api, text) ?? site;
-    } catch (_) {
-      return site;
-    }
-  }
-  return site;
+  if (!LocalFiles.isLocalRef(api)) return site;
+  final rel = LocalFiles.storedRef(api);
+  final migrated = Site(
+      key: site.key,
+      name: site.name,
+      type: site.type,
+      api: rel,
+      ext: site.ext,
+      searchable: site.searchable,
+      quickSearch: site.quickSearch,
+      version: site.version);
+  final needsHeal = (site.type == 3 &&
+          !rel.toLowerCase().endsWith('.py')) ||
+      ((site.type == 5 || site.type == 6 || site.type == 8) &&
+          (site.ext == null || site.ext!.trim().isEmpty ||
+              site.ext!.trim() == '{}'));
+  if (!needsHeal) return migrated;
+  // 缺失/加密在此抛明确说明（检测与打开一致）
+  final text = await LocalFiles.readText(rel);
+  return TvBox.siteFromText(rel, text) ?? migrated;
 }
 
 /// spiderFor 的异步版：先 resolveSite 自愈本地插件类型再分发。

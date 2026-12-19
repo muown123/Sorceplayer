@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import 'local_files.dart';
 
 /// 本地存储：订阅列表、直播源列表。
 class Store {
@@ -16,15 +17,21 @@ class Store {
   static Future<List<Subscription>> loadSubscriptions() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getStringList(_subsKey) ?? [];
+    // 旧绝对容器路径迁移为相对路径（imported_files/文件名）
     return raw
         .map((s) => Subscription.fromJson(jsonDecode(s) as Map<String, dynamic>))
+        .map((s) => s.copyWith(url: LocalFiles.storedRef(s.url)))
         .toList();
   }
 
   static Future<void> saveSubscriptions(List<Subscription> subs) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(
-        _subsKey, subs.map((s) => jsonEncode(s.toJson())).toList());
+        _subsKey,
+        subs
+            .map((s) => jsonEncode(
+                s.copyWith(url: LocalFiles.storedRef(s.url)).toJson()))
+            .toList());
   }
 
   /// Emby/Jellyfin 服务器列表（独立分类）。
@@ -96,13 +103,18 @@ class Store {
     final raw = prefs.getStringList(_livesKey) ?? [];
     return raw
         .map((s) => Subscription.fromJson(jsonDecode(s) as Map<String, dynamic>))
+        .map((s) => s.copyWith(url: LocalFiles.storedRef(s.url)))
         .toList();
   }
 
   static Future<void> saveLiveSources(List<Subscription> lives) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(
-        _livesKey, lives.map((s) => jsonEncode(s.toJson())).toList());
+        _livesKey,
+        lives
+            .map((s) => jsonEncode(
+                s.copyWith(url: LocalFiles.storedRef(s.url)).toJson()))
+            .toList());
   }
 
   /// 观看历史：最新在前，最多保留 100 条。

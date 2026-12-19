@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'js_bridge.dart';
 import 'plugin_guard.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// Venera 漫画源引擎（class X extends ComicSource 的 .js 源）。
 ///
@@ -73,7 +74,7 @@ class VeneraSpider {
     }
     final origin = id.startsWith('venera:') ? id.substring(7) : id;
     // 磁盘缓存（1 天）：重启后点源秒开，不重拉代码
-    if (!origin.startsWith('file://')) {
+    if (!LocalFiles.isLocalRef(origin)) {
       try {
         final f = await _diskFile();
         if (await f.exists()) {
@@ -90,8 +91,8 @@ class VeneraSpider {
       } catch (_) {}
     }
     String code;
-    if (origin.startsWith('file://')) {
-      code = await File(TvBox.filePath(origin)).readAsString();
+    if (LocalFiles.isLocalRef(origin)) {
+      code = await LocalFiles.readText(origin);
     } else {
       final _u = Uri.parse(origin);
       final resp = await http.get(
@@ -112,7 +113,7 @@ class VeneraSpider {
       throw Exception('不是 Venera 漫画源（缺少 extends ComicSource）');
     }
     _codeCache[id] = (code, DateTime.now().millisecondsSinceEpoch);
-    if (!origin.startsWith('file://')) {
+    if (!LocalFiles.isLocalRef(origin)) {
       try {
         final f = await _diskFile();
         await f.parent.create(recursive: true);

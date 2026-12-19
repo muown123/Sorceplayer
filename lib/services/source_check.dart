@@ -78,7 +78,10 @@ class SourceChecker {
 
   static SourceCheckStatus _classify(Object e) {
     final m = '$e';
-    if (m.contains('需真人验证') ||
+    if (m.contains('已不存在') ||
+        m.contains('重新导入') ||
+        m.contains('无法解密') ||
+        m.contains('需真人验证') ||
         m.contains('新域名') ||
         m.contains('已拒绝插件') ||
         m.contains('验证码') ||
@@ -94,6 +97,14 @@ class SourceChecker {
     var msg = '$e'.replaceAll('Exception: ', '').trim();
     if (e is TimeoutException || msg.contains('TimeoutException')) {
       return '超时 · 20 秒无响应（源站慢/被墙/已失效）';
+    }
+    if (msg.contains('无法解密')) return '需处理 · $msg';
+    if (msg.contains('已不存在') || msg.contains('重新导入')) {
+      return '需处理 · $msg';
+    }
+    if (msg.contains('PathNotFoundException') ||
+        msg.contains('No such file')) {
+      return '需处理 · 本地源文件已不存在，请重新导入该文件';
     }
     if (msg.contains('需真人验证')) return '需验证 · 点开该源完成一次真人验证';
     if (msg.contains('已拒绝插件') || msg.contains('新域名')) {

@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'js_bridge.dart';
 import 'plugin_guard.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// MusicFree 音乐源引擎，兼容两种写法：
 /// 1. tabLibrary 版（lytvs 等）：顶层 async function
@@ -51,8 +52,8 @@ class MusicFreeSpider {
     }
     final origin = id.startsWith('musicfree:') ? id.substring(10) : id;
     String code;
-    if (origin.startsWith('file://')) {
-      code = await File(TvBox.filePath(origin)).readAsString();
+    if (LocalFiles.isLocalRef(origin)) {
+      code = await LocalFiles.readText(origin);
     } else {
       final _u = Uri.parse(origin);
       final resp = await http.get(

@@ -144,7 +144,14 @@ class SourceDetect {
     }
 
     // Rex / Forward JS 模块（WidgetMetadata 明文）与 REXENC 加密版
-    if (t.startsWith('REXENC') || t.startsWith('FWENC')) {
+    // 糖心Vlog enc.js：内容 REXENC 或文件名 enc 标记且无明文特征
+    if (t.startsWith('REXENC') || t.startsWith('FWENC') ||
+        (RegExp(r'(^|[\s._-])enc(\.|$|[\s._-])')
+                .hasMatch(lowerName) &&
+            !t.contains('WidgetMetadata') &&
+            !t.contains('WeBox.define') &&
+            !t.contains('var rule') &&
+            !t.contains('class Spider'))) {
       return const DetectedSource('rexenc', 'video');
     }
     if (t.contains('WidgetMetadata')) {

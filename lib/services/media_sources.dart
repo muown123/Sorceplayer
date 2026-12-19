@@ -13,6 +13,7 @@ import 'musicfree_spider.dart';
 import 'venera_spider.dart';
 import 'store.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// 音乐 / 漫画 / 小说源：添加（链接或文件）、格式识别、展开与调用。
 ///
@@ -80,6 +81,7 @@ class MediaSourceEntry {
   MediaSourceEntry copyWith(
           {MediaKind? kind,
           String? name,
+          String? origin,
           String? version,
           String? format,
           String? group,
@@ -90,7 +92,7 @@ class MediaSourceEntry {
       MediaSourceEntry(
         kind: kind ?? this.kind,
         name: name ?? this.name,
-        origin: origin,
+        origin: origin ?? this.origin,
         format: format ?? this.format,
         addedAtMs: addedAtMs,
         version: version ?? this.version,
@@ -101,7 +103,7 @@ class MediaSourceEntry {
         enabled: enabled ?? this.enabled,
       );
 
-  bool get isFile => origin.startsWith('file://');
+  bool get isFile => LocalFiles.isLocalRef(origin);
 
   /// 仓库/订阅/源包类条目：点进去先展示源列表，点单个源才进浏览。
   bool get isRepo => const {
@@ -255,7 +257,8 @@ class MediaSources {
     }
     final list = (await Store.loadJsonList(kind.storeKey))
         .map(MediaSourceEntry.fromJson)
-        .map((e) => e.kind == kind ? e : e.copyWith(kind: kind))
+        .map((e) => e.copyWith(
+            kind: kind, origin: LocalFiles.storedRef(e.origin)))
         .toList();
     // 保持保存顺序（上移/下移的手动排序），不再按添加时间重排。
     return list;
@@ -264,13 +267,17 @@ class MediaSources {
   static Future<void> save(
       MediaKind kind, List<MediaSourceEntry> list) async {
     await Store.saveJsonList(
-        kind.storeKey, list.map((e) => e.toJson()).toList());
+        kind.storeKey,
+        list
+            .map((e) =>
+                e.copyWith(origin: LocalFiles.storedRef(e.origin)).toJson())
+            .toList());
   }
 
   /// 拉取链接或读取本地文件原文。
   static Future<String> fetchText(String origin) async {
-    if (origin.startsWith('file://')) {
-      return File(TvBox.filePath(origin)).readAsString();
+    if (LocalFiles.isLocalRef(origin)) {
+      return LocalFiles.readText(origin);
     }
     // 源代码拉取不走 HTTP/CDN 缓存：覆盖更新后必须拿到新版代码
     // （FoamGirl v1.1.0 中转版曾因缓存旧代码覆盖后仍 403）。
@@ -538,8 +545,13 @@ class MediaSources {
   static Future<List<MediaPlugin>> _expandUncached(
       MediaSourceEntry entry) async {
     if (entry.format == 'ctts') {
-      // origin 是解压目录的 file:// URI，展开为插件内全部听书源
-      final dir = TvBox.filePath(entry.origin);
+      // origin 是解压目录相对路径 imported/<包名>/，
+      // 拼当前 Documents（旧绝对路径在此迁移）
+      final dir = await LocalFiles.resolvePath(entry.origin);
+      if (!await Directory(dir).exists()) {
+        throw LocalFileMissingException(
+            LocalFiles.missingMessage(entry.origin));
+      }
       final list = await CttsSpider(dir: dir).invokeRaw('list', {});
       final plugins = <MediaPlugin>[];
       for (final item in ((list as List?) ?? []).whereType<Map>()) {

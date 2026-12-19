@@ -9,6 +9,7 @@ import 'plugin_guard.dart';
 import 'source_config.dart';
 import 'spider.dart';
 import 'tvbox.dart';
+import 'local_files.dart';
 
 /// Rex / Forward JS 模块源（WidgetMetadata 格式，明文版）。
 ///
@@ -55,8 +56,8 @@ class RexSpider implements Spider {
   /// 拉模块代码（链接/本地文件），REXENC 明确报错。
   static Future<String> fetchCode(String api) async {
     String text;
-    if (api.startsWith('file://')) {
-      text = await File(TvBox.filePath(api)).readAsString();
+    if (LocalFiles.isLocalRef(api)) {
+      text = await LocalFiles.readText(api);
     } else {
       final resp = await http
           .get(Uri.parse(TvBox.normalizeUrl(api)),
@@ -68,8 +69,7 @@ class RexSpider implements Spider {
       text = utf8.decode(resp.bodyBytes, allowMalformed: true);
     }
     if (isRexEnc(text)) {
-      throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
-          '请导入明文版 .js 模块');
+      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
     }
     return text;
   }
@@ -564,8 +564,7 @@ HtmlDocument.prototype.dispose = function() {};
     final cfg = await _config();
     final code = await _code();
     if (isRexEnc(code)) {
-      throw Exception('这是 REXENC 加密的 Rex 模块，Sorce 无法解密，'
-          '请导入明文版 .js 模块');
+      throw Exception('Rex 加密模块，Sorce 无法解密，请在 Rex 中使用或导入明文版');
     }
     // 模块函数是顶层 function 声明：同脚本尾部按名捕获进 __rexFns，
     // 名字来自 WidgetMetadata.modules/search 的 functionName

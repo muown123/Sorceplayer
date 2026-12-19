@@ -8,6 +8,7 @@ import 'package:serious_python/serious_python.dart';
 
 import '../models/models.dart';
 import 'spider.dart';
+import 'local_files.dart';
 
 /// py 源执行失败（源加载失败、宿主报错、运行时起不来等）。
 /// [message] 为可直接展示给用户的中文说明。
@@ -197,15 +198,14 @@ class PySpider implements Spider {
   Future<String> _fetchCode() async {
     final String code;
     final lower = apiUrl.trim().toLowerCase();
-    if (lower.startsWith('file://') || apiUrl.trim().startsWith('/')) {
-      // 本地导入的 py 源：api 是 file:// 路径（中文名百分号编码），
-      // 直接读文件，不能走 http.get（会报 No host specified in URI）。
-      final path = _localPath(apiUrl.trim());
+    if (LocalFiles.isLocalRef(apiUrl)) {
+      // 本地导入的 py 源：api 是相对路径 imported_files/x.py
+      // （旧版绝对 file:// 百分号编码在此迁移），直接读当前
+      // Documents 里的文件；丢了给重新导入提示，不抛原文。
       try {
-        code = utf8.decode(await File(path).readAsBytes(),
-            allowMalformed: true);
-      } catch (e) {
-        throw PySpiderException('读取本地 py 源「$name」失败：$e（$path）');
+        code = await LocalFiles.readText(apiUrl.trim());
+      } on LocalFileMissingException catch (e) {
+        throw PySpiderException(e.message);
       }
     } else {
       http.Response resp;
@@ -230,24 +230,6 @@ class PySpider implements Spider {
     return code;
   }
 
-  /// file:// URI / 裸路径 -> 本地文件路径（处理中文名百分号编码，
-  /// 含历史双重编码，与 tvbox.filePath 同口径）。
-  static String _localPath(String uri) {
-    try {
-      return Uri.parse(uri).toFilePath();
-    } catch (_) {}
-    var p = uri.replaceFirst(RegExp(r'^file://'), '');
-    for (var i = 0; i < 2 && p.contains('%'); i++) {
-      try {
-        final d = Uri.decodeComponent(p);
-        if (d == p) break;
-        p = d;
-      } catch (_) {
-        break;
-      }
-    }
-    return p;
-  }
 
   // ---------- 宿主接口调用 ----------
 
