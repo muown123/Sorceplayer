@@ -356,6 +356,23 @@ class Vod {
         ),
     ];
   }
+
+  /// 封面截帧用的首集直链：列表形态 playUrl 本身就是单条
+  /// 直链（sqlite 源），详情形态取第一线路第一集；无直链
+  /// （解析页/磁力）返回空，CoverImage 内部再校验后缀。
+  String get coverVideoUrl {
+    final raw = (playUrl ?? '').trim();
+    if (raw.startsWith('http') &&
+        !raw.contains(r'$') &&
+        !raw.contains('#')) {
+      return raw;
+    }
+    final eps = episodes;
+    if (eps.isNotEmpty && eps.first.$2.isNotEmpty) {
+      return eps.first.$2.first.$2;
+    }
+    return '';
+  }
 }
 
 class LiveChannel {
