@@ -1,5 +1,6 @@
 import 'package:flutter/cupertino.dart' show CupertinoPageTransitionsBuilder;
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart' show MediaKit;
 
 import 'screens/shell_page.dart';
 import 'services/ad_block.dart';
@@ -10,6 +11,7 @@ import 'services/plugin_guard.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  MediaKit.ensureInitialized(); // MPV 内核（libmpv）
   // 封面内存缓存上限：默认 100MB/1000 张对海报网格偏大，
   // 解码峰值易触发系统回收导致回滚重下；收紧后配合
   // CoverImage 磁盘缓存，命中率不降、内存更稳。
@@ -27,11 +29,37 @@ class SorceApp extends StatelessWidget {
   const SorceApp({super.key});
 
   ThemeData _theme(Brightness brightness) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: Colors.teal,
-      brightness: brightness,
-    );
     final dark = brightness == Brightness.dark;
+    // 参考 Rex 的原生 iOS 观感：中性灰阶打底（不再让 teal 种子
+    // 把所有表面染绿发脏），强调色只出现在选中/开关/链接上；
+    // 深色纯黑底 + #1C1C1E 分组卡，浅色 #F2F2F7 底 + 白卡。
+    final scheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF0E7C86),
+      brightness: brightness,
+    ).copyWith(
+      primary: dark ? const Color(0xFF5EEAD4) : const Color(0xFF0E7C86),
+      onPrimary: dark ? const Color(0xFF04211D) : Colors.white,
+      primaryContainer:
+          dark ? const Color(0xFF134E4A) : const Color(0xFFCCFBF1),
+      onPrimaryContainer:
+          dark ? const Color(0xFF99F6E4) : const Color(0xFF042F2E),
+      surface: dark ? Colors.black : Colors.white,
+      onSurface: dark ? Colors.white : const Color(0xFF111114),
+      onSurfaceVariant:
+          dark ? const Color(0xFF98989F) : const Color(0xFF6E6E73),
+      surfaceContainerLowest: dark ? Colors.black : Colors.white,
+      surfaceContainerLow:
+          dark ? const Color(0xFF1C1C1E) : const Color(0xFFF2F2F7),
+      surfaceContainer:
+          dark ? const Color(0xFF242426) : const Color(0xFFE9E9EE),
+      surfaceContainerHigh:
+          dark ? const Color(0xFF2C2C2E) : const Color(0xFFDEDEE4),
+      surfaceContainerHighest:
+          dark ? const Color(0xFF3A3A3C) : const Color(0xFFD1D1D8),
+      outline: dark ? const Color(0xFF48484A) : const Color(0xFFB9B9C0),
+      outlineVariant:
+          dark ? const Color(0xFF2C2C2E) : const Color(0xFFE3E3E8),
+    );
     // 按钮统一毛玻璃感：半透明底 + 细亮边 + 无硬阴影。
     // 成排出现的胶囊/按钮只用半透明（不逐个 blur，保性能），
     // 真 blur 只在播放圆钮等小面积组件（widgets/glass.dart）。
@@ -105,9 +133,200 @@ class SorceApp extends StatelessWidget {
                     borderRadius: BorderRadius.circular(999))),
           ),
         ),
-        // 仿映匣黑底：深色模式纯黑背景、透明顶栏。
+        // Rex 式底色：深色纯黑、浅色系统灰，分组卡浮在上面。
         scaffoldBackgroundColor:
-            brightness == Brightness.dark ? Colors.black : null,
+            dark ? Colors.black : const Color(0xFFF2F2F7),
+        // 原生感：去掉 Material 水波纹，按压只靠高亮/缩放反馈。
+        splashFactory: NoSplash.splashFactory,
+        highlightColor: Colors.transparent,
+        hoverColor: Colors.transparent,
+        dividerTheme: DividerThemeData(
+          color: scheme.outlineVariant,
+          thickness: 0.6,
+          space: 1,
+        ),
+        iconTheme: IconThemeData(color: scheme.onSurface, size: 22),
+        // 字阶：大标题收紧字距、正文行高放宽，层级靠字重不靠颜色。
+        textTheme: TextTheme(
+          displaySmall: TextStyle(
+              fontSize: 32,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.6,
+              color: scheme.onSurface),
+          headlineSmall: TextStyle(
+              fontSize: 24,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.4,
+              color: scheme.onSurface),
+          titleLarge: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.4,
+              color: scheme.onSurface),
+          titleMedium: TextStyle(
+              fontSize: 17,
+              fontWeight: FontWeight.w600,
+              letterSpacing: -0.2,
+              color: scheme.onSurface),
+          titleSmall: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurface),
+          bodyLarge: TextStyle(
+              fontSize: 16, height: 1.35, color: scheme.onSurface),
+          bodyMedium: TextStyle(
+              fontSize: 15, height: 1.35, color: scheme.onSurface),
+          bodySmall: TextStyle(
+              fontSize: 13, height: 1.3, color: scheme.onSurfaceVariant),
+          labelLarge: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurface),
+          labelMedium: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: scheme.onSurfaceVariant),
+          labelSmall: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.4,
+              color: scheme.onSurfaceVariant),
+        ),
+        // 分组卡：大圆角 + 发丝边、无投影（Rex 设置/列表同款）。
+        cardTheme: CardThemeData(
+          color: dark
+              ? const Color(0xFF1C1C1E)
+              : Colors.white,
+          elevation: 0,
+          shadowColor: Colors.transparent,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18),
+            side: BorderSide(color: scheme.outlineVariant, width: 0.6),
+          ),
+          clipBehavior: Clip.antiAlias,
+        ),
+        listTileTheme: ListTileThemeData(
+          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+          minVerticalPadding: 10,
+          horizontalTitleGap: 12,
+          titleTextStyle: TextStyle(
+              fontSize: 16, color: scheme.onSurface),
+          subtitleTextStyle: TextStyle(
+              fontSize: 13, height: 1.3, color: scheme.onSurfaceVariant),
+          iconColor: scheme.onSurfaceVariant,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14)),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          filled: true,
+          fillColor: scheme.surfaceContainer,
+          hintStyle: TextStyle(color: scheme.onSurfaceVariant),
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide.none,
+          ),
+          enabledBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide.none,
+          ),
+          focusedBorder: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(14),
+            borderSide: BorderSide(color: scheme.primary, width: 1.4),
+          ),
+        ),
+        dialogTheme: DialogThemeData(
+          backgroundColor: scheme.surfaceContainerLow,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(24)),
+          titleTextStyle: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: scheme.onSurface),
+          contentTextStyle: TextStyle(
+              fontSize: 15, height: 1.4, color: scheme.onSurfaceVariant),
+        ),
+        bottomSheetTheme: BottomSheetThemeData(
+          backgroundColor: scheme.surfaceContainerLow,
+          surfaceTintColor: Colors.transparent,
+          showDragHandle: true,
+          dragHandleColor: scheme.outline,
+          shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          ),
+        ),
+        popupMenuTheme: PopupMenuThemeData(
+          color: scheme.surfaceContainer,
+          surfaceTintColor: Colors.transparent,
+          elevation: 8,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16)),
+          textStyle: TextStyle(fontSize: 15, color: scheme.onSurface),
+        ),
+        snackBarTheme: SnackBarThemeData(
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: dark
+              ? const Color(0xFF2C2C2E)
+              : const Color(0xFF1C1C1E),
+          contentTextStyle:
+              const TextStyle(fontSize: 14, color: Colors.white),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14)),
+          elevation: 6,
+        ),
+        switchTheme: SwitchThemeData(
+          thumbColor: WidgetStateProperty.all(Colors.white),
+          trackColor: WidgetStateProperty.resolveWith((states) =>
+              states.contains(WidgetState.selected)
+                  ? const Color(0xFF34C759)
+                  : scheme.surfaceContainerHighest),
+          trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
+        ),
+        sliderTheme: SliderThemeData(
+          activeTrackColor: scheme.primary,
+          inactiveTrackColor: scheme.surfaceContainerHighest,
+          thumbColor: Colors.white,
+          overlayColor: scheme.primary.withValues(alpha: 0.12),
+          trackHeight: 4,
+        ),
+        progressIndicatorTheme: ProgressIndicatorThemeData(
+          color: scheme.primary,
+          linearTrackColor: scheme.surfaceContainerHighest,
+          circularTrackColor: scheme.surfaceContainerHighest,
+        ),
+        segmentedButtonTheme: SegmentedButtonThemeData(
+          style: ButtonStyle(
+            backgroundColor: WidgetStateProperty.resolveWith((states) =>
+                states.contains(WidgetState.selected)
+                    ? scheme.primaryContainer
+                    : scheme.surfaceContainer),
+            foregroundColor: WidgetStateProperty.all(scheme.onSurface),
+            side: WidgetStateProperty.all(
+                BorderSide(color: scheme.outlineVariant, width: 0.6)),
+            shape: WidgetStateProperty.all(RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12))),
+          ),
+        ),
+        textButtonTheme: TextButtonThemeData(
+          style: ButtonStyle(
+            foregroundColor: WidgetStateProperty.all(scheme.primary),
+            textStyle: WidgetStateProperty.all(
+                const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+            shape: WidgetStateProperty.all(RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12))),
+          ),
+        ),
+        expansionTileTheme: ExpansionTileThemeData(
+          iconColor: scheme.onSurfaceVariant,
+          collapsedIconColor: scheme.onSurfaceVariant,
+          textColor: scheme.onSurface,
+          collapsedTextColor: scheme.onSurface,
+          shape: const Border(),
+          collapsedShape: const Border(),
+        ),
         // 顶栏半透明玻璃感（blur 只用在底栏小面积，顶栏不上）。
         appBarTheme: AppBarTheme(
           backgroundColor: brightness == Brightness.dark
@@ -117,7 +336,15 @@ class SorceApp extends StatelessWidget {
               brightness == Brightness.dark ? Colors.white : null,
           elevation: 0,
           scrolledUnderElevation: 0,
-          centerTitle: true,
+          // Rex/iOS 式左对齐标题，不再居中。
+          centerTitle: false,
+          titleSpacing: 16,
+          titleTextStyle: TextStyle(
+            fontSize: 17,
+            fontWeight: FontWeight.w600,
+            letterSpacing: -0.2,
+            color: scheme.onSurface,
+          ),
         ),
       );
   }
