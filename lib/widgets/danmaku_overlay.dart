@@ -94,7 +94,10 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
   double get _speed => widget.settings.speed.clamp(0.2, 4.0);
   double get _area => widget.settings.area.clamp(0.1, 1.0);
   double get _opacity => widget.settings.opacity.clamp(0.05, 1.0);
-  double get _laneHeight => _fontSize * 1.4;
+  double get _laneHeight =>
+      _fontSize * 1.4 * widget.settings.spacing.clamp(0.5, 2.0);
+  // 延迟显示：正数晚出、负数提前（按弹幕时间轴平移）
+  double get _effPos => _posSec - widget.settings.delaySec.clamp(-30, 30);
 
   double _textWidth(String text) {
     var w = 0.0;
@@ -163,7 +166,8 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
     final s = widget.settings;
     final key = '${identityHashCode(widget.items)}|${widget.items.length}|'
         '${width.round()}x${height.round()}|$_fontSize|$_speed|$_area|'
-        '$_opacity|${s.antiBlock}|'
+        '$_opacity|${s.antiBlock}|${s.strokeWidth}|${s.spacing}|'
+        '${s.fontFamily}|${s.colorMode}|'
         '${s.showScroll}${s.showTop}${s.showBottom}|${s.blockKeywords}';
     if (key == _laneKey) return;
     _laneKey = key;
@@ -222,8 +226,19 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
       }
       _painters.clear();
     }
-    final color = Color(0xFF000000 | (it.color & 0xFFFFFF))
+    final s = widget.settings;
+    // 弹幕颜色：自动=原色，其余强制单色
+    const forced = <String, int>{
+      'white': 0xFFFFFF, 'yellow': 0xFFE45C, 'cyan': 0x5CE1E6,
+      'green': 0x7CFC90, 'pink': 0xFF8FB2,
+    };
+    final rgb = forced[s.colorMode] ?? (it.color & 0xFFFFFF);
+    final color = Color(0xFF000000 | rgb)
         .withValues(alpha: alpha.clamp(0.03, 1.0));
+    // 描边：四向阴影模拟，0=无描边
+    final stroke = s.strokeWidth.clamp(0, 3).toDouble();
+    final shadowColor =
+        Colors.black.withValues(alpha: (alpha * 0.9).clamp(0.03, 1.0));
     final tp = TextPainter(
       text: TextSpan(
         text: it.text,
@@ -231,13 +246,25 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
           color: color,
           fontSize: _fontSize,
           height: 1.2,
-          shadows: [
-            Shadow(
-              color: Colors.black.withValues(alpha: alpha * 0.85),
-              offset: const Offset(1, 1),
-              blurRadius: 2,
-            ),
-          ],
+          fontFamily: switch (s.fontFamily) {
+            'monospace' => 'monospace',
+            'serif' => 'serif',
+            _ => null,
+          },
+          shadows: stroke <= 0
+              ? null
+              : [
+                  for (final o in const [
+                    Offset(1, 0), Offset(-1, 0),
+                    Offset(0, 1), Offset(0, -1),
+                    Offset(1, 1),
+                  ])
+                    Shadow(
+                      color: shadowColor,
+                      offset: o * (stroke * 0.7),
+                      blurRadius: stroke,
+                    ),
+                ],
         ),
       ),
       textDirection: TextDirection.ltr,
@@ -281,8 +308,9 @@ class _DanmakuPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final velocity = width / 8 * s._speed;
     final window = (width + 800) / velocity;
+    final pos = s._effPos;
     final from =
-        s._posSec - math.max(window, _DanmakuOverlayState._fixedDuration);
+        pos - math.max(window, _DanmakuOverlayState._fixedDuration);
     var lo = 0;
     var hi = s._filtered.length;
     while (lo < hi) {
@@ -298,10 +326,10 @@ class _DanmakuPainter extends CustomPainter {
     var drawn = 0;
     for (var i = lo; i < s._filtered.length && drawn < maxOnScreen; i++) {
       final it = s._filtered[i];
-      if (it.time > s._posSec) break;
+      if (it.time > pos) break;
       final lane = s._lanes[i];
       if (lane < 0) continue;
-      final elapsed = s._posSec - it.time;
+      final elapsed = pos - it.time;
       final alpha = s._opacity * s._laneAlpha(lane, height);
       if (it.mode == 1) {
         final x = width - elapsed * velocity;

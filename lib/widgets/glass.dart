@@ -26,7 +26,7 @@ _GlassColors _glassColors(BuildContext context,
         Colors.white.withValues(alpha: 0.30),
         Colors.white.withValues(alpha: 0.14),
       ],
-      Colors.white.withValues(alpha: 0.38),
+      Colors.white.withValues(alpha: 0.26),
       Colors.white,
       Colors.black.withValues(alpha: 0.28),
     );
@@ -78,7 +78,7 @@ Widget _glassSurface(
       boxShadow: [
         BoxShadow(
           color: colors.shadow,
-          blurRadius: 18,
+          blurRadius: 14,
           offset: const Offset(0, 6),
         ),
       ],
