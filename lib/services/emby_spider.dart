@@ -1052,7 +1052,8 @@ class EmbySpider implements Spider {
       if (best == null) {
         throw Exception('服务器没有返回可播放的媒体源（PlaybackInfo 为空）');
       }
-      final picked = best.src;
+      final pickedBest = best;
+      final picked = pickedBest.src;
       final msId = '${picked['Id'] ?? ''}';
       final transcodingUrl = '${picked['TranscodingUrl'] ?? ''}';
       final directUrl = '${picked['DirectStreamUrl'] ?? ''}';
@@ -1061,7 +1062,7 @@ class EmbySpider implements Spider {
         // Content-Type 猜类型，部分反代回 octet-stream 时
         // 直接判无法打开；stream.mp4 形态与服务器
         // DirectStreamUrl 一致。
-        final ext = best.container
+        final ext = pickedBest.container
             .split(',')
             .map((c) => c.trim())
             .firstWhere(
@@ -1111,26 +1112,26 @@ class EmbySpider implements Spider {
       low = setQueryParam(low, 'AudioBitrate', '128000');
       low = setQueryParam(low, 'MaxWidth', '1920');
       final List<({String url, String kind})> ordered;
-      if (best.cls == 0) {
+      if (pickedBest.cls == 0) {
         ordered = [
           (url: direct, kind: 'direct'),
           (url: transcode, kind: 'transcode'),
           (url: low, kind: 'transcode-low'),
         ];
-      } else if (best.cls == 1) {
+      } else if (pickedBest.cls == 1) {
         ordered = [
           (url: transcode, kind: 'transcode'),
           (url: low, kind: 'transcode-low'),
           (url: direct, kind: 'direct'),
         ];
-      } else if (best.cls == 3) {
+      } else if (pickedBest.cls == 3) {
         // mkv/ts/m2ts：static 直链打 sorceRemux=<容器> 标记，
         // 播放页路由本地重封装（DV 保留 dvcC/RPU）；失败/黑屏
         // 自动切服务器转码。
         ordered = [
           (
             url: setQueryParam(
-                direct, 'sorceRemux', best.remuxExt.isEmpty ? 'mkv' : best.remuxExt),
+                direct, 'sorceRemux', pickedBest.remuxExt.isEmpty ? 'mkv' : pickedBest.remuxExt),
             kind: 'remux'
           ),
           (url: transcode, kind: 'transcode'),
@@ -1155,10 +1156,10 @@ class EmbySpider implements Spider {
       _log(
           cfg,
           'play candidates=${result.length} kinds=${kinds.join(',')} '
-          'sources=${sources.length} container=${best.container} '
-          'v=${best.vCodec} a=${best.aCodec} cls=${best.cls} '
-          'placeholder=${best.placeholder} hevcRisk=${best.hevcRisk} '
-          'dv=${best.dolbyVision}');
+          'sources=${sources.length} container=${pickedBest.container} '
+          'v=${pickedBest.vCodec} a=${pickedBest.aCodec} cls=${pickedBest.cls} '
+          'placeholder=${pickedBest.placeholder} hevcRisk=${pickedBest.hevcRisk} '
+          'dv=${pickedBest.dolbyVision}');
       return result;
     } catch (e) {
       await reloadCfg();
