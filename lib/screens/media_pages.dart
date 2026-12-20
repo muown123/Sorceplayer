@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -921,30 +922,19 @@ class _MediaHomePageState extends State<MediaHomePage> {
       _step = '';
     });
     try {
-      _entries = widget.onlyEntry != null
-          ? [widget.onlyEntry!]
-          : await MediaSources.load(kind);
-      final toggles = await DiscoverLayout.loadMediaHomeToggles();
-      _showContinue = toggles.continueReading;
-      _showFavorites = toggles.favorites;
+      // 本地读取全部并行发起，不串行等（进入漫画页先快一截）。
+      final entriesF = widget.onlyEntry != null
+          ? Future.value([widget.onlyEntry!])
+          : MediaSources.load(kind);
+      final togglesF = DiscoverLayout.loadMediaHomeToggles();
       final progressF = _loadProgress();
       final favsF = _loadMediaFavs();
-      _progress = (await progressF)
-          .where((e) => e['kind'] == kind.name)
-          .toList();
-      // 听书流程收藏 kind=audiobook，Legado 书源旧收藏 kind=novel，一并显示。
-      _favs = (await favsF)
-          .where((e) => _isAudiobook
-              ? (e['kind'] == 'audiobook' || e['kind'] == 'novel')
-              : e['kind'] == kind.name)
-          .toList();
-      _plugins = [];
-      final pluginOrigins = <String>[];
-      // 插件页停用的插件不进浏览（注册表禁用名单）
-      final disabled = await PluginRegistry.disabledManifests();
-      // 多源并发展开（原串行，一个慢源拖住全部进入）。
+      final disabledF = PluginRegistry.disabledManifests();
+      _entries = await entriesF;
+      final disabled = await disabledF;
       final enabled = _entries.where((e) => e.enabled).toList();
-      final expandedAll = await Future.wait(enabled.map((e) async {
+
+      Future<List<MediaPlugin>> expandOne(MediaSourceEntry e) async {
         try {
           return (await MediaSources.expand(e))
               .where((pl) => !disabled.contains(pl.manifestUrl))
@@ -952,12 +942,38 @@ class _MediaHomePageState extends State<MediaHomePage> {
         } catch (_) {
           return <MediaPlugin>[];
         }
-      }));
-      for (var i = 0; i < enabled.length; i++) {
-        _plugins.addAll(expandedAll[i]);
-        pluginOrigins
-            .addAll(List.filled(expandedAll[i].length, enabled[i].origin));
       }
+
+      // 优先展开要浏览的那个源（指定源/上次源所在条目/第一个），
+      // 先出列表；其余源后台展开供切换，不拖住进入
+      // （原先全部展开完才浏览，源多时进漫画页干等）。
+      var priority = 0;
+      for (var i = 0; i < enabled.length; i++) {
+        if (enabled[i].origin == widget.initialEntry?.origin ||
+            enabled[i].origin == _plugin?.manifestUrl) {
+          priority = i;
+          break;
+        }
+      }
+      final expanded = List<List<MediaPlugin>?>.filled(enabled.length, null);
+      if (enabled.isNotEmpty) {
+        expanded[priority] = await expandOne(enabled[priority]);
+      }
+      // 优先源展开为空（失效/被停用）才等全部展开找可用源。
+      if (enabled.isEmpty || (expanded[priority]?.isEmpty ?? true)) {
+        final all = await Future.wait(enabled.map(expandOne));
+        for (var i = 0; i < enabled.length; i++) {
+          expanded[i] = all[i];
+        }
+      }
+      void rebuildPlugins() {
+        _plugins = [];
+        for (final list in expanded) {
+          if (list != null) _plugins.addAll(list);
+        }
+      }
+
+      rebuildPlugins();
       if (_plugin == null ||
           !_plugins.any((p) => p.manifestUrl == _plugin!.manifestUrl)) {
         MediaPlugin? preferred;
@@ -967,18 +983,43 @@ class _MediaHomePageState extends State<MediaHomePage> {
             break;
           }
         }
-        if (preferred == null && widget.initialEntry != null) {
-          for (var i = 0; i < _plugins.length; i++) {
-            if (pluginOrigins[i] == widget.initialEntry!.origin) {
-              preferred = _plugins[i];
-              break;
-            }
-          }
-        }
         _plugin =
             preferred ?? (_plugins.isEmpty ? null : _plugins.first);
       }
-      if (_plugin != null) await _loadBrowse();
+      // 浏览与本地数据（开关/进度/收藏）、其余源展开并行。
+      final Future<void> browseF;
+      if (_plugin != null) {
+        browseF = _loadBrowse();
+      } else {
+        browseF = Future<void>.value();
+      }
+      final restF = () async {
+        var changed = false;
+        await Future.wait([
+          for (var i = 0; i < enabled.length; i++)
+            if (expanded[i] == null)
+              expandOne(enabled[i]).then((list) {
+                expanded[i] = list;
+                changed = true;
+              }),
+        ]);
+        if (changed && mounted) setState(rebuildPlugins);
+      }();
+      final toggles = await togglesF;
+      _showContinue = toggles.continueReading;
+      _showFavorites = toggles.favorites;
+      _progress = (await progressF)
+          .where((e) => e['kind'] == kind.name)
+          .toList();
+      // 听书流程收藏 kind=audiobook，Legado 书源旧收藏 kind=novel，一并显示。
+      _favs = (await favsF)
+          .where((e) => _isAudiobook
+              ? (e['kind'] == 'audiobook' || e['kind'] == 'novel')
+              : e['kind'] == kind.name)
+          .toList();
+      await browseF;
+      // 其余源展开不阻塞首屏，后台补齐切换列表。
+      unawaited(restF);
     } catch (e) {
       _error = '$e';
     }
@@ -1007,10 +1048,20 @@ class _MediaHomePageState extends State<MediaHomePage> {
     _cats = cats;
     _catId = null;
     _items = items;
-    // 预取前 6 本详情，点开秒显（后台，不阻塞列表）。
+    _prefetchItems(media, items);
+  }
+
+  /// 预取前几本详情+首屏封面，点开秒显（后台，不阻塞列表）。
+  void _prefetchItems(IdjMedia media, List<MediaItem> items) {
+    if (_isMusic) return;
     for (final it in items.take(6)) {
       media.prefetchDetail(it.id);
     }
+    CoverImage.prefetchAll([
+      for (final it in items.take(12))
+        if (it.cover.isNotEmpty)
+          (url: it.cover, headers: const <String, String>{}),
+    ]);
   }
 
   Future<void> _pickCategory(String? id) async {
@@ -1028,6 +1079,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
       } else {
         _items = await media.category(id, 1);
       }
+      _prefetchItems(media, _items);
       _error = null;
     } catch (e) {
       _error = '$e';
@@ -1046,6 +1098,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
         if (_tracks.isEmpty) _error = '没搜到，换个关键词或换个源试试';
       } else {
         _items = await media.search(keyword.trim(), 1);
+        _prefetchItems(media, _items);
         _catId = null;
         if (_items.isEmpty) _error = '没搜到，换个关键词或换个源试试';
       }
@@ -1703,6 +1756,11 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   bool _previewLoading = false;
   String? _previewError;
   int _previewToken = 0;
+
+  /// 预览检测出被拦（会员/限流）的章节下标：chip 带锁，
+  /// 点阅读先提示，不进阅读器加载半天。
+  final Set<int> _blockedChapters = {};
+  bool _checkingChapter = false;
   // 多图章预览分批显露：一进详情只加载首图作预览，
   // 往下滚近底部（或点底部按钮）再放下一批，避免整章图一起拉。
   static const int _previewBatch = 12; // 每批 4 行三列
@@ -1781,7 +1839,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
 
   /// 加载某章预览图列表（只拿 URL 列表；图片分批显露，
   /// 多图章先只显首图，滚动再懒加载其余，不整章预下）。
-  Future<void> _loadPreview(int index) async {
+  Future<void> _loadPreview(int index, {bool force = false}) async {
     if (index < 0 || index >= _chapters.length) return;
     final token = ++_previewToken;
     setState(() {
@@ -1793,9 +1851,10 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     });
     try {
       final imgs = await IdjMedia(widget.plugin)
-          .pages(widget.item.id, _chapters[index].id);
+          .pages(widget.item.id, _chapters[index].id, force: force);
       if (!mounted || token != _previewToken) return;
       setState(() {
+        _blockedChapters.remove(index);
         _previewImages = imgs;
         // 图少直接全显；图多先只加载首图作预览，其余滚动分批。
         _previewVisible = imgs.length <= _previewBatch ? imgs.length : 1;
@@ -1803,8 +1862,10 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
       });
     } catch (e) {
       if (!mounted || token != _previewToken) return;
+      final msg = IdjMedia.cleanError(e);
       setState(() {
-        _previewError = '$e';
+        if (IdjMedia.isBlockedError(msg)) _blockedChapters.add(index);
+        _previewError = msg;
         _previewLoading = false;
       });
     }
@@ -1997,7 +2058,119 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
     );
   }
 
-  void _openChapter(int index) {
+  /// 进入阅读器前检测章节（漫画）：预览已测出被拦直接提示；
+  /// 未测过先在详情页检测（与预览共用同一请求/缓存），
+  /// 会员/限流章留在详情页弹窗，不进阅读器加载半天才提示。
+  /// 返回 true 才进阅读器（此时图片列表已缓存，秒开）。
+  Future<bool> _checkComicChapter(int index,
+      {bool force = false}) async {
+    final chapter = _chapters[index];
+    // 已下载走离线，不检测源站。
+    if (_downloadedIds
+        .contains(Offline.comicId(_title, chapter.name, widget.plugin.name))) {
+      return true;
+    }
+    // 预览已成功：图片列表在缓存里，直接进。
+    if (!force &&
+        index == _previewIndex &&
+        _previewImages.isNotEmpty &&
+        _previewError == null) {
+      return true;
+    }
+    // 预览已测出被拦：立即提示，不重新加载。
+    if (!force &&
+        index == _previewIndex &&
+        _previewError != null &&
+        _blockedChapters.contains(index)) {
+      return _showBlockedDialog(index, _previewError!);
+    }
+    if (_checkingChapter) return false;
+    _checkingChapter = true;
+    var cancelled = false;
+    // 检测弹窗：可取消（请求后台继续，结果进缓存，下次点开秒判）。
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        content: Row(
+          children: [
+            const SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.5)),
+            const SizedBox(width: 16),
+            Expanded(child: Text('正在检测「${chapter.name}」…')),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              cancelled = true;
+              Navigator.pop(ctx);
+            },
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    try {
+      await IdjMedia(widget.plugin)
+          .pages(widget.item.id, chapter.id, force: force);
+      if (!mounted || cancelled) return false;
+      Navigator.pop(context); // 关检测弹窗
+      setState(() => _blockedChapters.remove(index));
+      // 检测顺带把预览刷成这一章，回来详情直接有图。
+      if (index != _previewIndex || _previewImages.isEmpty) {
+        _loadPreview(index);
+      }
+      return true;
+    } catch (e) {
+      if (!mounted || cancelled) return false;
+      Navigator.pop(context); // 关检测弹窗
+      final msg = IdjMedia.cleanError(e);
+      if (IdjMedia.isBlockedError(msg)) {
+        setState(() {
+          _blockedChapters.add(index);
+          if (index == _previewIndex) _previewError = msg;
+        });
+        return _showBlockedDialog(index, msg);
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('章节加载失败：$msg')));
+      return false;
+    } finally {
+      _checkingChapter = false;
+    }
+  }
+
+  /// 被拦提示弹窗：说清可能需要会员/限流，可仍要重试检测。
+  Future<bool> _showBlockedDialog(int index, String msg) async {
+    if (!mounted) return false;
+    final retry = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('「${_chapters[index].name}」暂时看不了'),
+        content: Text(msg),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('换一章')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('重试检测')),
+        ],
+      ),
+    );
+    if (retry != true || !mounted) return false;
+    return _checkComicChapter(index, force: true);
+  }
+
+  Future<void> _openChapter(int index) async {
+    // 漫画先检测再进阅读器（会员/限流章不进空白页干等）。
+    if (widget.kind == MediaKind.comic && !widget.plugin.audio) {
+      if (!await _checkComicChapter(index)) return;
+      if (!mounted) return;
+    }
     if (widget.plugin.audio) {
       Navigator.push(
         context,
@@ -2133,49 +2306,62 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                     ),
                     const SizedBox(height: 14),
                     // 继续阅读 / 下载横向并排，两个都收窄（不占满整行）：
-                    // 紧凑内边距 + 短文案，长章名省略。
+                    // 图标统一靠左（左内边距 12、图标与文字间隔 6），
+                    // 两钮同高 40、内边距一致，整体在框里工整对齐；
+                    // 长章名省略。
                     Row(
                       children: [
                         Flexible(
-                          child: FilledButton.icon(
+                          child: FilledButton(
                             style: FilledButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 14, vertical: 8),
-                              minimumSize: Size.zero,
+                              padding:
+                                  const EdgeInsets.fromLTRB(12, 8, 16, 8),
+                              minimumSize: const Size(0, 40),
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              alignment: Alignment.centerLeft,
                               textStyle: const TextStyle(fontSize: 14),
                             ),
                             onPressed: _chapters.isEmpty
                                 ? null
                                 : () => _openChapter(
                                     continueIndex < 0 ? 0 : continueIndex),
-                            icon: Icon(
-                                widget.plugin.audio ||
-                                        widget.audiobook ||
-                                        widget.kind == MediaKind.audiobook
-                                    ? Icons.headphones
-                                    : Icons.play_arrow,
-                                size: 18),
-                            label: Text(
-                                _progress == null
-                                    ? (widget.plugin.audio ||
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                    widget.plugin.audio ||
                                             widget.audiobook ||
                                             widget.kind ==
                                                 MediaKind.audiobook
-                                        ? '开始收听'
-                                        : '开始阅读')
-                                    : '${widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis),
+                                        ? Icons.headphones
+                                        : Icons.play_arrow,
+                                    size: 18),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                      _progress == null
+                                          ? (widget.plugin.audio ||
+                                                  widget.audiobook ||
+                                                  widget.kind ==
+                                                      MediaKind.audiobook
+                                              ? '开始收听'
+                                              : '开始阅读')
+                                          : '${widget.plugin.audio || widget.audiobook || widget.kind == MediaKind.audiobook ? '继续收听' : '继续阅读'} ${_progress!['chapterName'] ?? ''}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                         const SizedBox(width: 10),
-                        OutlinedButton.icon(
+                        OutlinedButton(
                           style: OutlinedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 14, vertical: 8),
-                            minimumSize: Size.zero,
+                            padding:
+                                const EdgeInsets.fromLTRB(12, 8, 16, 8),
+                            minimumSize: const Size(0, 40),
                             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            alignment: Alignment.centerLeft,
                             textStyle: const TextStyle(fontSize: 14),
                           ),
                           onPressed: _chapters.isEmpty
@@ -2198,8 +2384,14 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                                     _downloadChapter(cur);
                                   }
                                 },
-                          icon: const Icon(Icons.download, size: 18),
-                          label: const Text('下载'),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.download, size: 18),
+                              SizedBox(width: 6),
+                              Text('下载'),
+                            ],
+                          ),
                         ),
                       ],
                     ),
@@ -2227,13 +2419,17 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                         for (var i = 0; i < _chapters.length; i++)
                           if (widget.kind == MediaKind.comic)
                             ChoiceChip(
-                              avatar: _downloadedIds.contains(Offline.comicId(
-                                      _title,
-                                      _chapters[i].name,
-                                      widget.plugin.name))
-                                  ? const Icon(Icons.check_circle,
-                                      size: 16, color: Colors.green)
-                                  : null,
+                              avatar: _blockedChapters.contains(i)
+                                  ? const Icon(Icons.lock_outline,
+                                      size: 16, color: Colors.orangeAccent)
+                                  : _downloadedIds.contains(
+                                          Offline.comicId(
+                                              _title,
+                                              _chapters[i].name,
+                                              widget.plugin.name))
+                                      ? const Icon(Icons.check_circle,
+                                          size: 16, color: Colors.green)
+                                      : null,
                               label: Text(_chapters[i].name),
                               selected: i == _previewIndex,
                               onSelected: (_) => _loadPreview(i),
@@ -2288,12 +2484,17 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                           child: Row(
                             children: [
                               Expanded(
-                                  child: Text('预览图加载失败：$_previewError',
+                                  child: Text(
+                                      _blockedChapters
+                                              .contains(_previewIndex)
+                                          ? '$_previewError'
+                                          : '预览图加载失败：$_previewError',
                                       style: const TextStyle(
                                           color: Colors.orangeAccent))),
                               TextButton(
-                                  onPressed: () =>
-                                      _loadPreview(_previewIndex),
+                                  onPressed: () => _loadPreview(
+                                      _previewIndex,
+                                      force: true),
                                   child: const Text('重试')),
                             ],
                           ),
@@ -2434,7 +2635,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     _load();
   }
 
-  Future<void> _load() async {
+  Future<void> _load({bool force = false}) async {
     setState(() {
       _loading = true;
       _error = null;
@@ -2461,8 +2662,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
       if (widget.plugin.manifestUrl == 'offline') {
         throw Exception('这一章没有离线缓存');
       }
-      _images =
-          await IdjMedia(widget.plugin).pages(widget.itemId, chapter.id);
+      _images = await IdjMedia(widget.plugin)
+          .pages(widget.itemId, chapter.id, force: force);
       // 整章图片后台并发预载到磁盘缓存（4 并发），滚动时直接读盘；
       // 下一话图片列表也预取，翻话不等。
       CoverImage.prefetchAll(_images, cacheDirName: 'comic_cache');
@@ -2483,7 +2684,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         'updatedAtMs': DateTime.now().millisecondsSinceEpoch,
       });
     } catch (e) {
-      _error = '$e';
+      _error = IdjMedia.cleanError(e);
     }
     if (mounted) setState(() => _loading = false);
   }
@@ -2712,8 +2913,37 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? Center(
-                  child: Text('加载失败：$_error',
-                      style: const TextStyle(color: Colors.orangeAccent)))
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                            IdjMedia.isBlockedError(_error!)
+                                ? _error!
+                                : '加载失败：$_error',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                color: Colors.orangeAccent)),
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            OutlinedButton(
+                              onPressed: () => Navigator.pop(context),
+                              child: const Text('返回'),
+                            ),
+                            const SizedBox(width: 12),
+                            FilledButton(
+                              onPressed: () => _load(force: true),
+                              child: const Text('重试'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               : Builder(
                   builder: (ctx) {
                     // iPad：>=1000dp 双页并排，其余单页。
@@ -3187,8 +3417,37 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? Center(
-                  child: Text('加载失败：$_error',
-                      style: const TextStyle(color: Colors.orangeAccent)))
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                            IdjMedia.isBlockedError(_error!)
+                                ? _error!
+                                : '加载失败：$_error',
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                color: Colors.orangeAccent)),
+                        const SizedBox(height: 16),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            OutlinedButton(
+                              onPressed: () => Navigator.pop(context),
+                              child: const Text('返回'),
+                            ),
+                            const SizedBox(width: 12),
+                            FilledButton(
+                              onPressed: () => _load(force: true),
+                              child: const Text('重试'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                )
               : ListView(
                   padding: centeredPadding(context, maxWidth: 760, bottom: 32),
                   children: [

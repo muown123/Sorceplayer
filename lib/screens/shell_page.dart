@@ -7,12 +7,14 @@ import '../widgets/glass.dart';
 import '../widgets/confirm_delete.dart';
 
 import '../models/models.dart';
+import '../services/bottom_bar.dart';
 import '../services/cover_image.dart';
 import '../services/discover_layout.dart';
 import '../services/favorites.dart';
 import '../services/icon_library.dart';
 import '../services/media_sources.dart';
 import '../services/plugin_registry.dart';
+import '../services/site_cache.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
@@ -46,19 +48,33 @@ class ShellPage extends StatefulWidget {
 }
 
 class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
-  int _index = 0; // 默认首页
+  // 当前栏 id（自定义底栏可隐藏/排序，页面本体仍按固定顺序放 IndexedStack，
+  // 保住各页状态不因改底栏重建）。
+  String _tabId = 'home';
+  int get _index => BottomBarConfig.defaultOrder.indexOf(_tabId);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    BottomBarSettings.load();
+    BottomBarSettings.notifier.addListener(_onBarConfigChanged);
     // 插件自动更新：启动静默检查（6 小时节流在注册表内）
     PluginRegistry.maybeAutoCheck();
+  }
+
+  /// 底栏配置变了：当前栏被隐藏就切到第一个显示的栏，不停在无入口的页面。
+  void _onBarConfigChanged() {
+    final config = BottomBarSettings.notifier.value;
+    if (mounted && config.hidden.contains(_tabId)) {
+      setState(() => _tabId = config.visible.first);
+    }
   }
 
   @override
   void dispose() {
     _collapseTimer?.cancel();
+    BottomBarSettings.notifier.removeListener(_onBarConfigChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -73,13 +89,13 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   bool _barCollapsed = false; // 滑动时收起底栏（仿映匣）
   Timer? _collapseTimer; // 上滑收起延迟 0.3 秒，防误收
 
-  static const _tabs = [
-    (Icons.home_rounded, '首页'),
-    (Icons.grid_view_rounded, '点播源'),
-    (Icons.dns_rounded, '资源库'),
-    (Icons.search, '搜索'),
-    (Icons.more_horiz, '更多'),
-  ];
+  static const _tabs = {
+    'home': (Icons.home_rounded, '首页'),
+    'sources': (Icons.grid_view_rounded, '点播源'),
+    'library': (Icons.dns_rounded, '资源库'),
+    'search': (Icons.search, '搜索'),
+    'more': (Icons.more_horiz, '更多'),
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -100,7 +116,10 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
     final fgDim = dark
         ? Colors.white.withValues(alpha: 0.82)
         : Colors.black.withValues(alpha: 0.72);
-    return Scaffold(
+    // 自定义底栏：设置里改显示/隐藏/排序后即时重绘。
+    return ValueListenableBuilder<BottomBarConfig>(
+      valueListenable: BottomBarSettings.notifier,
+      builder: (context, barConfig, _) => Scaffold(
       // 内容延伸到底栏下方，毛玻璃才有东西可透。
       extendBody: true,
       body: NotificationListener<ScrollNotification>(
@@ -140,15 +159,17 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
         children: [
           _HomePage(active: _index == 0),
           const HomePage(),
-          EmbyPage(active: _index == 2),
+          EmbyPage(active: _index == 2, embedded: true),
           const SearchPage(),
           _MorePage(
             key: ValueKey(_moreTick),
+            // i 是固定顺序下标（1 点播源 / 2 资源库）；该栏被用户隐藏时
+            // 也照常跳过去（快捷入口是明确意图），底栏只是没有选中态。
             onGoTab: (i) => setState(() {
               _collapseTimer?.cancel();
               _collapseTimer = null;
               _barCollapsed = false;
-              _index = i;
+              _tabId = BottomBarConfig.defaultOrder[i];
             }),
           ),
         ],
@@ -225,7 +246,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                       ),
                       child: Row(
                         children: [
-                          for (var i = 0; i < _tabs.length; i++)
+                          for (final id in barConfig.visible)
                             Expanded(
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
@@ -233,14 +254,14 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                                   _collapseTimer?.cancel();
                                   _collapseTimer = null;
                                   _barCollapsed = false;
-                                  _index = i;
-                                  if (i == 4) _moreTick++; // 更多页计数刷新
+                                  _tabId = id;
+                                  if (id == 'more') _moreTick++; // 更多页计数刷新
                                 }),
                                 child: Container(
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 6),
                                   decoration: BoxDecoration(
-                                    color: _index == i
+                                    color: _tabId == id
                                         ? selectedPill
                                         : Colors.transparent,
                                     borderRadius: BorderRadius.circular(26),
@@ -248,18 +269,18 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                                   child: Column(
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
-                                      Icon(_tabs[i].$1,
+                                      Icon(_tabs[id]!.$1,
                                           size: 24,
-                                          color: _index == i ? fg : fgDim),
+                                          color: _tabId == id ? fg : fgDim),
                                       const SizedBox(height: 1),
-                                      Text(_tabs[i].$2,
+                                      Text(_tabs[id]!.$2,
                                           style: TextStyle(
                                               fontSize: 11,
-                                              fontWeight: _index == i
+                                              fontWeight: _tabId == id
                                                   ? FontWeight.w700
                                                   : FontWeight.w600,
                                               color:
-                                                  _index == i ? fg : fgDim)),
+                                                  _tabId == id ? fg : fgDim)),
                                     ],
                                   ),
                                 ),
@@ -271,6 +292,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
+      ),
       ),
     );
   }
@@ -511,6 +533,15 @@ class _HomePageState extends State<_HomePage> {
   String? _homeCatId; // null = 最新（站点首页）
   bool _homeLoading = false;
   String? _homeError;
+
+  /// 首页/分类加载满 7 秒提示继续等待（总上限 20 秒）。
+  bool _homeSlowHint = false;
+
+  void _onHomeSlow() {
+    if (mounted && _homeLoading && !_homeSlowHint) {
+      setState(() => _homeSlowHint = true);
+    }
+  }
   bool _homeTried = false;
   final _carousel = PageController(viewportFraction: 0.58);
   double _carouselPage = 0;
@@ -664,15 +695,33 @@ class _HomePageState extends State<_HomePage> {
       return;
     }
     final gen = ++_homeLoadGen;
-    setState(() {
-      _homeLoading = true;
-      _homeError = null;
-    });
+    // SiteCache 先上屏：切回上次的源/重启进首页直接出
+    // 轮播与最新，不再整页等一轮网络；新鲜期内不请求，
+    // 过期后台刷新（代次守卫，旧源结果不覆盖新源）。
+    final hit = await SiteCache.peekHome(site);
+    if (!mounted || gen != _homeLoadGen) return;
+    if (hit != null) {
+      setState(() {
+        _homeCats = hit.cats;
+        _homeVods = hit.vods;
+        _catVods.clear();
+        _homeCatId = null;
+        _homeLoading = false;
+        _homeError = null;
+      });
+      if (_carousel.hasClients) _carousel.jumpToPage(0);
+      if (SiteCache.isFresh(hit.at, SiteCache.homeFresh)) return;
+    } else {
+      setState(() {
+        _homeLoading = true;
+        _homeError = null;
+        _homeSlowHint = false;
+      });
+    }
     try {
-      final spider = await spiderForAsync(site);
-      final (cats, vods) = spider != null
-          ? await spider.home().timeout(const Duration(seconds: 25))
-          : await TvBox.home(site).timeout(const Duration(seconds: 25));
+      // 7 秒提示继续等待、20 秒封顶在 SiteCache 内统一。
+      final (cats, vods) =
+          await SiteCache.fetchHome(site, onSlow: _onHomeSlow);
       if (!mounted || gen != _homeLoadGen) return;
       setState(() {
         _homeCats = cats;
@@ -680,13 +729,19 @@ class _HomePageState extends State<_HomePage> {
         _catVods.clear();
         _homeCatId = null;
         _homeLoading = false;
+        _homeSlowHint = false;
+        _homeError = null;
       });
       if (_carousel.hasClients) _carousel.jumpToPage(0);
     } catch (e) {
       if (!mounted || gen != _homeLoadGen) return;
       setState(() {
         _homeLoading = false;
-        _homeError = '首页源加载失败，点左上角换一个源试试';
+        _homeSlowHint = false;
+        // 已有缓存内容时后台刷新失败不报错，保留旧内容。
+        if (_homeVods.isEmpty) {
+          _homeError = '首页源加载失败（$e），下拉刷新重试或点左上角换一个源';
+        }
       });
     }
   }
@@ -698,26 +753,34 @@ class _HomePageState extends State<_HomePage> {
     }
     setState(() => _homeCatId = cat.id);
     if (_catVods.containsKey(cat.id) || _homeSite == null) return;
-    setState(() => _homeLoading = true);
+    setState(() {
+      _homeLoading = true;
+      _homeSlowHint = false;
+      _homeError = null;
+    });
     try {
       final site = _homeSite!;
-      final spider = await spiderForAsync(site);
-      final vods = spider != null
-          ? await spider.category(cat.id, 1)
-              .timeout(const Duration(seconds: 25))
-          : await TvBox.category(site, cat.id, 1)
-              .timeout(const Duration(seconds: 25));
+      final hit = await SiteCache.peekCategory(site, cat.id);
+      final vods = (hit != null &&
+              SiteCache.isFresh(hit.at, SiteCache.homeFresh))
+          ? hit.vods
+          : await SiteCache.fetchCategory(site, cat.id, 1,
+              onSlow: _onHomeSlow);
       if (!mounted) return;
       setState(() {
         _catVods[cat.id] = vods;
         _homeLoading = false;
+        _homeSlowHint = false;
       });
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
       setState(() {
-        _catVods[cat.id] = const [];
+        // 失败不占位：再点该分类胶囊即可重试（以前存空
+        // 列表，containsKey 挡住重试，只能干等）。
+        _catVods.remove(cat.id);
         _homeLoading = false;
-        _homeError = '分类「${cat.name}」加载失败';
+        _homeSlowHint = false;
+        _homeError = '分类「${cat.name}」加载失败（$e），再点该分类重试';
       });
     }
   }
@@ -1374,20 +1437,23 @@ class _HomePageState extends State<_HomePage> {
           publish(sec, null);
           return;
         }
-        final spider = await spiderForAsync(site);
         final List<Vod> vods;
         if (sec.categoryId.isEmpty) {
-          final (_, list) = spider != null
-              ? await spider.home().timeout(const Duration(seconds: 25))
-              : await TvBox.home(site).timeout(const Duration(seconds: 25));
-          vods = list;
+          final hit = await SiteCache.peekHome(site);
+          if (hit != null &&
+              SiteCache.isFresh(hit.at, SiteCache.homeFresh)) {
+            vods = hit.vods;
+          } else {
+            final (_, list) = await SiteCache.fetchHome(site);
+            vods = list;
+          }
         } else {
-          vods = spider != null
-              ? await spider
-                  .category(sec.categoryId, 1)
-                  .timeout(const Duration(seconds: 25))
-              : await TvBox.category(site, sec.categoryId, 1)
-                  .timeout(const Duration(seconds: 25));
+          final hit =
+              await SiteCache.peekCategory(site, sec.categoryId);
+          vods = (hit != null &&
+                  SiteCache.isFresh(hit.at, SiteCache.homeFresh))
+              ? hit.vods
+              : await SiteCache.fetchCategory(site, sec.categoryId, 1);
         }
         _siteCache[cacheKey] = (site: site, vods: vods, at: DateTime.now());
         publish(sec, (site, vods));
@@ -1581,19 +1647,24 @@ class _HomePageState extends State<_HomePage> {
     switch (sec.style) {
       case DiscoverStyle.hScroll:
         final list = items.take(20).toList();
-        return SizedBox(
+        return LayoutBuilder(builder: (context, constraints) {
+          const side = 16.0, gap = 12.0;
+          final w = constraints.maxWidth;
+          final cols = w >= 900 ? 6 : (w >= 600 ? 4 : 3);
+          final cardW = (w - side * 2 - gap * (cols - 1)) / cols;
+          return SizedBox(
           height: 222,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: side),
             itemCount: list.length,
-            separatorBuilder: (_, __) => const SizedBox(width: 12),
+            separatorBuilder: (_, __) => const SizedBox(width: gap),
             itemBuilder: (ctx, i) {
               final item = list[i];
               return GestureDetector(
                 onTap: item.onTap,
                 child: SizedBox(
-                  width: 112,
+                  width: cardW,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -1612,7 +1683,8 @@ class _HomePageState extends State<_HomePage> {
               );
             },
           ),
-        );
+          );
+        });
       case DiscoverStyle.grid:
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -2216,9 +2288,18 @@ class _HomePageState extends State<_HomePage> {
                   MaterialPageRoute(builder: (_) => SitePage(site: site)),
                 )),
         if (_homeLoading && items.isEmpty)
-          const Padding(
-            padding: EdgeInsets.all(28),
-            child: Center(child: CircularProgressIndicator()),
+          Padding(
+            padding: const EdgeInsets.all(28),
+            child: Column(
+              children: [
+                const Center(child: CircularProgressIndicator()),
+                if (_homeSlowHint) ...[
+                  const SizedBox(height: 12),
+                  const Text('源站响应较慢，继续等待加载…（最多 20 秒）',
+                      textAlign: TextAlign.center),
+                ],
+              ],
+            ),
           )
         else if (items.isEmpty)
           Padding(
@@ -2227,19 +2308,24 @@ class _HomePageState extends State<_HomePage> {
                 style: _subtitleStyle),
           )
         else
-          SizedBox(
+          LayoutBuilder(builder: (context, constraints) {
+            const side = 16.0, gap = 12.0;
+            final w = constraints.maxWidth;
+            final cols = w >= 900 ? 6 : (w >= 600 ? 4 : 3);
+            final cardW = (w - side * 2 - gap * (cols - 1)) / cols;
+            return SizedBox(
             height: 238,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 16),
+              padding: const EdgeInsets.symmetric(horizontal: side),
               itemCount: items.length,
-              separatorBuilder: (_, __) => const SizedBox(width: 12),
+              separatorBuilder: (_, __) => const SizedBox(width: gap),
               itemBuilder: (ctx, i) {
                 final item = items[i];
                 return GestureDetector(
                   onTap: item.onTap,
                   child: SizedBox(
-                    width: 122,
+                    width: cardW,
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -2261,7 +2347,8 @@ class _HomePageState extends State<_HomePage> {
                 );
               },
             ),
-          ),
+            );
+          }),
       ],
     );
   }

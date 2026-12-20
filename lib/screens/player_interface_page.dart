@@ -186,8 +186,6 @@ class PlayerInterfacePage extends StatelessWidget {
           ),
         ]),
         _section(context, '提示信息', [
-          _switch('开始播放提示标题', '起播/切集时短暂显示片名与集数',
-              c.promptTitle, (v) => apply((c) => c.promptTitle = v)),
           _switch('即将跳过片头/片尾', '关闭后不显示跳过胶囊（自动跳仍按操控页模式执行）',
               c.promptSkip, (v) => apply((c) => c.promptSkip = v)),
           _switch('快进快退提示', '双击/按钮快进快退、长按倍速时的中央提示',

@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart'
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/cloud_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -35,6 +36,7 @@ import 'media_pages.dart';
 import 'name_remark_dialog.dart';
 import 'settings_page.dart';
 import 'source_config_page.dart';
+import '../services/source_config.dart';
 import 'player_page.dart';
 import 'scan_page.dart';
 import 'search_page.dart';
@@ -1083,8 +1085,11 @@ class _HomePageState extends State<HomePage> {
         TvBox.refreshInBackground(sub.url, onUpdated: (count) {
           _saveCount(sub.url, count);
         });
-        // 预取第一个站首页，用户选站期间后台拉好。
-        SitePage.prefetchHome(cached.first);
+        // 预取前几个便宜源首页，用户选站期间后台拉好
+        // （prefetchHome 内部只放行 CMS/直连类，插件不预取）。
+        for (final site in cached.take(3)) {
+          SitePage.prefetchHome(site);
+        }
         await Navigator.push(
           context,
           MaterialPageRoute(
@@ -1110,7 +1115,9 @@ class _HomePageState extends State<HomePage> {
         );
         return;
       }
-      SitePage.prefetchHome(sites.first);
+      for (final site in sites.take(3)) {
+        SitePage.prefetchHome(site);
+      }
       await Navigator.push(
         context,
         MaterialPageRoute(builder: (_) => _SiteListPage(sub: sub, sites: sites)),
@@ -1211,6 +1218,9 @@ class _HomePageState extends State<HomePage> {
                 ? url.replaceFirst(RegExp(r'^(emby|jellyfin)://'), '')
                 : url,
             isServer: isServer,
+            needs: isServer
+                ? SourceConfigNeeds.server
+                : SourceConfigNeeds.entry,
           ),
         ),
       );
@@ -1363,6 +1373,8 @@ class _HomePageState extends State<HomePage> {
   String _query = '';
   String _filter = '全部';
   bool _showDisabled = true;
+  // 管理默认收起成一个盒子，点开才展开里面的功能。
+  bool _manageExpanded = false;
   Map<String, int> _siteCounts = {};
   final Map<MediaKind, List<MediaSourceEntry>> _media = {};
 
@@ -1446,7 +1458,7 @@ class _HomePageState extends State<HomePage> {
 
   Widget _sectionHead(String title, {String? action, VoidCallback? onAction}) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(2, 24, 2, 10),
+      padding: const EdgeInsets.fromLTRB(2, 16, 2, 8),
       child: Row(
         children: [
           Text(title,
@@ -1516,30 +1528,196 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _gridCard(IconData icon, Color color, String title, String subtitle,
-      VoidCallback onTap) {
+  /// 管理盒子内的一行功能（比外面行卡紧凑，简介小字）。
+  Widget _manageTile({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    VoidCallback? onTap,
+    Widget? trailing,
+  }) {
     final cs = Theme.of(context).colorScheme;
+    return ListTile(
+      dense: true,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+      leading: Icon(icon, color: iconColor, size: 24),
+      title: Text(title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 15)),
+      subtitle: Text(subtitle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+      trailing: trailing ??
+          Icon(Icons.chevron_right, size: 20, color: cs.onSurfaceVariant),
+      onTap: onTap,
+    );
+  }
+
+  /// 管理收进一个盒子：默认收起，只露标题 + 小字简介
+  /// （大致功能：分组管理、检测源、批量开关等），点开才展开全部功能。
+  Widget _manageBox() {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(24),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          ListTile(
+            contentPadding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            leading: Icon(Icons.tune, color: cs.primary, size: 28),
+            title: const Text('管理',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+            subtitle: Text(
+              '分组管理 · 检测源 · 批量开关 · 隐藏/显示源 · 排序等',
+              maxLines: 2,
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+            trailing: AnimatedRotation(
+              turns: _manageExpanded ? 0.5 : 0,
+              duration: const Duration(milliseconds: 200),
+              child: Icon(Icons.expand_more, color: cs.onSurfaceVariant),
+            ),
+            onTap: () =>
+                setState(() => _manageExpanded = !_manageExpanded),
+          ),
+          if (_manageExpanded) ...[
+            Divider(height: 1, indent: 16, endIndent: 16,
+                color: cs.outlineVariant),
+            _manageTile(
+                icon: Icons.folder_outlined,
+                iconColor: Colors.lightBlue,
+                title: '分组管理',
+                subtitle: '新建 / 重命名 / 删除分组',
+                onTap: () async {
+                  await Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const GroupManagePage()),
+                  );
+                  await _load();
+                }),
+            _manageTile(
+                icon: Icons.visibility_off_outlined,
+                iconColor: cs.onSurfaceVariant,
+                title: '隐藏或显示源',
+                subtitle: _showDisabled ? '全部显示' : '已隐藏禁用源',
+                trailing: Switch(
+                  value: _showDisabled,
+                  onChanged: (v) => setState(() => _showDisabled = v),
+                ),
+                onTap: () =>
+                    setState(() => _showDisabled = !_showDisabled)),
+            _manageTile(
+                icon: Icons.check_circle,
+                iconColor: Colors.green,
+                title: '检测源',
+                subtitle: '找出失效的源（进订阅后点检测）',
+                onTap: () {
+                  if (_subs.isNotEmpty) {
+                    _openSubscription(_subs.first);
+                  }
+                }),
+            _manageTile(
+                icon: Icons.toggle_on,
+                iconColor: Colors.green,
+                title: '批量开关订阅',
+                subtitle: '一次开关多个',
+                onTap: () => _batchPage(delete: false)),
+            _manageTile(
+                icon: Icons.delete_sweep_outlined,
+                iconColor: Colors.redAccent,
+                title: '移除订阅',
+                subtitle: '一次移除多个',
+                onTap: () => _batchPage(delete: true)),
+            _manageTile(
+                icon: Icons.swap_vert,
+                iconColor: Colors.blue,
+                title: '调整订阅顺序',
+                subtitle: '拖动排序',
+                onTap: _reorderPage),
+            _manageTile(
+                icon: Icons.sort,
+                iconColor: Colors.indigoAccent,
+                title: '自定义搜索顺序',
+                subtitle: '关',
+                onTap: () => _soon('自定义搜索顺序')),
+            _manageTile(
+                icon: Icons.key,
+                iconColor: Colors.amber,
+                title: '插件源变量',
+                subtitle: '提供给插件源的 Cookie 和登录信息',
+                onTap: () => _soon('插件源变量')),
+            _manageTile(
+                icon: Icons.dns_outlined,
+                iconColor: Colors.teal,
+                title: 'DNS over HTTPS',
+                subtitle: '关',
+                onTap: () => _soon('DNS over HTTPS')),
+            _manageTile(
+                icon: Icons.autorenew,
+                iconColor: Colors.green,
+                title: '自动更新订阅',
+                subtitle: '每天',
+                onTap: () => _soon('自动更新订阅')),
+            const SizedBox(height: 6),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _gridCard(IconData icon, Color color, String title, String subtitle,
+      VoidCallback onTap,
+      {String? iconKey}) {
+    final cs = Theme.of(context).colorScheme;
+    final iconBytes = iconKey == null ? null : cloudIconBytes(iconKey);
     return GestureDetector(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(10, 12, 12, 12),
         decoration: BoxDecoration(
           color: cs.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(20),
         ),
         child: Row(
           children: [
-            Icon(icon, color: color, size: 30),
-            const SizedBox(width: 12),
+            if (iconBytes != null)
+              ClipRRect(
+                borderRadius: BorderRadius.circular(7),
+                child: Image.memory(iconBytes,
+                    width: 32,
+                    height: 32,
+                    fit: BoxFit.contain,
+                    filterQuality: FilterQuality.medium),
+              )
+            else
+              Icon(icon, color: color, size: 28),
+            const SizedBox(width: 9),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   Text(title,
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
-                  Text(subtitle,
-                      style: TextStyle(color: cs.onSurfaceVariant)),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 15, height: 1.2)),
+                  if (subtitle.isNotEmpty)
+                    Text(subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 13,
+                            height: 1.25,
+                            color: cs.onSurfaceVariant)),
                 ],
               ),
             ),
@@ -1556,7 +1734,7 @@ class _HomePageState extends State<HomePage> {
       physics: const NeverScrollableScrollPhysics(),
       mainAxisSpacing: 10,
       crossAxisSpacing: 10,
-      childAspectRatio: 2.1,
+      childAspectRatio: 1.95,
       children: cards,
     );
   }
@@ -1770,7 +1948,12 @@ class _HomePageState extends State<HomePage> {
                             child: ChoiceChip(
                               label: Text(f),
                               selected: _filter == f,
-                              onSelected: (_) => setState(() => _filter = f),
+                              onSelected: (_) => setState(() {
+                                _filter = f;
+                                // 单独切到「管理」时直接展开盒子，
+                                // 不然整页只剩一个收起的盒子。
+                                if (f == '管理') _manageExpanded = true;
+                              }),
                             ),
                           ),
                       ],
@@ -1909,37 +2092,42 @@ class _HomePageState extends State<HomePage> {
                   if (show('网盘')) ...[
                     _sectionHead('网盘'),
                     _grid([
-                      for (final (kind, icon, color, sub) in [
+                      for (final (kind, icon, color, sub, key) in [
                         (CloudKind.quark, Icons.cloud, Colors.lightBlue,
-                            '扫码/Cookie'),
-                        (CloudKind.uc, Icons.cloud, Colors.orange, 'Cookie'),
+                            '扫码/Cookie', 'quark'),
+                        (CloudKind.uc, Icons.cloud, Colors.orange, 'Cookie',
+                            'uc'),
                         (CloudKind.pan115, Icons.storage, Colors.teal,
-                            '扫码/Cookie'),
+                            '扫码/Cookie', 'pan115'),
                         (CloudKind.tianyi, Icons.cloud, Colors.redAccent,
-                            'Cookie'),
+                            'Cookie', 'tianyi'),
                         (CloudKind.baidu, Icons.cloud, Colors.indigoAccent,
-                            'Cookie'),
+                            'Cookie', 'baidu'),
                       ])
                         _gridCard(icon, color, kind.label, sub,
                             () => Navigator.push(
                                 context,
                                 MaterialPageRoute(
                                     builder: (_) =>
-                                        CloudDrivePage(kind: kind)))),
-                      for (final (name, icon, color) in [
-                        ('123 云盘', Icons.storage, Colors.green),
-                        ('移动云盘', Icons.cloud, Colors.blue),
-                        ('阿里云盘', Icons.cloud, Colors.deepPurpleAccent),
-                        ('迅雷', Icons.bolt, Colors.blueAccent),
+                                        CloudDrivePage(kind: kind))),
+                            iconKey: key),
+                      for (final (name, icon, color, key) in [
+                        ('123 云盘', Icons.storage, Colors.green, 'pan123'),
+                        ('移动云盘', Icons.cloud, Colors.blue, 'yidong'),
+                        ('阿里云盘', Icons.cloud, Colors.deepPurpleAccent,
+                            'ali'),
+                        ('迅雷', Icons.bolt, Colors.blueAccent, 'xunlei'),
                       ])
                         _gridCard(icon, color, name, '登录',
-                            () => _soon('$name 登录')),
+                            () => _soon('$name 登录'),
+                            iconKey: key),
                       _gridCard(Icons.wb_sunny, Colors.amber, '光鸭云盘',
                           '短信/扫码登录',
                           () => Navigator.push(
                               context,
                               MaterialPageRoute(
-                                  builder: (_) => const GuangyaPage()))),
+                                  builder: (_) => const GuangyaPage())),
+                          iconKey: 'guangya'),
                       _gridCard(Icons.dns_rounded, Colors.greenAccent, '资源库',
                           '独立分类', () => Navigator.push(
                               context,
@@ -1947,7 +2135,7 @@ class _HomePageState extends State<HomePage> {
                                   builder: (_) => const EmbyPage()))),
                     ]),
                     Padding(
-                      padding: const EdgeInsets.only(top: 10),
+                      padding: const EdgeInsets.only(top: 6),
                       child: Text('光鸭/115/夸克可扫码；UC/百度/天翼粘贴 Cookie。凭据只存本机。',
                           style: TextStyle(color: cs.onSurfaceVariant)),
                     ),
@@ -1972,7 +2160,7 @@ class _HomePageState extends State<HomePage> {
                     _sectionHead('账户'),
                     _grid([
                       _gridCard(Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
-                          '免登录 · 热门/搜索/播放',
+                          '免登录看 · 登录提画质',
                           () => Navigator.push(
                               context,
                               MaterialPageRoute(
@@ -1983,7 +2171,7 @@ class _HomePageState extends State<HomePage> {
                                           type: 14,
                                           api: 'bilibili://'))))),
                       _gridCard(Icons.music_note, cs.onSurfaceVariant, '抖音',
-                          '热搜榜 · 播放需登录Cookie',
+                          '热搜榜 · 点登录填Cookie',
                           () => Navigator.push(
                               context,
                               MaterialPageRoute(
@@ -2088,79 +2276,8 @@ class _HomePageState extends State<HomePage> {
                         ),
                     ],
                   if (show('管理')) ...[
-                    _sectionHead('管理'),
-                    _rowCard(
-                        icon: Icons.folder_outlined,
-                        iconColor: Colors.lightBlue,
-                        title: '分组管理',
-                        subtitle: '新建 / 重命名 / 删除分组',
-                        onTap: () async {
-                          await Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                                builder: (_) => const GroupManagePage()),
-                          );
-                          await _load();
-                        }),
-                    _rowCard(
-                        icon: Icons.visibility_off_outlined,
-                        iconColor: cs.onSurfaceVariant,
-                        title: '隐藏或显示源',
-                        subtitle: _showDisabled ? '全部显示' : '已隐藏禁用源',
-                        onTap: () =>
-                            setState(() => _showDisabled = !_showDisabled)),
-                    _rowCard(
-                        icon: Icons.check_circle,
-                        iconColor: Colors.green,
-                        title: '检测源',
-                        subtitle: '找出失效的源（进订阅后点检测）',
-                        onTap: () {
-                          if (_subs.isNotEmpty) {
-                            _openSubscription(_subs.first);
-                          }
-                        }),
-                    _rowCard(
-                        icon: Icons.sort,
-                        iconColor: Colors.indigoAccent,
-                        title: '自定义搜索顺序',
-                        subtitle: '关',
-                        onTap: () => _soon('自定义搜索顺序')),
-                    _rowCard(
-                        icon: Icons.swap_vert,
-                        iconColor: Colors.blue,
-                        title: '调整订阅顺序',
-                        subtitle: '拖动排序',
-                        onTap: _reorderPage),
-                    _rowCard(
-                        icon: Icons.key,
-                        iconColor: Colors.amber,
-                        title: '插件源变量',
-                        subtitle: '提供给插件源的 Cookie 和登录信息',
-                        onTap: () => _soon('插件源变量')),
-                    _rowCard(
-                        icon: Icons.dns_outlined,
-                        iconColor: Colors.teal,
-                        title: 'DNS over HTTPS',
-                        subtitle: '关',
-                        onTap: () => _soon('DNS over HTTPS')),
-                    _rowCard(
-                        icon: Icons.autorenew,
-                        iconColor: Colors.green,
-                        title: '自动更新订阅',
-                        subtitle: '每天',
-                        onTap: () => _soon('自动更新订阅')),
-                    _rowCard(
-                        icon: Icons.delete_sweep_outlined,
-                        iconColor: Colors.redAccent,
-                        title: '移除订阅',
-                        subtitle: '一次移除多个',
-                        onTap: () => _batchPage(delete: true)),
-                    _rowCard(
-                        icon: Icons.toggle_on,
-                        iconColor: Colors.green,
-                        title: '批量开关订阅',
-                        subtitle: '一次开关多个',
-                        onTap: () => _batchPage(delete: false)),
+                    const SizedBox(height: 16),
+                    _manageBox(),
                   ],
                 ],
               ),

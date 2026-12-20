@@ -43,20 +43,20 @@ class _PosterBadges extends StatelessWidget {
     return Stack(children: [
       if (item.childCount > 0 && item.isSeries)
         Positioned(
-          top: 6,
-          right: 6,
+          top: 5,
+          right: 5,
           child: Container(
-            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-            padding: const EdgeInsets.symmetric(horizontal: 6),
+            constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
+            padding: const EdgeInsets.symmetric(horizontal: 5),
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: const Color(0xFF1E88E5),
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(11),
             ),
             child: Text('${item.childCount}',
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 12,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w700,
                     height: 1)),
           ),
@@ -79,6 +79,82 @@ class _PosterBadges extends StatelessWidget {
   }
 }
 
+/// 服务器连接呼吸灯：连接成功绿色、失败红色、探测中灰色，
+/// 明暗+光晕周期呼吸；页面不可见时停动画省电。
+class _BreathingDot extends StatefulWidget {
+  final bool? online; // null=探测中
+  final bool animate;
+  const _BreathingDot({required this.online, this.animate = true});
+
+  @override
+  State<_BreathingDot> createState() => _BreathingDotState();
+}
+
+class _BreathingDotState extends State<_BreathingDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1100));
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.animate) _c.repeat(reverse: true);
+  }
+
+  @override
+  void didUpdateWidget(_BreathingDot old) {
+    super.didUpdateWidget(old);
+    if (widget.animate && !_c.isAnimating) {
+      _c.repeat(reverse: true);
+    } else if (!widget.animate && _c.isAnimating) {
+      _c.stop();
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.online == null
+        ? Colors.grey
+        : widget.online!
+            ? const Color(0xFF2ECC71)
+            : const Color(0xFFE5484D);
+    return Semantics(
+      label: widget.online == null
+          ? '正在检测连接'
+          : widget.online!
+              ? '连接成功'
+              : '连接失败',
+      child: AnimatedBuilder(
+        animation: _c,
+        builder: (_, __) {
+          final t = Curves.easeInOut.transform(_c.value);
+          return Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: color.withValues(alpha: 0.45 + 0.55 * t),
+              boxShadow: [
+                BoxShadow(
+                  color: color.withValues(alpha: 0.15 + 0.45 * t),
+                  blurRadius: 3 + 5 * t,
+                  spreadRadius: 0.5 + 1.5 * t,
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
 /// 资源库：Emby/Jellyfin 独立分类页（不进点播源）。
 /// 先列已创建的服务器，点某个服务器直接进入其首页（不用再点一次）；
 /// 首页左上角可切换服务器，大图轮播 + 我的媒体库卡片 + 分区横滑，
@@ -91,13 +167,23 @@ class EmbyPage extends StatefulWidget {
   /// 指定服务器地址时直接进入该服务器首页（首页左上选源
   /// 选中 Emby 后直达，不停在服务器列表二次进入）。
   final String initialServer;
-  const EmbyPage({super.key, this.active = true, this.initialServer = ''});
+
+  /// 是否嵌在底栏 tab 里：外壳 Column 顶部已用 SafeArea
+  /// 占掉状态栏高度，顶栏只需再留 4dp；独立路由打开时
+  /// 页面从屏幕顶起，顶栏要自己避开状态栏。之前两种情形
+  /// 都加 padding.top，tab 里双重计算，顶栏被压得太低。
+  final bool embedded;
+  const EmbyPage(
+      {super.key,
+      this.active = true,
+      this.initialServer = '',
+      this.embedded = false});
 
   @override
   State<EmbyPage> createState() => _EmbyPageState();
 }
 
-class _EmbyPageState extends State<EmbyPage> {
+class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
   List<EmbyServer> _servers = [];
   EmbyServer? _current;
   // 资源库根页先列服务器；点服务器才进入其首页。
@@ -116,6 +202,7 @@ class _EmbyPageState extends State<EmbyPage> {
   final Map<String, int> _backupCounts = {};
   final Map<String, int> _historyPlayedAt = {};
   bool _metaRefreshing = false;
+  int _lastProbeAtMs = 0;
   final _carousel = PageController();
   int _carouselPage = 0;
   Timer? _carouselTimer;
@@ -135,17 +222,46 @@ class _EmbyPageState extends State<EmbyPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.active) _start();
   }
 
   @override
   void didUpdateWidget(EmbyPage old) {
     super.didUpdateWidget(old);
-    if (widget.active && !_started) _start();
+    if (widget.active && !_started) {
+      _start();
+    } else if (widget.active && !old.active && !_entered) {
+      // 每次切回资源库界面自动检测服务器连接，不用点进服内
+      _autoProbe();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 回到前台且正停在资源库列表：连接状态可能已变，自动重测
+    if (state == AppLifecycleState.resumed &&
+        widget.active &&
+        _started &&
+        !_entered) {
+      _autoProbe();
+    }
+  }
+
+  /// 自动检测连接：先把呼吸灯置灰（探测中），逐个探完
+  /// 变绿/红。15 秒内刚测过不重复测，免得切 tab 来回
+  /// 狂打服务器；force 用于手动刷新/从服内返回列表。
+  void _autoProbe({bool force = false}) {
+    if (_servers.isEmpty || _metaRefreshing) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force && now - _lastProbeAtMs < 15 * 1000) return;
+    setState(() => _online.clear());
+    _refreshServerMeta();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _carouselTimer?.cancel();
     _carousel.dispose();
     super.dispose();
@@ -190,6 +306,7 @@ class _EmbyPageState extends State<EmbyPage> {
   Future<void> _refreshServerMeta() async {
     if (_metaRefreshing || _servers.isEmpty) return;
     _metaRefreshing = true;
+    _lastProbeAtMs = DateTime.now().millisecondsSinceEpoch;
     try {
       // 上次播放兜底：旧版没记录时用观看历史同源名最新一条
       try {
@@ -261,7 +378,8 @@ class _EmbyPageState extends State<EmbyPage> {
       _servers = servers;
       _entered = false;
     });
-    _refreshServerMeta();
+    // 回到资源库列表即自动重测连接（呼吸灯先灰后绿/红）
+    _autoProbe(force: true);
   }
 
   // 服务器首页是同一页内的状态切换（_entered），不是新路由：
@@ -488,7 +606,8 @@ class _EmbyPageState extends State<EmbyPage> {
                         builder: (_) => SourceConfigPage(
                             title: s.name,
                             configKey: s.server,
-                            isServer: true),
+                            isServer: true,
+                            needs: SourceConfigNeeds.server),
                       ),
                     );
                   },
@@ -668,7 +787,7 @@ class _EmbyPageState extends State<EmbyPage> {
 
   Widget _sectionHead(String title, {String? trailing, VoidCallback? onTap}) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 22, 20, 10),
+      padding: const EdgeInsets.fromLTRB(12, 22, 12, 10),
       child: Row(children: [
         Expanded(
           child: Text(title,
@@ -698,16 +817,25 @@ class _EmbyPageState extends State<EmbyPage> {
   }
 
   Widget _rail(List<EmbyItem> items) {
-    return SizedBox(
-      height: 228,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 20),
-        itemCount: items.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 12),
-        itemBuilder: (_, i) => _posterCard(items[i]),
-      ),
-    );
+    // 左右留白收窄到 12，按屏宽反算卡宽：手机正好完整露出三列，
+    // 左右对称，第三张右边不被裁切；宽屏露出更多列，同样整列对齐。
+    return LayoutBuilder(builder: (context, constraints) {
+      const side = 12.0;
+      const gap = 12.0;
+      final w = constraints.maxWidth;
+      final cols = w >= 900 ? 6 : (w >= 600 ? 4 : 3);
+      final cardW = (w - side * 2 - gap * (cols - 1)) / cols;
+      return SizedBox(
+        height: cardW * 1.5 + 46,
+        child: ListView.separated(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: side),
+          itemCount: items.length,
+          separatorBuilder: (_, __) => const SizedBox(width: gap),
+          itemBuilder: (_, i) => _posterCard(items[i], width: cardW),
+        ),
+      );
+    });
   }
 
   Widget _carouselView() {
@@ -846,7 +974,7 @@ class _EmbyPageState extends State<EmbyPage> {
           ),
         );
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 28, 20, 8),
+      padding: const EdgeInsets.fromLTRB(12, 28, 12, 8),
       child: Row(children: [
         card(c.movies, '电影'),
         const SizedBox(width: 12),
@@ -902,7 +1030,7 @@ class _EmbyPageState extends State<EmbyPage> {
       height: 168,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 20),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
         itemCount: _libraries.length,
         separatorBuilder: (_, __) => const SizedBox(width: 14),
         itemBuilder: (_, i) {
@@ -1027,7 +1155,7 @@ class _EmbyPageState extends State<EmbyPage> {
         onTap: () => _enterServer(s),
         onLongPress: () => _serverMenu(s),
         child: Container(
-          padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+          padding: const EdgeInsets.fromLTRB(16, 11, 14, 10),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(24),
             gradient: LinearGradient(
@@ -1069,22 +1197,14 @@ class _EmbyPageState extends State<EmbyPage> {
                                 fontSize: 17,
                                 fontWeight: FontWeight.w700)),
                       ),
-                      const SizedBox(width: 5),
-                      // 在线绿点 / 离线红点 / 探测中灰点（贴服名右上）
+                      const SizedBox(width: 6),
+                      // 连接呼吸灯（贴服名右上）：成功绿/失败红/
+                      // 探测中灰；不在资源库页时停动画
                       Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: online == null
-                                ? Colors.grey
-                                : online
-                                    ? const Color(0xFF2ECC71)
-                                    : const Color(0xFFE5484D),
-                          ),
-                        ),
+                        padding: const EdgeInsets.only(bottom: 9),
+                        child: _BreathingDot(
+                            online: online,
+                            animate: widget.active && !_entered),
                       ),
                       if (s.locked) ...[
                         const SizedBox(width: 4),
@@ -1099,7 +1219,7 @@ class _EmbyPageState extends State<EmbyPage> {
                 ],
               ),
               SizedBox(
-                height: 20,
+                height: 17,
                 child: s.remark.isEmpty
                     ? null
                     : Align(
@@ -1115,14 +1235,14 @@ class _EmbyPageState extends State<EmbyPage> {
                 Icon(Icons.movie_outlined, size: 16, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.movieCount),
-                    style: TextStyle(color: sub, fontSize: 14)),
+                    style: TextStyle(color: sub, fontSize: 13.5)),
                 const SizedBox(width: 14),
                 Icon(Icons.live_tv_outlined, size: 16, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.seriesCount),
-                    style: TextStyle(color: sub, fontSize: 14)),
+                    style: TextStyle(color: sub, fontSize: 13.5)),
               ]),
-              const SizedBox(height: 5),
+              const SizedBox(height: 4),
               Row(children: [
                 Expanded(
                   child: Text(backups > 0 ? '主线路 · 备用$backups' : '主线路',
@@ -1170,10 +1290,7 @@ class _EmbyPageState extends State<EmbyPage> {
                         TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
               ),
               IconButton.filledTonal(
-                onPressed: () {
-                  setState(() => _online.clear());
-                  _refreshServerMeta();
-                },
+                onPressed: () => _autoProbe(force: true),
                 icon: const Icon(Icons.refresh),
                 tooltip: '刷新在线状态与统计',
               ),
@@ -1185,7 +1302,7 @@ class _EmbyPageState extends State<EmbyPage> {
               ),
             ]),
             const SizedBox(height: 4),
-            Text('点服务器直接进入，长按编辑',
+            Text('点服务器直接进入，长按编辑 · 呼吸灯绿=连接成功 红=失败',
                 style: TextStyle(color: cs.onSurfaceVariant)),
             const SizedBox(height: 16),
             if (_servers.isEmpty)
@@ -1215,9 +1332,9 @@ class _EmbyPageState extends State<EmbyPage> {
                 physics: const NeverScrollableScrollPhysics(),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: cols,
-                  mainAxisSpacing: 12,
+                  mainAxisSpacing: 10,
                   crossAxisSpacing: 12,
-                  mainAxisExtent: 138,
+                  mainAxisExtent: 126,
                 ),
                 itemCount: _servers.length,
                 itemBuilder: (_, i) => _serverCard(_servers[i]),
@@ -1820,11 +1937,12 @@ class _EmbyPageState extends State<EmbyPage> {
             ),
           ),
         // 顶栏：返回圆钮 + 服名胶囊左上（左距 16、高 44），
-        // 右侧搜索+收藏心圆形按钮同高对齐。整排在状态栏下方，
-        // 不与时间/电池重叠。无整条底栏，海报从其下透出。
-        // 返回按钮常驻可见，不再只藏在服名菜单里。
+        // 右侧搜索+收藏心圆形按钮同高对齐。紧贴状态栏下方
+        // 4dp，不与时间/电池重叠，也不再空出一大截。无整条
+        // 底栏，海报从其下透出。返回按钮常驻可见，不再只藏
+        // 在服名菜单里。
         Positioned(
-          top: MediaQuery.paddingOf(context).top + 4,
+          top: (widget.embedded ? 0 : MediaQuery.paddingOf(context).top) + 4,
           left: 16,
           right: 16,
           child: Row(children: [
@@ -1947,9 +2065,9 @@ class _EmbyLibraryPageState extends State<_EmbyLibraryPage> {
                   .add(const EdgeInsets.only(bottom: 110)),
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: posterColumns(context),
-                mainAxisSpacing: 14,
+                mainAxisSpacing: 10,
                 crossAxisSpacing: 12,
-                childAspectRatio: 0.52,
+                childAspectRatio: 0.54,
               ),
               itemCount: _items.length + 1,
               itemBuilder: (_, i) {
@@ -2061,9 +2179,9 @@ class _EmbyFavoritesPageState extends State<_EmbyFavoritesPage> {
                       gridDelegate:
                           SliverGridDelegateWithFixedCrossAxisCount(
                         crossAxisCount: posterColumns(context),
-                        mainAxisSpacing: 14,
+                        mainAxisSpacing: 10,
                         crossAxisSpacing: 12,
-                        childAspectRatio: 0.52,
+                        childAspectRatio: 0.54,
                       ),
                       itemCount: _items!.length,
                       itemBuilder: (_, i) {
@@ -2959,17 +3077,22 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           ],
           if ((_detail?.similar ?? const []).isNotEmpty) ...[
             const Padding(
-              padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
+              padding: EdgeInsets.fromLTRB(12, 24, 12, 10),
               child: Text('类似作品',
                   style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
             ),
-            SizedBox(
-              height: 228,
+            LayoutBuilder(builder: (context, constraints) {
+              const side = 12.0, gap = 12.0;
+              final w = constraints.maxWidth;
+              final cols = w >= 900 ? 6 : (w >= 600 ? 4 : 3);
+              final cardW = (w - side * 2 - gap * (cols - 1)) / cols;
+              return SizedBox(
+              height: cardW * 1.5 + 46,
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 20),
+                padding: const EdgeInsets.symmetric(horizontal: side),
                 itemCount: _detail!.similar.length,
-                separatorBuilder: (_, __) => const SizedBox(width: 12),
+                separatorBuilder: (_, __) => const SizedBox(width: gap),
                 itemBuilder: (_, i) {
                   final item = _detail!.similar[i];
                   return GestureDetector(
@@ -2983,7 +3106,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                       ),
                     ),
                     child: SizedBox(
-                      width: 118,
+                      width: cardW,
                       child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -3013,7 +3136,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                   );
                 },
               ),
-            ),
+              );
+            }),
           ],
           ..._linkChips(),
           ..._mediaCards(),

@@ -12,6 +12,7 @@ import '../services/cover_image.dart';
 import '../services/emby_spider.dart';
 import '../services/hls_proxy.dart';
 import '../services/media_probe.dart';
+import '../services/site_cache.dart';
 import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tmdb.dart';
@@ -96,16 +97,27 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _load() async {
+    // 详情缓存先上屏：二次点开同一部直接出选集，
+    // 新鲜期（30 分钟）内不发请求，过期后台刷新覆盖
+    // （集数更新/线路变化自动跟上），失败保留旧详情。
+    final hit = await SiteCache.peekDetail(widget.site, widget.vod.id);
+    if (!mounted) return;
+    if (hit != null) {
+      setState(() {
+        _detail = hit.vod;
+        _loading = false;
+      });
+      _prefetchFirstEpisode();
+      _scrapeTmdb();
+      if (SiteCache.isFresh(hit.at, SiteCache.detailFresh)) return;
+    }
     try {
-      final spider = await spiderForAsync(widget.site);
-      final d = spider != null
-          ? await spider.detail(widget.vod.id)
-          : await TvBox.detail(widget.site, widget.vod.id);
+      final d = await SiteCache.fetchDetail(widget.site, widget.vod.id);
       if (!mounted) return;
       setState(() {
-        _detail = d ?? widget.vod;
+        _detail = d ?? _detail ?? widget.vod;
         _loading = false;
-        if (d == null) _error = '详情加载失败';
+        if (d == null && _detail == null) _error = '详情加载失败';
       });
       _prefetchFirstEpisode();
       _scrapeTmdb();
@@ -113,7 +125,7 @@ class _DetailPageState extends State<DetailPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = '详情加载失败：$e';
+        if (_detail == null) _error = '详情加载失败：$e';
       });
       _scrapeTmdb();
     }
@@ -267,11 +279,22 @@ class _DetailPageState extends State<DetailPage> {
   final _resolveCache =
       <String, ({String url, Map<String, String> headers, DateTime at})>{};
 
+  /// 解析在途去重：预解析还没回来用户就点播放时共用同一
+  /// Future，不再排队重跑一遍插件/py 解析（JS 串行队列里
+  /// 第二遍要等第一遍跑完，等于解析时间翻倍）。
+  final _resolveInFlight =
+      <String, Future<({String url, Map<String, String> headers})?>>{};
+
   void _prefetchFirstEpisode() {
-    final lines = (_detail ?? widget.vod).episodes;
-    if (lines.isEmpty || lines.first.$2.isEmpty) return;
-    final (line, eps) = lines.first;
-    final (epName, rawUrl) = eps.first;
+    final vod = _detail ?? widget.vod;
+    final lines = vod.episodes;
+    if (lines.isEmpty) return;
+    // 预解析「继续播放」将点的那一集（历史/追剧进度），
+    // 不是永远第一集：续播用户点播放不用再等一轮解析。
+    final (li, ei) = _continueTarget(vod);
+    if (li >= lines.length || lines[li].$2.isEmpty) return;
+    final (line, eps) = lines[li];
+    final (epName, rawUrl) = eps[ei.clamp(0, eps.length - 1)];
     _resolve(line, epName, rawUrl, quiet: true).then((r) {
       if (r != null) {
         // 预热清单去广告探测；无广告仍直连，不改变播放路径。
@@ -292,9 +315,39 @@ class _DetailPageState extends State<DetailPage> {
         DateTime.now().difference(hit.at) < const Duration(minutes: 10)) {
       return (url: hit.url, headers: hit.headers);
     }
+    final flying = _resolveInFlight[cacheKey];
+    if (flying != null) {
+      // 共用在途解析；预取是 quiet 不抛，点播 throwError 时
+      // 结果为空要抛给播放页换线，不能静默返回 null 干等。
+      final r = await flying;
+      if (r == null && throwError) {
+        throw Exception('播放页无直链（源可能失效）');
+      }
+      return r;
+    }
+    final future = _resolveInner(line, epName, url,
+        quiet: quiet, throwError: throwError, cacheKey: cacheKey);
+    _resolveInFlight[cacheKey] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_resolveInFlight[cacheKey], future)) {
+        _resolveInFlight.remove(cacheKey);
+      }
+    }
+  }
+
+  Future<({String url, Map<String, String> headers})?> _resolveInner(
+      String line, String epName, String url,
+      {bool quiet = false,
+      bool throwError = false,
+      required String cacheKey}) async {
     var headers = <String, String>{};
     final spider = await spiderForAsync(widget.site);
-    if (spider != null && !_isDirect(url)) {
+    // 本地 .db 源（type=12）直链也要经 spider.play：库里静态
+    // 地址需规范化/http↔https 探测/带 UA 头，绕过会播出
+    // Could not connect（瑟瑟.db 加载出列表但播不了即此）
+    if (spider != null && (!_isDirect(url) || widget.site.type == 12)) {
       try {
         final r = await spider.play(line, url);
         url = r.url;
@@ -381,6 +434,8 @@ class _DetailPageState extends State<DetailPage> {
           break;
         }
       }
+      // 历史/进度到位后预解析续播集（详情先到时预的是第一集）
+      if (mounted && _detail != null) _prefetchFirstEpisode();
     } catch (_) {}
   }
 
@@ -1236,7 +1291,9 @@ class _DetailPageState extends State<DetailPage> {
                         children: [
                           ExpandableTitle(vod.name,
                               style: const TextStyle(
-                                  fontSize: 25, fontWeight: FontWeight.w800)),
+                                  fontSize: 20,
+                                  height: 1.25,
+                                  fontWeight: FontWeight.w700)),
                           const SizedBox(height: 8),
                           Container(
                             padding: const EdgeInsets.symmetric(

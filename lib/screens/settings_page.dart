@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/app_settings.dart';
+import '../services/bottom_bar.dart';
 import '../services/discover_layout.dart';
 import '../services/store.dart';
 import 'backup_page.dart';
@@ -346,6 +347,20 @@ class _SettingsPageState extends State<SettingsPage> {
           const SizedBox(height: 12),
           Card(
             child: ListTile(
+              leading: const Icon(Icons.view_column_outlined),
+              title: const Text('自定义底栏'),
+              subtitle: const Text('底栏五栏的显示、隐藏与排序，改完即时生效'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(
+                    builder: (_) => const BottomBarSettingsPage()),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: ListTile(
               leading: const Icon(Icons.play_circle_outline),
               title: const Text('播放器设置'),
               subtitle: const Text(
@@ -469,6 +484,148 @@ class _SettingsPageState extends State<SettingsPage> {
                       child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.open_in_new),
               onTap: _checking ? null : _checkVersion,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 自定义底栏：拖动排序、开关显示/隐藏，改动即时生效并保存。
+/// 「更多」是设置入口锁定显示；至少保留两栏。
+class BottomBarSettingsPage extends StatefulWidget {
+  const BottomBarSettingsPage({super.key});
+
+  @override
+  State<BottomBarSettingsPage> createState() => _BottomBarSettingsPageState();
+}
+
+class _BottomBarSettingsPageState extends State<BottomBarSettingsPage> {
+  BottomBarConfig _config = BottomBarSettings.notifier.value;
+
+  static const _icons = {
+    'home': Icons.home_rounded,
+    'sources': Icons.grid_view_rounded,
+    'library': Icons.dns_rounded,
+    'search': Icons.search,
+    'more': Icons.more_horiz,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    BottomBarSettings.load().then((c) {
+      if (mounted) setState(() => _config = c);
+    });
+  }
+
+  Future<void> _apply(BottomBarConfig next) async {
+    setState(() => _config = next);
+    await BottomBarSettings.save(next);
+    if (mounted) setState(() => _config = BottomBarSettings.notifier.value);
+  }
+
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('自定义底栏'),
+        actions: [
+          TextButton(
+            onPressed: () async {
+              await BottomBarSettings.reset();
+              if (mounted) {
+                setState(() => _config = BottomBarSettings.notifier.value);
+              }
+              _toast('已恢复默认底栏');
+            },
+            child: const Text('恢复默认'),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Text(
+              '拖动右侧把手排序，开关控制显示/隐藏，改完底栏即时生效。'
+              '「更多」是设置入口，不能隐藏；至少保留两栏。',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          Expanded(
+            child: ReorderableListView.builder(
+              padding: centeredPadding(context, bottom: 32),
+              buildDefaultDragHandles: false,
+              itemCount: _config.order.length,
+              onReorder: (oldIndex, newIndex) {
+                final order = List<String>.of(_config.order);
+                if (newIndex > oldIndex) newIndex--;
+                order.insert(newIndex, order.removeAt(oldIndex));
+                _apply(_config.copyWith(order: order));
+              },
+              itemBuilder: (context, i) {
+                final id = _config.order[i];
+                final visible = _config.isVisible(id);
+                final locked = id == BottomBarConfig.lockedId;
+                return Card(
+                  key: ValueKey(id),
+                  child: ListTile(
+                    leading: Icon(_icons[id],
+                        color: visible
+                            ? null
+                            : Theme.of(context).disabledColor),
+                    title: Text(BottomBarConfig.labels[id] ?? id,
+                        style: visible
+                            ? null
+                            : TextStyle(
+                                color: Theme.of(context).disabledColor)),
+                    subtitle: Text(locked
+                        ? '设置入口，始终显示'
+                        : visible
+                            ? '显示中'
+                            : '已隐藏'),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Switch(
+                          value: visible,
+                          onChanged: locked
+                              ? null
+                              : (v) {
+                                  if (!v && !_config.canHide(id)) {
+                                    _toast('至少保留两栏显示');
+                                    return;
+                                  }
+                                  final hidden =
+                                      Set<String>.of(_config.hidden);
+                                  if (v) {
+                                    hidden.remove(id);
+                                  } else {
+                                    hidden.add(id);
+                                  }
+                                  _apply(_config.copyWith(hidden: hidden));
+                                },
+                        ),
+                        ReorderableDragStartListener(
+                          index: i,
+                          child: const Padding(
+                            padding: EdgeInsets.only(left: 4),
+                            child: Icon(Icons.drag_handle),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
           ),
         ],

@@ -12,13 +12,13 @@ import '../services/local_files.dart';
 import 'package:file_picker/file_picker.dart' show FileType;
 import 'package:path_provider/path_provider.dart';
 import '../services/poster_badge.dart';
-import '../services/source_router.dart';
-import '../services/spider.dart';
+import '../services/site_cache.dart';
 import '../services/store.dart';
-import '../services/tvbox.dart';
 import 'detail_page.dart';
 import 'html_page.dart';
 import 'source_config_page.dart';
+import '../services/source_config.dart';
+import '../widgets/responsive.dart';
 
 /// 站点页：分类 chips + 影片网格 + 搜索（type=1 CMS）。
 class SitePage extends StatefulWidget {
@@ -40,39 +40,36 @@ class _SitePageState extends State<SitePage> {
   bool _loading = true;
   bool _loadingMore = false;
   String? _error;
-  Spider? _spider;
 
-  // 站点首页/分类第一页内存缓存（5 分钟）：返回站点页、切回
-  // 「最新」、点已预取分类都秒显，不再每步等一轮网络。
-  // 只缓存 CMS 直连结果；JS/py spider 有自己的引擎缓存与
-  // 并发约束，不在这里叠加。
-  static final _homeCache =
-      <String, ({List<Category> cats, List<Vod> vods, DateTime at})>{};
-  static final _catCache =
-      <String, ({List<Vod> vods, DateTime at})>{};
-  static const _cacheTtl = Duration(minutes: 5);
+  /// 加载满 7 秒还没出来：骨架上方提示继续等待（总上限
+  /// 20 秒，超时出重试），不让用户干瞪骨架猜死没死。
+  bool _slowHint = false;
 
-  static String _siteKey(Site s) => '${s.key}|${s.api}';
+  void _onSlow() {
+    if (mounted && _loading && !_slowHint) {
+      setState(() => _slowHint = true);
+    }
+  }
+
 
   /// 预取站点首页（进入订阅时调用）：用户还在站点列表里选，
-  /// 第一个站首页已在后台拉好，点进去直接显示。CMS 与 HG/
-  /// iDuanju 插件站（type 5/7，插件自带首页缓存+在途去重，
-  /// 预取与点进共用同一请求）都预取；其余 spider 不预取。
+  /// 首页已在后台拉好进 SiteCache，点进去直接显示。
   static void prefetchHome(Site site) {
-    // JS 插件站（HG/iDuanju）不预取：进订阅只是看站点列表，
-    // 后台执行第一个插件（如 hope160 的 17RIP）会建 JSCore
-    // runtime 跑插件代码，原生层崩溃/看门狗杀进程表现为
-    // 「点订阅闪退」，且用户还没点那个站。点站时再正常加载。
-    if (site.type == 5 || site.type == 7) return;
-    if (site.type != 0 && site.type != 1 && site.type != 4) return;
-    final key = _siteKey(site);
-    final hit = _homeCache[key];
-    if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
+    // JS/py 插件站（type 3/5/6/7/8）不预取：进订阅只是看
+    // 站点列表，后台执行插件会建 JSCore runtime 跑插件代码，
+    // 原生层崩溃/看门狗杀进程表现为「点订阅闪退」，且用户
+    // 还没点那个站。CMS 与便宜的直连类（AList/RSS/SQLite/
+    // 平台直连）预取，点进去直接显示；Emby 要登录不预取。
+    if (!const [0, 1, 4, 10, 11, 12, 14, 15, 16].contains(site.type)) {
       return;
     }
-    TvBox.home(site).then((r) {
-      _homeCache[key] = (cats: r.$1, vods: r.$2, at: DateTime.now());
-    }).catchError((_) {});
+    unawaited(() async {
+      final hit = await SiteCache.peekHome(site);
+      if (hit != null && SiteCache.isFresh(hit.at, SiteCache.homeFresh)) {
+        return;
+      }
+      await SiteCache.fetchHome(site);
+    }().catchError((_) {}));
   }
 
   @override
@@ -82,10 +79,76 @@ class _SitePageState extends State<SitePage> {
     // build 直接转 HtmlPage（首页选源/深链等入口统一兜底，
     // 以前这类入口把 HTML 当 CMS 拉，点开报错/没反应）。
     if (widget.site.type != 13) _loadHome();
+    _loadLoginState();
   }
 
-  bool get _isCms =>
-      widget.site.type == 0 || widget.site.type == 1 || widget.site.type == 4;
+  /// 平台直连源（哔哩 14 / 抖音 15 / 红果 16）登录态：
+  /// 是否已填 Cookie。入口必须明显——顶栏带字「登录」按钮
+  /// + 页顶横幅，旧版只有一个调音台图标，用户找不到。
+  bool _hasCookie = false;
+  bool get _isPlatform => const [14, 15, 16].contains(widget.site.type);
+
+  Future<void> _loadLoginState() async {
+    if (!_isPlatform) return;
+    final cfg = await SourceConfigs.load(widget.site.api);
+    if (mounted) {
+      setState(() => _hasCookie = cfg.cookie.trim().isNotEmpty);
+    }
+  }
+
+  Future<void> _openConfig() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SourceConfigPage(
+          title: widget.site.name,
+          configKey: widget.site.api,
+          isServer: widget.site.type == 9,
+          needs: SourceConfigNeeds.forSite(widget.site.type,
+              ext: widget.site.ext),
+        ),
+      ),
+    );
+    _loadLoginState();
+  }
+
+  Widget _platformBanner() {
+    final (text, btn) = switch (widget.site.type) {
+      14 => _hasCookie
+          ? ('已填登录 Cookie，播放请求 1080P', '修改')
+          : ('免登录可看（最高 720P），登录后可请求 1080P', '登录'),
+      15 => _hasCookie
+          ? ('已填登录 Cookie，可搜索/播放', '修改')
+          : ('热搜免登录；搜索/播放需登录 Cookie', '登录'),
+      _ => ('需红果 App 设备签名，填 Cookie 也解决不了', '看说明'),
+    };
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 10, 12, 2),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: [
+          Icon(_hasCookie ? Icons.check_circle : Icons.login,
+              size: 20, color: cs.primary),
+          const SizedBox(width: 10),
+          Expanded(child: Text(text, style: const TextStyle(fontSize: 13))),
+          const SizedBox(width: 8),
+          FilledButton(
+            onPressed: _openConfig,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+            ),
+            child: Text(btn),
+          ),
+        ],
+      ),
+    );
+  }
 
   void _prefetchCovers(List<Vod> vods) {
     CoverImage.prefetchAll([
@@ -94,14 +157,14 @@ class _SitePageState extends State<SitePage> {
     ]);
   }
 
+  /// 全部源类型共用 SiteCache：内存/磁盘缓存先上屏秒开，
+  /// 新鲜期内不发请求，过期后台刷新覆盖（失败保留旧内容），
+  /// 无缓存才骨架等网络。force=手动刷新，绕过缓存直拉。
   Future<void> _loadHome({bool force = false}) async {
-    // CMS 先查缓存再建 spider：旧实现先 await spiderForAsync
-    // （本地文件还要读盘自愈）才看缓存，秒显被串行挡住。
-    if (_isCms && !force) {
-      final hit = _homeCache[_siteKey(widget.site)];
+    if (!force) {
+      final hit = await SiteCache.peekHome(widget.site);
+      if (!mounted) return;
       if (hit != null) {
-        final fresh =
-            DateTime.now().difference(hit.at) < _cacheTtl;
         setState(() {
           _cats = hit.cats;
           _vods = hit.vods;
@@ -112,125 +175,139 @@ class _SitePageState extends State<SitePage> {
         });
         _prefetchCategories(hit.cats);
         _prefetchCovers(hit.vods);
-        if (fresh) return;
-        // 过期缓存先上屏，后台刷新（stale-while-revalidate），
-        // 不再整页骨架等网络。
+        if (SiteCache.isFresh(hit.at, SiteCache.homeFresh)) return;
         unawaited(_refreshHome());
         return;
       }
     }
-    if (!_isCms) _spider ??= await spiderForAsync(widget.site);
     setState(() {
       _loading = true;
       _error = null;
+      _slowHint = false;
     });
     await _refreshHome();
   }
 
   Future<void> _refreshHome() async {
     try {
-      final (cats, vods) = _spider != null
-          ? await _spider!.home()
-          : await TvBox.home(widget.site, onPartial: (c, v) {
-              // 分类/列表谁先到谁先上屏，不等两路都齐。
-              if (!mounted) return;
-              setState(() {
-                if (c != null) _cats = c;
-                if (v != null) _vods = v;
-                _currentCat = null;
-                _page = 1;
-                _loading = false;
-                _error = null;
-              });
-            });
-      if (_spider == null) {
-        _homeCache[_siteKey(widget.site)] =
-            (cats: cats, vods: vods, at: DateTime.now());
-      }
+      final (cats, vods) = await SiteCache.fetchHome(widget.site,
+          onSlow: _onSlow, onPartial: (c, v) {
+        // CMS 分类/列表谁先到谁先上屏，不等两路都齐。
+        if (!mounted || _vods.isNotEmpty) return;
+        setState(() {
+          if (c != null) _cats = c;
+          if (v != null) _vods = v;
+          _currentCat = null;
+          _page = 1;
+          _loading = false;
+          _error = null;
+        });
+      });
       if (!mounted) return;
+      // 后台刷新回来时用户已切到分类/搜索，不抢当前列表，
+      // 只更新分类 chips；缓存已回写，切回「最新」即新版。
       setState(() {
         _cats = cats;
-        _vods = vods;
-        _currentCat = null;
-        _page = 1;
+        if (_currentCat == null) {
+          _vods = vods;
+          _page = 1;
+        }
         _loading = false;
+        _slowHint = false;
         _error = null;
       });
       _prefetchCategories(cats);
       _prefetchCovers(vods);
     } catch (e) {
       if (!mounted) return;
-      // 已有缓存内容时刷新失败不整页报错，保留旧内容。
-      if (_vods.isEmpty && _cats.isEmpty) {
-        setState(() {
-          _loading = false;
-          _error = '$e';
-        });
-      } else {
-        setState(() => _loading = false);
-      }
+      // 已有列表时刷新失败不整页报错，保留旧内容；只有
+      // 分类 chips、列表为空也算失败，要给重试，不能只剩
+      // 「暂无内容」让用户猜。
+      setState(() {
+        _loading = false;
+        _slowHint = false;
+        if (_vods.isEmpty) _error = '$e'.replaceFirst(RegExp(r'^Exception:\s*'), '');
+      });
     }
   }
 
-  /// 首页出来后并发预取前 3 个分类第一页（仅 CMS），
-  /// 点分类 chip 秒显；失败静默，点时正常拉。
+  /// 首页出来后预取前 3 个分类第一页，点 chip 秒显；
+  /// 插件类（3/5/6/7/8）不预取，避免后台执行插件代码，
+  /// 点分类时再正常拉（其分类结果同样进 SiteCache）。
   void _prefetchCategories(List<Category> cats) {
-    if (_spider != null) return;
+    if (const [3, 5, 6, 7, 8].contains(widget.site.type)) return;
     for (final cat in cats.take(3)) {
-      final key = '${_siteKey(widget.site)}|${cat.id}';
-      final hit = _catCache[key];
-      if (hit != null && DateTime.now().difference(hit.at) < _cacheTtl) {
-        continue;
-      }
-      TvBox.category(widget.site, cat.id, 1).then((vods) {
-        _catCache[key] = (vods: vods, at: DateTime.now());
-      }).catchError((_) {});
+      unawaited(() async {
+        final hit = await SiteCache.peekCategory(widget.site, cat.id);
+        if (hit != null &&
+            SiteCache.isFresh(hit.at, SiteCache.homeFresh)) {
+          return;
+        }
+        await SiteCache.fetchCategory(widget.site, cat.id, 1);
+      }().catchError((_) {}));
     }
   }
 
   Future<void> _loadCategory(Category cat) async {
-    if (_spider == null) {
-      final hit = _catCache['${_siteKey(widget.site)}|${cat.id}'];
-      if (hit != null) {
-        setState(() {
-          _currentCat = cat.id;
-          _page = 1;
-          _vods = hit.vods;
-          _loading = false;
-          _error = null;
-        });
-        _prefetchCovers(hit.vods);
-        if (DateTime.now().difference(hit.at) < _cacheTtl) return;
-        // 过期先显旧列表，下方继续后台拉新覆盖。
-      }
-    }
-    if (_vods.isEmpty || _currentCat != cat.id) {
+    final hit = await SiteCache.peekCategory(widget.site, cat.id);
+    if (!mounted) return;
+    if (hit != null) {
+      setState(() {
+        _currentCat = cat.id;
+        _page = 1;
+        _vods = hit.vods;
+        _loading = false;
+        _error = null;
+      });
+      _prefetchCovers(hit.vods);
+      if (SiteCache.isFresh(hit.at, SiteCache.homeFresh)) return;
+      // 过期先显旧列表，下方后台拉新覆盖。
+    } else {
       setState(() {
         _loading = true;
         _error = null;
+        _slowHint = false;
         _currentCat = cat.id;
         _page = 1;
+        // 无缓存切分类先清旧列表：失败时不能把上一分类的
+        // 列表顶在新分类名下装成功。
+        _vods = [];
       });
     }
     try {
-      final vods = _spider != null ? await _spider!.category(cat.id, 1) : await TvBox.category(widget.site, cat.id, 1);
+      final vods = await SiteCache.fetchCategory(widget.site, cat.id, 1,
+          onSlow: _onSlow);
       _prefetchCovers(vods);
-      if (_spider == null) {
-        _catCache['${_siteKey(widget.site)}|${cat.id}'] =
-            (vods: vods, at: DateTime.now());
-      }
-      if (!mounted) return;
+      if (!mounted || _currentCat != cat.id) return;
       setState(() {
         _vods = vods;
         _loading = false;
+        _slowHint = false;
+        _error = null;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || _currentCat != cat.id) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _slowHint = false;
+        // 有过期缓存旧列表时不整页报错；无列表给错误+重试。
+        if (_vods.isEmpty) _error = '$e'.replaceFirst(RegExp(r'^Exception:\s*'), '');
       });
     }
+  }
+
+  /// 错误页重试：当前在某分类就重拉该分类，否则重拉首页。
+  void _retry() {
+    final catId = _currentCat;
+    if (catId != null) {
+      for (final c in _cats) {
+        if (c.id == catId) {
+          _loadCategory(c);
+          return;
+        }
+      }
+    }
+    _loadHome(force: true);
   }
 
   Future<void> _loadMore() async {
@@ -239,7 +316,13 @@ class _SitePageState extends State<SitePage> {
     _loadingMore = true;
     final next = _page + 1;
     try {
-      final vods = _spider != null ? await _spider!.category(_currentCat!, next) : await TvBox.category(widget.site, _currentCat!, next);
+      // 翻页结果进内存缓存：退回上一页再滚回来不重拉。
+      final hit =
+          await SiteCache.peekCategory(widget.site, _currentCat!, page: next);
+      final vods = (hit != null &&
+              SiteCache.isFresh(hit.at, SiteCache.homeFresh))
+          ? hit.vods
+          : await SiteCache.fetchCategory(widget.site, _currentCat!, next);
       if (!mounted || vods.isEmpty) return;
       setState(() {
         _page = next;
@@ -273,7 +356,7 @@ class _SitePageState extends State<SitePage> {
       await LocalFiles.saveEmbedded(
           rel, utf8.decode(bytes, allowMalformed: true));
       if (!mounted) return;
-      _spider = null;
+      await SiteCache.invalidateSite(widget.site);
       await _loadHome(force: true);
     } catch (e) {
       if (!mounted) return;
@@ -358,10 +441,11 @@ class _SitePageState extends State<SitePage> {
     setState(() {
       _loading = true;
       _error = null;
+      _slowHint = false;
       _currentCat = null;
     });
     try {
-      final vods = _spider != null ? await _spider!.search(keyword.trim()) : await TvBox.search(widget.site, keyword.trim());
+      final vods = await SiteCache.search(widget.site, keyword.trim());
       if (!mounted) return;
       setState(() {
         _vods = vods;
@@ -371,10 +455,21 @@ class _SitePageState extends State<SitePage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = '$e';
+        _error = '$e'.replaceFirst(RegExp(r'^Exception:\s*'), '');
       });
     }
   }
+
+  /// 影片网格：手机两列（封面更大、标题能露两行看清大概），
+  /// 宽屏保持多列。骨架屏与真实网格共用同一 delegate 不跳版。
+  SliverGridDelegate _gridDelegate() =>
+      SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: isWide(context) ? posterColumns(context) : 2,
+        // 封面约 2:3 + 标题两行 + 备注一行预留，行高据此定。
+        childAspectRatio: 0.53,
+        crossAxisSpacing: 10,
+        mainAxisSpacing: 14,
+      );
 
   /// 加载骨架屏：与真实网格同布局占位，内容到达不跳版，
   /// 体感比转圈快（用户能预判版式、封面逐个填充）。
@@ -383,13 +478,8 @@ class _SitePageState extends State<SitePage> {
     return GridView.builder(
       padding: const EdgeInsets.all(12),
       physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 140,
-        childAspectRatio: 0.58,
-        crossAxisSpacing: 10,
-        mainAxisSpacing: 10,
-      ),
-      itemCount: 12,
+      gridDelegate: _gridDelegate(),
+      itemCount: 8,
       itemBuilder: (_, __) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -403,9 +493,11 @@ class _SitePageState extends State<SitePage> {
             ),
           ),
           const SizedBox(height: 6),
-          Container(height: 12, width: 72, color: base),
-          const SizedBox(height: 4),
-          Container(height: 10, width: 48, color: base),
+          Container(height: 12, width: 120, color: base),
+          const SizedBox(height: 5),
+          Container(height: 12, width: 84, color: base),
+          const SizedBox(height: 5),
+          Container(height: 10, width: 56, color: base),
         ],
       ),
     );
@@ -420,20 +512,24 @@ class _SitePageState extends State<SitePage> {
       appBar: AppBar(
         title: Text(widget.site.name),
         actions: [
-          IconButton(
-            tooltip: '源配置',
-            onPressed: () => Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => SourceConfigPage(
-                  title: widget.site.name,
-                  configKey: widget.site.api,
-                  isServer: widget.site.type == 9,
-                ),
-              ),
+          if (_isPlatform)
+            TextButton.icon(
+              onPressed: _openConfig,
+              icon: Icon(
+                  widget.site.type == 16
+                      ? Icons.info_outline
+                      : (_hasCookie ? Icons.check_circle : Icons.login),
+                  size: 20),
+              label: Text(widget.site.type == 16
+                  ? '说明'
+                  : (_hasCookie ? '已登录' : '登录')),
+            )
+          else
+            IconButton(
+              tooltip: '源配置',
+              onPressed: _openConfig,
+              icon: const Icon(Icons.tune),
             ),
-            icon: const Icon(Icons.tune),
-          ),
           IconButton(onPressed: _search, icon: const Icon(Icons.search)),
           IconButton(
               onPressed: () => _loadHome(force: true),
@@ -442,6 +538,7 @@ class _SitePageState extends State<SitePage> {
       ),
       body: Column(
         children: [
+          if (_isPlatform) _platformBanner(),
           if (_cats.isNotEmpty)
             SizedBox(
               height: 48,
@@ -471,7 +568,28 @@ class _SitePageState extends State<SitePage> {
             ),
           Expanded(
             child: _loading
-                ? _skeletonGrid()
+                ? Column(
+                    children: [
+                      if (_slowHint)
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(16, 10, 16, 0),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2),
+                              ),
+                              SizedBox(width: 8),
+                              Text('源站响应较慢，继续等待加载…（最多 20 秒）'),
+                            ],
+                          ),
+                        ),
+                      Expanded(child: _skeletonGrid()),
+                    ],
+                  )
                 : _error != null
                     ? Center(
                         child: Padding(
@@ -480,6 +598,12 @@ class _SitePageState extends State<SitePage> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Text(_error!, textAlign: TextAlign.center),
+                              const SizedBox(height: 16),
+                              FilledButton.icon(
+                                onPressed: _retry,
+                                icon: const Icon(Icons.refresh),
+                                label: const Text('重试'),
+                              ),
                               if (_error!.contains('已不存在') ||
                                   _error!.contains('重新导入')) ...[
                                 const SizedBox(height: 16),
@@ -505,13 +629,7 @@ class _SitePageState extends State<SitePage> {
                             },
                             child: GridView.builder(
                               padding: const EdgeInsets.all(12),
-                              gridDelegate:
-                                  const SliverGridDelegateWithMaxCrossAxisExtent(
-                                maxCrossAxisExtent: 140,
-                                childAspectRatio: 0.58,
-                                crossAxisSpacing: 10,
-                                mainAxisSpacing: 10,
-                              ),
+                              gridDelegate: _gridDelegate(),
                               itemCount: _vods.length,
                               itemBuilder: (ctx, i) {
                                 final vod = _vods[i];
@@ -582,16 +700,34 @@ class _SitePageState extends State<SitePage> {
                                           ],
                                         ),
                                       ),
-                                      const SizedBox(height: 4),
-                                      Text(vod.name,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis),
-                                      Text(vod.remarks,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodySmall),
+                                      const SizedBox(height: 5),
+                                      // 标题两行小字号：两列宽约 178dp，
+                                      // 一行约 13 字、两行约 26 字，
+                                      // 足够看出视频大概；预留两行高，
+                                      // 同行封面等高不歪。
+                                      SizedBox(
+                                        height: 34,
+                                        child: Text(vod.name,
+                                            maxLines: 2,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                                fontSize: 13,
+                                                height: 1.3,
+                                                fontWeight: FontWeight.w500)),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      SizedBox(
+                                        height: 15,
+                                        child: Text(vod.remarks,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                                fontSize: 11,
+                                                height: 1.3,
+                                                color: Theme.of(context)
+                                                    .colorScheme
+                                                    .onSurfaceVariant)),
+                                      ),
                                     ],
                                   ),
                                 );

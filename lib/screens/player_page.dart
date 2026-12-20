@@ -148,6 +148,8 @@ class _PlayerPageState extends State<PlayerPage>
   double _dragStartX = 0;
   Duration _dragStartPos = Duration.zero;
   bool _draggingSeek = false;
+  bool _edgeBackDrag = false; // 左边缘右滑返回（不触发横滑 seek）
+  double _edgeBackDx = 0;
   bool _longPressSpeed = false;
   PlayerControls _controls = PlayerControls();
   bool _locked = false; // 锁定：隐藏控制栏，只留解锁按钮
@@ -250,8 +252,12 @@ class _PlayerPageState extends State<PlayerPage>
   Timer? _clockTimer;
   DateTime _now = DateTime.now();
   int? _batteryLevel;
-  double _netBps = 0; // 显示网速（字节/秒），常驻显示、平滑衰减
+  double _netBps = 0; // 内部采样网速（字节/秒），500ms 平滑衰减
   bool _netMeasured = false; // true=代理实测，false=缓冲估算
+  // 显示快照：每 1 秒更新一次（比采样慢一倍），数字不跳太快；
+  // 其他重绘（进度/控制栏）也只读快照，不会绕过这个节奏。
+  double _netBpsShown = 0;
+  bool _netMeasuredShown = false;
   int _lastNetBytes = 0; // 上次采样时代理累计字节（增量算速）
   DateTime? _lastNetTickAt;
   DateTime? _lastMeasuredAt; // 最近一次实测到下载字节的时刻
@@ -305,7 +311,8 @@ class _PlayerPageState extends State<PlayerPage>
     _epIdx = widget.episodeIndex;
     if (widget.resolveOnOpen) _gestureHint = '正在解析播放地址…';
     // 网速/时钟采样从进页就开始（不等起播完成）：500ms 一采，
-    // 控制栏显隐都不停，左上角网速常驻持续更新。
+    // 控制栏显隐都不停，左上角网速常驻；显示快照每两拍
+    // （1 秒）才更新，放慢一倍，采样/平滑节奏不变。
     _lastNetBytes = HlsProxy.netBytesTotal;
     _lastNetTickAt = DateTime.now();
     _clockTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
@@ -313,7 +320,12 @@ class _PlayerPageState extends State<PlayerPage>
       final prevClock = _clockLabel;
       _now = DateTime.now();
       _sampleNetSpeed();
-      if (++_clockTicks % 60 == 0) unawaited(_refreshBattery());
+      ++_clockTicks;
+      if (_clockTicks % 2 == 1) {
+        _netBpsShown = _netBps;
+        _netMeasuredShown = _netMeasured;
+      }
+      if (_clockTicks % 60 == 0) unawaited(_refreshBattery());
       // 采样不停；仅显示有变化（或控制栏/OSD 播放时间需刷新）时重绘
       if (mounted &&
           (_showControls ||
@@ -435,16 +447,22 @@ class _PlayerPageState extends State<PlayerPage>
     if (delta > 0) {
       _netMeasured = true;
       _lastMeasuredAt = now;
-      final inst = delta / dt;
-      _netBps = _netBps <= 0 ? inst : _netBps * 0.45 + inst * 0.55;
+      // 近 3 秒滑动窗口速率（代理侧采样）比 500ms 瞬时增量稳得多：
+      // HLS 分片突发下载，瞬时值会在 0 与峰值间跳。窗口值再轻 EMA。
+      final window = HlsProxy.bytesPerSecond();
+      final inst = window > 0 ? window : delta / dt;
+      _netBps = _netBps <= 0 ? inst : _netBps * 0.65 + inst * 0.35;
       return;
     }
     final measuredAt = _lastMeasuredAt;
     if (measuredAt != null &&
         now.difference(measuredAt) < const Duration(seconds: 15)) {
-      // 实测流只是暂时没下（缓冲已够）：衰减显示，不消失
+      // 实测流只是暂时没下（缓冲已够）：2 秒内保持读数（分片间隔），
+      // 之后缓慢衰减，不消失、不跳水
       _netMeasured = true;
-      _netBps *= 0.72;
+      if (now.difference(measuredAt) > const Duration(seconds: 2)) {
+        _netBps *= 0.85;
+      }
       if (_netBps < 512) _netBps = 0;
       return;
     }
@@ -459,11 +477,11 @@ class _PlayerPageState extends State<PlayerPage>
           (bufferedEnd - prevBufferedEnd).inMilliseconds / 1000.0;
       if (bdt > 0.2) {
         final inst = grownSec / bdt * kbps * 1000 / 8;
-        _netBps = _netBps <= 0 ? inst : _netBps * 0.45 + inst * 0.55;
+        _netBps = _netBps <= 0 ? inst : _netBps * 0.65 + inst * 0.35;
         return;
       }
     }
-    _netBps *= 0.72;
+    _netBps *= 0.85;
     if (_netBps < 512) _netBps = 0;
   }
 
@@ -474,8 +492,8 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   String get _netSpeedLabel {
-    if (_netBps <= 0) return '0 KB/s'; // 常驻显示，不闪 --
-    final kb = _netBps / 1024;
+    if (_netBpsShown <= 0) return '0 KB/s'; // 常驻显示，不闪 --
+    final kb = _netBpsShown / 1024;
     if (kb >= 1024) return '${(kb / 1024).toStringAsFixed(1)} MB/s';
     return '${kb.round()} KB/s';
   }
@@ -589,6 +607,7 @@ class _PlayerPageState extends State<PlayerPage>
       bool resume = false,
       bool applySkipIntro = false,
       bool bypassProxy = false,
+      bool schemeTried = false,
       int autoRetry = 0}) async {
     _openDepth++;
     try {
@@ -597,6 +616,7 @@ class _PlayerPageState extends State<PlayerPage>
           resume: resume,
           applySkipIntro: applySkipIntro,
           bypassProxy: bypassProxy,
+          schemeTried: schemeTried,
           autoRetry: autoRetry);
     } finally {
       _openDepth--;
@@ -608,6 +628,7 @@ class _PlayerPageState extends State<PlayerPage>
       bool resume = false,
       bool applySkipIntro = false,
       bool bypassProxy = false,
+      bool schemeTried = false,
       int autoRetry = 0}) async {
     if (_castDevice != null && seekTo == null) {
       // 投屏中切集/切线路：新地址直接推电视，本地不播
@@ -658,25 +679,20 @@ class _PlayerPageState extends State<PlayerPage>
         isRemux = true;
         if (mounted) _clearHint();
       } else if (isEmbyStream) {
-        // 先探测再 initialize：m3u8 探测会预热转码，失败立刻拿
-        // 可读原因走 fallback 自动切换，不等 AVPlayer 超时干等。
+        // Emby 直连服务器，不探测、不走计量代理：探测拉一遍
+        // master+variant、代理再拉一遍、AVPlayer 拉第三遍，
+        // 同 PlaySessionId 反复请求 master 会让服务器反复
+        // 重启转码冷启动，分片永远出不来，表面就是一直
+        // 「正在连接服务器」；直放 Range 探测后取消 body
+        // 同样可能把云盘/strm 会话掐掉。官方客户端就是
+        // 单链路直连，失败由 initialize 报错切下一候选。
+        // 网速改走缓冲估算（_sampleNetSpeed 兜底），不为
+        // 计量牺牲起播。
         if (mounted) {
           _hint('正在连接服务器（候选 $_candidateIndex/$_candidateTotal'
               ' · ${_candidateKind(url)}）…');
         }
-        final probeReason = await EmbySpider.probePlayUrl(url, headers);
-        if (probeReason != null && probeReason.isNotEmpty) {
-          throw Exception(probeReason);
-        }
-        // Emby 流纳入计量代理：转码 HLS 清单/分片透传计量，
-        // 直放走 /media 计量，左上角网速有实测（此前直连
-        // 源站代理无字节、估算又无码率，恒 -- KB/s）。
-        // 代理初始化失败由下方 catch bypass 直连重试。
-        if (!bypassProxy) {
-          playUrl = HlsProxy.isHls(url)
-              ? await HlsProxy.wrapMeteredHls(url, headers)
-              : await HlsProxy.wrapMetered(url, headers);
-        }
+        playUrl = url;
       }
       if (!bypassProxy && !isEmbyStream && !embyRemux) { // file:// 的 mkv/ts 也走重封装（RemuxProxy 支持本地文件）
         if (RemuxProxy.needsRemux(url, _displayTitle)) {
@@ -720,9 +736,14 @@ class _PlayerPageState extends State<PlayerPage>
       final c = controller;
       // 还有备用候选只等 10 秒就切下一条；最后一条给 20 秒
       // （云盘转码冷启动慢），不再备用一律等满 30 秒。
-      final initTimeout = _fallbacks.isNotEmpty
-          ? const Duration(seconds: 10)
-          : const Duration(seconds: 20);
+      // Emby 例外：转码冷启动（云盘拉取+ffmpeg 起转）常超
+      // 10 秒，10 秒切候选等于每条都死在冷启动半路、永远
+      // 播不了；转码给 25 秒、直放给 15 秒等它真起来。
+      final initTimeout = isEmbyStream
+          ? Duration(seconds: url.contains('master.m3u8') ? 25 : 15)
+          : _fallbacks.isNotEmpty
+              ? const Duration(seconds: 10)
+              : const Duration(seconds: 20);
       await c.initialize().timeout(initTimeout,
           onTimeout: () =>
               throw Exception('播放器初始化超时（${initTimeout.inSeconds} 秒），检查网络或换线路重试'));
@@ -852,14 +873,7 @@ class _PlayerPageState extends State<PlayerPage>
           if (mounted) setState(() => _resumeHintSec = null);
         });
       }
-      // 开始播放提示标题（界面偏好开关）
-      if (seekTo == null && _controls.promptTitle) {
-        final titleHint = _displayTitle;
-        _hint(titleHint);
-        Future.delayed(const Duration(milliseconds: 2500), () {
-          if (mounted && _gestureHint == titleHint) _clearHint();
-        });
-      }
+      // 打开视频不在画面中间提示标题（顶栏已有标题）。
       _save();
       if (isEmbyStream) {
         // 向服务器报 Playing：部分服（并发/转码限额）不报会话
@@ -905,11 +919,11 @@ class _PlayerPageState extends State<PlayerPage>
       // 超时类每次已等 12–25 秒，只重试 1 次防干等太久；
       // 格式/编码/403/404 等重试无用，不在这里浪费时间。
       final retryLimit = _isTimeoutError('$e') ? 1 : 2;
-      // Emby 候选链还有备用时，超时不在原地再等一轮，
-      // 直接切下一候选（直放↔转码），总等待减半。
-      final skipRetryForCandidate = _isEmbyStream(url) &&
-          _fallbacks.isNotEmpty &&
-          _isTimeoutError('$e');
+      // Emby 超时不在原地再等一轮：有备用直接切下一候选
+      // （直放↔转码）；最后一条超时重试也只是再等一个
+      // 冷启动周期，直接报错给诊断，不拖成一直连接中。
+      final skipRetryForCandidate =
+          _isEmbyStream(url) && _isTimeoutError('$e');
       if (mounted &&
           !skipRetryForCandidate &&
           autoRetry < retryLimit &&
@@ -923,6 +937,7 @@ class _PlayerPageState extends State<PlayerPage>
             resume: resume,
             applySkipIntro: applySkipIntro,
             bypassProxy: bypassProxy,
+            schemeTried: schemeTried,
             autoRetry: autoRetry + 1);
         return;
       }
@@ -939,6 +954,31 @@ class _PlayerPageState extends State<PlayerPage>
             resume: resume,
             applySkipIntro: applySkipIntro,
             bypassProxy: true,
+            schemeTried: schemeTried,
+            autoRetry: autoRetry);
+        return;
+      }
+      // http↔https 互备：静态库/老源地址常写 http 但源站只开
+      // https（或反之），AVPlayer 报 Could not connect to the
+      // server。同地址重试满后换另一 scheme 试一次（不叠加
+      // 新一轮自动重试，autoRetry 计数带过去）。Emby 候选链
+      // 有自己的备用，不在这里换。
+      if (!schemeTried &&
+          !isRemux &&
+          !_isEmbyStream(url) &&
+          _fallbacks.isEmpty &&
+          (url.startsWith('http://') || url.startsWith('https://')) &&
+          _isTransientNetworkError('$e') &&
+          mounted) {
+        final alt = url.startsWith('http://')
+            ? 'https://${url.substring(7)}'
+            : 'http://${url.substring(8)}';
+        _hint('原地址连不上，正在换${alt.startsWith('https') ? ' https' : ' http'} 重试…');
+        await _open(alt, headers,
+            seekTo: seekTo,
+            resume: resume,
+            applySkipIntro: applySkipIntro,
+            schemeTried: true,
             autoRetry: autoRetry);
         return;
       }
@@ -1076,6 +1116,7 @@ class _PlayerPageState extends State<PlayerPage>
       'connection closed',
       'broken pipe',
       'cannot connect',
+      'could not connect',
       'connection refused',
       'network is unreachable',
       'not connected to the internet',
@@ -1129,6 +1170,7 @@ class _PlayerPageState extends State<PlayerPage>
         lower.contains('-1003')) {
       mapped = '域名解析失败（检查网络/DNS 或代理规则是否放行源站）';
     } else if (lower.contains('cannot connect') ||
+        lower.contains('could not connect') ||
         lower.contains('connection refused') ||
         lower.contains('network is unreachable') ||
         lower.contains('-1004')) {
@@ -2124,6 +2166,7 @@ class _PlayerPageState extends State<PlayerPage>
       if (!mounted) return;
       if (_error == null) {
         setState(() => _switching = false);
+        _prefetchNextEpisode(li, ei);
         if (oi > 0) {
           _hint('已切换到线路「$line」');
           Future.delayed(const Duration(seconds: 2), () {
@@ -2170,6 +2213,27 @@ class _PlayerPageState extends State<PlayerPage>
       _error = summary;
     });
     _clearHint();
+  }
+
+  /// 播放中后台预解析下一集+预热清单：自动连播/手动下一集
+  /// 时解析已完成，只剩播放器初始化。延迟 4 秒等当前集起播
+  /// 稳定再跑，不抢首播带宽/JS 队列；失败静默（真切集时
+  /// 走原路径重试）。Emby 候选链不预（会起转码会话）。
+  void _prefetchNextEpisode(int lineIdx, int epIdx) {
+    if (widget.resolver == null || widget.fallbackResolver != null) return;
+    if (lineIdx >= widget.lines.length) return;
+    final (line, eps) = widget.lines[lineIdx];
+    if (epIdx + 1 >= eps.length) return;
+    final (epName, rawUrl) = eps[epIdx + 1];
+    Future<void>.delayed(const Duration(seconds: 4), () async {
+      if (!mounted || _switching) return;
+      try {
+        final r = await widget.resolver!(line, epName, rawUrl);
+        if (r != null && mounted) {
+          unawaited(HlsProxy.prepare(r.url, r.headers));
+        }
+      } catch (_) {}
+    });
   }
 
   /// 切线路：同集序号（超出新线路集数则取最后一集）。
@@ -3629,6 +3693,12 @@ class _PlayerPageState extends State<PlayerPage>
             });
           },
           onHorizontalDragStart: (d) {
+            // 左边缘（24dp 内）起手右滑 = 返回，与横滑 seek 互斥；
+            // 锁定状态不返回，防误触退出。
+            _edgeBackDrag =
+                !_locked && _pointers.length <= 1 && d.localPosition.dx <= 24;
+            _edgeBackDx = 0;
+            if (_edgeBackDrag) return;
             if (!_controls.horizontalSeek) return;
             if (_locked || _pointers.length > 1) return;
             if (_controls.hapticSlideSeek) {
@@ -3640,6 +3710,10 @@ class _PlayerPageState extends State<PlayerPage>
             _dragStartPos = v.value.position;
           },
           onHorizontalDragUpdate: (d) {
+            if (_edgeBackDrag) {
+              _edgeBackDx += d.delta.dx;
+              return;
+            }
             if (!_draggingSeek || dur == Duration.zero) return;
             final span = (dur.inSeconds / 3).clamp(60, 600).toDouble();
             final delta = (d.localPosition.dx - _dragStartX) / width * span;
@@ -3649,9 +3723,28 @@ class _PlayerPageState extends State<PlayerPage>
             setState(() => _seekPreview = target);
             _prefetchSeekTarget(target);
           },
-          onHorizontalDragEnd: (_) {
+          onHorizontalDragEnd: (d) {
+            if (_edgeBackDrag) {
+              final vx = d.velocity.pixelsPerSecond.dx;
+              _edgeBackDrag = false;
+              // 右滑超过 70dp，或快速右甩（>24dp 且 >350dp/s）即返回，
+              // 走与返回按钮相同的退出路径（含画中画）。
+              if (_edgeBackDx > 70 || (_edgeBackDx > 24 && vx > 350)) {
+                unawaited(_exitWithPip());
+              }
+              _edgeBackDx = 0;
+              return;
+            }
             if (_seekPreview != null) _seekTo(_seekPreview!);
             setState(() => _seekPreview = null);
+            _draggingSeek = false;
+          },
+          onHorizontalDragCancel: () {
+            _edgeBackDrag = false;
+            _edgeBackDx = 0;
+            if (_seekPreview != null) {
+              setState(() => _seekPreview = null);
+            }
             _draggingSeek = false;
           },
           onVerticalDragStart: (d) {
@@ -3859,18 +3952,24 @@ class _PlayerPageState extends State<PlayerPage>
                           Text(_netSpeedLabel,
                               style: const TextStyle(
                                   color: Colors.white, fontSize: 13)),
-                          if (!_netMeasured && _netBps > 0)
+                          if (!_netMeasuredShown && _netBpsShown > 0)
                             const Text(' 估算',
                                 style: TextStyle(
                                     color: Colors.white54, fontSize: 10)),
                         ],
                         Expanded(
-                          child: Text(_displayTitle,
-                              maxLines: 1,
-                              textAlign: TextAlign.center,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                  color: Colors.white, fontSize: 14)),
+                          // 标题与左侧网速、右侧电量之间留空格，
+                          // 长标题省略也不贴边
+                          child: Padding(
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 12),
+                            child: Text(_displayTitle,
+                                maxLines: 1,
+                                textAlign: TextAlign.center,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 14)),
+                          ),
                         ),
                         if (_controls.osdBattery && _batteryLevel != null) ...[
                           Text('$_batteryLevel%',
@@ -4110,7 +4209,8 @@ class _PlayerPageState extends State<PlayerPage>
                                         color: _danmakuOn
                                             ? Colors.white
                                             : Colors.white38,
-                                        fontSize: 10,
+                                        fontSize: 13,
+                                        height: 1,
                                         decoration: _danmakuOn
                                             ? null
                                             : TextDecoration.lineThrough,
@@ -4346,7 +4446,7 @@ class _PlayerPageState extends State<PlayerPage>
             (osdLandscapeOk || _controls.osdNetSpeed))
           Positioned(
             left: 12,
-            top: MediaQuery.of(context).padding.top + 8,
+            top: 40,
             child: IgnorePointer(
               child: Container(
                 padding: _controls.osdTextBackground
@@ -4362,8 +4462,6 @@ class _PlayerPageState extends State<PlayerPage>
                   [
                     if (osdLandscapeOk && _controls.osdTime) _clockLabel,
                     if (osdLandscapeOk && _controls.osdFps) _fpsLabel,
-                    if (_controls.osdNetSpeed)
-                      '$_netSpeedLabel${!_netMeasured && _netBps > 0 ? ' 估算' : ''}',
                     if (osdLandscapeOk && _controls.osdPlaySpeed)
                       _speedLabel(_longPressSpeed
                           ? _longPressCurrentSpeed
@@ -4589,6 +4687,36 @@ class _PlayerPageState extends State<PlayerPage>
                       ),
                     ],
                   ),
+                ),
+              ),
+            ),
+          ),
+        // 网速常驻层：控制栏隐藏时左上角独立显示（不依赖 OSD
+        // 其他项/仅横屏设置，置于 Stack 最上层防被遮罩盖住）。
+        // SafeArea 已避开状态栏，这里贴安全区左上。
+        if (!_showControls && _controls.osdNetSpeed)
+          Positioned(
+            left: 12,
+            top: 8,
+            child: IgnorePointer(
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.black45,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.wifi, size: 15, color: Colors.white),
+                    const SizedBox(width: 4),
+                    Text(
+                      '$_netSpeedLabel${!_netMeasuredShown && _netBpsShown > 0 ? ' 估算' : ''}',
+                      style:
+                          const TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                  ],
                 ),
               ),
             ),
