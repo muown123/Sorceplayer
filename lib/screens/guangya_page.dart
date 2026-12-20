@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../services/guangya.dart';
+import '../widgets/cloud_icons.dart';
 import '../widgets/confirm_delete.dart';
 import 'player_page.dart';
 
@@ -146,7 +147,11 @@ class _GuangyaLoginPageState extends State<_GuangyaLoginPage> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          Icon(Icons.wb_sunny, size: 56, color: Colors.amber.shade700),
+          Center(
+              child: BrandIcon('guangya',
+                  size: 56,
+                  fallback: Icon(Icons.wb_sunny,
+                      size: 56, color: Colors.amber.shade700))),
           const SizedBox(height: 8),
           const Text('手机号短信验证码登录',
               textAlign: TextAlign.center,

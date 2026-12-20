@@ -689,15 +689,12 @@ class _SitePageState extends State<SitePage> {
                                             ClipRRect(
                                               borderRadius:
                                                   BorderRadius.circular(8),
-                                              child: vod.pic.isEmpty
-                                              ? Container(
-                                                  color: Colors.white10,
-                                                  width: double.infinity,
-                                                  child: const Icon(
-                                                      Icons.movie),
-                                                )
-                                              : CoverImage(
+                                              child: CoverImage(
                                                   url: vod.pic,
+                                                  // 封面假地址/404 时
+                                                  // 从首集直链截帧
+                                                  videoUrl:
+                                                      vod.coverVideoUrl,
                                                   headers: vod.picHeaders,
                                                   width: double.infinity,
                                                   fit: BoxFit.cover,

@@ -13,9 +13,11 @@ import '../services/emby_spider.dart';
 import '../services/icon_library.dart';
 import '../services/source_config.dart';
 import '../services/store.dart';
+import '../services/tvbox.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/expandable_title.dart';
 import '../widgets/glass.dart';
+import '../widgets/library_entries.dart';
 import '../widgets/responsive.dart';
 import 'emby_add_page.dart';
 import 'icon_library_page.dart';
@@ -135,10 +137,11 @@ class _BreathingDotState extends State<_BreathingDot>
         animation: _c,
         builder: (_, __) {
           final t = Curves.easeInOut.transform(_c.value);
-          // 实体圆圈本身随呼吸明显胀缩：5↔12.5dp（2.5 倍），
-          // 不是只变光晕/透明度。外层固定 14dp 占位，
-          // 防缩放时把服名/卡片布局顶来顶去。
-          final d = 5.0 + 7.5 * t;
+          // 实体圆圈本身随呼吸明显胀缩：5↔10dp（2 倍），
+          // 不是只变光晕/透明度。最大值由 12.5 收到 10
+          // （2026-12-21 反馈最大时偏大）。外层固定 14dp
+          // 占位，防缩放时把服名/卡片布局顶来顶去。
+          final d = 5.0 + 5.0 * t;
           return SizedBox(
             width: 14,
             height: 14,
@@ -154,8 +157,8 @@ class _BreathingDotState extends State<_BreathingDot>
               boxShadow: [
                 BoxShadow(
                   color: color.withValues(alpha: 0.2 + 0.5 * t),
-                  blurRadius: 3 + 6 * t,
-                  spreadRadius: 0.5 + 2 * t,
+                  blurRadius: 3 + 4.5 * t,
+                  spreadRadius: 0.5 + 1.5 * t,
                 ),
               ],
             ),
@@ -217,6 +220,9 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
   bool _metaRefreshing = false;
   int _lastProbeAtMs = 0;
   final _carousel = PageController();
+  // 已添加的 AList 等服务器类站点（订阅缓存里 type 10），
+  // 与网盘/Emby 卡片同网格按添加顺序排列。
+  List<Site> _alistSites = [];
   int _carouselPage = 0;
   Timer? _carouselTimer;
 
@@ -304,6 +310,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     });
     // 不自动进某个服：停在资源库服务器列表，点服直达其首页。
     _refreshServerMeta();
+    _loadAlistSites();
     // 首页选源指定了服务器：直接进入其首页（加密服仍先验 PIN，
     // 取消则停在服务器列表）。
     if (widget.initialServer.isNotEmpty && !_entered) {
@@ -383,6 +390,55 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     }
   }
 
+  /// AList 站点只读订阅缓存（不发网络请求），按订阅添加
+  /// 顺序、订阅内顺序排列；没缓存的订阅等点播源打开过再出现。
+  Future<void> _loadAlistSites() async {
+    try {
+      final subs = await Store.loadSubscriptions();
+      final out = <Site>[];
+      final seen = <String>{};
+      for (final sub in subs) {
+        if (!sub.enabled) continue;
+        final sites = await TvBox.cachedSites(sub.url);
+        if (sites == null) continue;
+        for (final site in sites) {
+          if (site.type == 10 && seen.add(site.key)) out.add(site);
+        }
+      }
+      if (!mounted) return;
+      setState(() => _alistSites = out);
+    } catch (_) {}
+  }
+
+  /// 「媒体库」卡：弹已添加服务器列表直达，或添加新服务器。
+  void _mediaLibrarySheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: ListView(shrinkWrap: true, children: [
+          for (final s in _servers)
+            ListTile(
+              leading: const Icon(Icons.dns_outlined),
+              title: Text(s.name),
+              subtitle: Text(s.remark.isEmpty ? 'Emby / Jellyfin' : s.remark),
+              onTap: () {
+                Navigator.pop(ctx);
+                _enterServer(s);
+              },
+            ),
+          ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('添加 Emby / Jellyfin 服务器'),
+            onTap: () {
+              Navigator.pop(ctx);
+              _addServer();
+            },
+          ),
+        ]),
+      ),
+    );
+  }
+
   /// 从服务器首页返回列表时刷新卡片（上次播放/统计可能已更新）。
   Future<void> _backToList() async {
     final servers = await Store.loadEmbyServers();
@@ -391,6 +447,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       _servers = servers;
       _entered = false;
     });
+    _loadAlistSites();
     // 回到资源库列表即自动重测连接（呼吸灯先灰后绿/红）
     _autoProbe(force: true);
   }
@@ -1166,7 +1223,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       child: InkWell(
         borderRadius: BorderRadius.circular(24),
         onTap: () => _enterServer(s),
-        onLongPress: () => _serverMenu(s),
+        // 长按留给拖动排序，服务器菜单改卡右下「⋯」。
         child: Container(
           padding: const EdgeInsets.fromLTRB(14, 11, 12, 10),
           decoration: BoxDecoration(
@@ -1266,6 +1323,15 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                 ),
                 Text(_relativeTime(_lastPlayedMs(s)),
                     style: TextStyle(color: sub, fontSize: 11.5)),
+                const SizedBox(width: 2),
+                InkWell(
+                  onTap: () => _serverMenu(s),
+                  borderRadius: BorderRadius.circular(12),
+                  child: Padding(
+                    padding: const EdgeInsets.all(2),
+                    child: Icon(Icons.more_horiz, size: 18, color: sub),
+                  ),
+                ),
               ]),
             ],
           ),
@@ -1274,85 +1340,97 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     );
   }
 
-  /// 资源库根页：服务器两列卡片网格，点卡直接进服，长按出菜单。
+  /// 资源库根页：统一两列卡片网格。默认上方 4 卡（本地文件/
+  /// 相册视频/网络链接/媒体库），其下网盘、Emby/Jellyfin 服务器
+  /// （添加顺序）、AList（订阅顺序）、本地私密/IPTV/账户；
+  /// 全部长按拖动自定义排序并落盘。点服务器卡直接进服，
+  /// 服务器菜单在卡右下「⋯」。
   Widget _serverList() {
     final cs = Theme.of(context).colorScheme;
-    return SafeArea(
-      child: LayoutBuilder(builder: (context, box) {
+    return Column(
+      children: [
+        CompactRootHeader(title: '资源库', actions: [
+          // 被 push 进来时（非资源库 tab）给明确返回按钮，
+          // 不只靠边缘左滑；tab 内是根页不显示。
+          if (Navigator.canPop(context)) ...[
+            IconButton.filledTonal(
+              onPressed: () => Navigator.pop(context),
+              icon: const Icon(Icons.arrow_back),
+              tooltip: '返回',
+            ),
+            const SizedBox(width: 8),
+          ],
+          IconButton.filledTonal(
+            onPressed: () => _autoProbe(force: true),
+            icon: const Icon(Icons.refresh),
+            tooltip: '刷新在线状态与统计',
+          ),
+          const SizedBox(width: 8),
+          IconButton.filledTonal(
+            onPressed: _addServer,
+            icon: const Icon(Icons.add),
+            tooltip: '添加服务器',
+          ),
+        ]),
+        Expanded(
+          child: LayoutBuilder(builder: (context, box) {
         final cols = box.maxWidth >= 900
             ? 4
             : box.maxWidth >= 620
                 ? 3
                 : 2;
         return ListView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
           children: [
-            Row(children: [
-              // 被 push 进来时（非资源库 tab）给明确返回按钮，
-              // 不只靠边缘左滑；tab 内是根页不显示。
-              if (Navigator.canPop(context)) ...[
-                IconButton.filledTonal(
-                  onPressed: () => Navigator.pop(context),
-                  icon: const Icon(Icons.arrow_back),
-                  tooltip: '返回',
-                ),
-                const SizedBox(width: 8),
-              ],
-              const Expanded(
-                child: Text('资源库',
-                    style:
-                        TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
-              ),
-              IconButton.filledTonal(
-                onPressed: () => _autoProbe(force: true),
-                icon: const Icon(Icons.refresh),
-                tooltip: '刷新在线状态与统计',
-              ),
-              const SizedBox(width: 8),
-              IconButton.filledTonal(
-                onPressed: _addServer,
-                icon: const Icon(Icons.add),
-                tooltip: '添加服务器',
-              ),
+            LibraryReorderGrid(columns: cols, items: [
+              ...libraryTopItems(context,
+                  onMediaLibrary: _mediaLibrarySheet),
+              ...libraryCloudItems(context),
+              for (final s in _servers)
+                LibraryGridItem('server:${s.server}', _serverCard(s)),
+              if (_servers.isEmpty)
+                LibraryGridItem(
+                    'server:add',
+                    GestureDetector(
+                      onTap: _addServer,
+                      child: Container(
+                        padding: const EdgeInsets.all(16),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(22),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(Icons.add_circle_outline,
+                                size: 34, color: cs.primary),
+                            const SizedBox(height: 10),
+                            const Text('添加服务器',
+                                style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w700)),
+                            Text('Emby / Jellyfin',
+                                style: TextStyle(
+                                    fontSize: 13,
+                                    color: cs.onSurfaceVariant)),
+                          ],
+                        ),
+                      ),
+                    )),
+              ...librarySiteItems(context, _alistSites),
+              ...libraryExtraItems(context),
             ]),
-            const SizedBox(height: 16),
-            if (_servers.isEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 64),
-                child: Column(children: [
-                  Icon(Icons.dns_outlined,
-                      size: 56, color: cs.onSurfaceVariant),
-                  const SizedBox(height: 16),
-                  const Text('还没有 Emby / Jellyfin 服务器',
-                      style:
-                          TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 8),
-                  Text('添加后在这里独立浏览，不进点播源',
-                      style: TextStyle(color: cs.onSurfaceVariant)),
-                  const SizedBox(height: 20),
-                  FilledButton.icon(
-                    onPressed: _addServer,
-                    icon: const Icon(Icons.add),
-                    label: const Text('添加服务器'),
-                  ),
-                ]),
-              )
-            else
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: cols,
-                  mainAxisSpacing: 10,
-                  crossAxisSpacing: 12,
-                  mainAxisExtent: 126,
-                ),
-                itemCount: _servers.length,
-                itemBuilder: (_, i) => _serverCard(_servers[i]),
-              ),
+            Padding(
+              padding: const EdgeInsets.only(top: 14),
+              child: Text('长按任意卡片拖动到目标位置排序；网盘凭据只存本机，密码不保存。',
+                  style: TextStyle(color: cs.onSurfaceVariant)),
+            ),
           ],
         );
-      }),
+          }),
+        ),
+      ],
     );
   }
 
@@ -2354,6 +2432,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
   bool _watch = false;
   bool _played = false;
   bool _overviewExpanded = false;
+  final _epScroll = ScrollController();
+  int _epRange = 0; // 选集范围胶囊（1-5/6-10…）当前档
 
   EmbyItem get _item => _detail?.item ?? widget.item;
 
@@ -2372,6 +2452,12 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
         remarks: _item.metaLine,
         addedAtMs: DateTime.now().millisecondsSinceEpoch,
       );
+
+  @override
+  void dispose() {
+    _epScroll.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -2551,7 +2637,9 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     final cs = Theme.of(context).colorScheme;
     return GestureDetector(
       onTap: onTap,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 18),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
         Icon(icon,
             size: 27, color: active ? cs.primary : cs.onSurfaceVariant),
         const SizedBox(height: 3),
@@ -2566,7 +2654,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                   fontSize: label.length > 6 ? 10 : 11,
                   color: active ? cs.primary : cs.onSurfaceVariant)),
         ),
-      ]),
+        ]),
+      ),
     );
   }
 
@@ -2574,7 +2663,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     return GestureDetector(
       onTap: () => _playEpisode(ep, seasonIdx, epIdx),
       child: SizedBox(
-        width: 220,
+        width: 248,
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           AspectRatio(
             aspectRatio: 16 / 9,
@@ -2614,6 +2703,18 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
+          if (ep.overview.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 3),
+              child: Text(ep.overview,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 12,
+                      height: 1.35,
+                      color:
+                          Theme.of(context).colorScheme.onSurfaceVariant)),
+            ),
           if (ep.positionSec > 0 && !ep.played)
             Text('看到 ${(ep.positionSec / 60).floor()} 分钟',
                 style: TextStyle(
@@ -2682,35 +2783,77 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
       }[code.toLowerCase()] ??
       code;
 
+  /// 文件名/标题 URL 解码：.cas/.strm 占位路径常是百分号编码
+  /// （%E5%9B%9E…），直接显示就是底下那串乱码。解到不再含
+  /// %XX 为止（最多两轮防双重编码），解不动原样返回。
+  static String _decodeName(String raw) {
+    var v = raw.trim();
+    for (var i = 0; i < 2; i++) {
+      if (!RegExp(r'%[0-9A-Fa-f]{2}').hasMatch(v)) break;
+      try {
+        final d = Uri.decodeComponent(v);
+        if (d == v) break;
+        v = d;
+      } catch (_) {
+        break;
+      }
+    }
+    return v;
+  }
+
+  static String _fileNameOf(String path) =>
+      _decodeName(path.split(RegExp(r'[/\\]')).last);
+
   List<Widget> _mediaCards() {
     if (_media.isEmpty) return const [];
     final cards = <Widget>[];
+    var maxRows = 0;
     for (final m in _media) {
       for (final st in m.streams) {
+        // 行序按参考界面：视频 标题/编码/分辨率/帧率/比特率/
+        // 动态范围/配置/等级/长宽比/交错/基色/色域/色偏/位深/
+        // 像素格式；音频 标题/布局/声道/编码/比特率/采样率/配置/
+        // 外部/默认；字幕 标题/语言/编码/外部/默认；图片同视频子集。
+        // 服务器没给的字段不显示，不编造。
+        String yn(bool? v) => v == null ? '' : (v ? '是' : '否');
         final rows = <(String, String)>[
           if (st.displayTitle.isNotEmpty &&
               !st.displayTitle.contains('EmbeddedImage'))
-            ('标题', st.displayTitle),
-          if (st.codec.isNotEmpty) ('编码', st.codec.toUpperCase()),
+            ('标题', _decodeName(st.displayTitle)),
+          if (st.type == 'Audio' && st.channelLayout.isNotEmpty)
+            ('布局', st.channelLayout),
+          if (st.type == 'Audio' && st.channels > 0)
+            ('声道', '${st.channels}'),
+          if (st.type == 'Subtitle' && st.language.isNotEmpty)
+            ('语言', _langZh(st.language)),
+          if (st.codec.isNotEmpty) ('编码', st.codec),
           if (st.width > 0 && st.height > 0)
             ('分辨率', '${st.width}x${st.height}'),
           if (st.frameRate >= 1 && st.frameRate <= 240)
-            ('帧率', '${st.frameRate.toStringAsFixed(1)} fps'),
+            ('帧率', '${st.frameRate}'),
           if (st.bitrate > 0) ('比特率', '${(st.bitrate / 1000).round()}kbps'),
           if (st.rangeLabel.isNotEmpty) ('动态范围', st.rangeLabel),
-          if (st.profile.isNotEmpty) ('配置', st.profile),
-          if (st.language.isNotEmpty) ('语言', _langZh(st.language)),
-          if (st.channelLayout.isNotEmpty) ('布局', st.channelLayout),
-          if (st.channels > 0) ('声道', '${st.channels}'),
           if (st.sampleRate > 0) ('采样率', '${st.sampleRate}Hz'),
+          if (st.profile.isNotEmpty) ('配置', st.profile),
+          if (st.level > 0) ('等级', '${st.level}'),
+          if (st.aspectRatio.isNotEmpty) ('长宽比', st.aspectRatio),
+          if (st.isInterlaced != null) ('交错', yn(st.isInterlaced)),
+          if (st.colorPrimaries.isNotEmpty) ('基色', st.colorPrimaries),
+          if (st.colorSpace.isNotEmpty) ('色域', st.colorSpace),
+          if (st.colorTransfer.isNotEmpty) ('色偏', st.colorTransfer),
           if (st.bitDepth > 0) ('位深', '${st.bitDepth}'),
+          if (st.pixelFormat.isNotEmpty) ('像素格式', st.pixelFormat),
+          if (st.type != 'Video' && yn(st.isExternal).isNotEmpty)
+            ('外部', yn(st.isExternal)),
+          if (st.type != 'Video') ('默认', st.isDefault ? '是' : '否'),
         ];
         if (rows.isEmpty) continue;
+        if (rows.length > maxRows) maxRows = rows.length;
         final (icon, label) = switch (st.type) {
           'Video' => (Icons.videocam_outlined, '视频'),
           'Audio' => (Icons.volume_up_outlined, '音频'),
           'Subtitle' => (Icons.subtitles_outlined, '字幕'),
-          'EmbeddedImage' => (Icons.image_outlined, '内嵌封面'),
+          'EmbeddedImage' => (Icons.description_outlined, '图片'),
           'Attachment' => (Icons.attach_file, '附件'),
           'Data' => (Icons.data_object, '数据'),
           _ => (Icons.info_outline, '其他'),
@@ -2761,6 +2904,9 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     }
     if (cards.isEmpty) return const [];
     final first = _media.first;
+    // 卡高按实际行数算：字幕卡只有几行时不再撑固定高留大片
+    // 空白，视频卡十几行完整露出（横滑等高取最高一张）。
+    final cardH = (96 + maxRows * 27).clamp(190, 540).toDouble();
     return [
       const Padding(
         padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
@@ -2768,7 +2914,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
       ),
       SizedBox(
-        height: 330,
+        height: cardH,
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -2788,19 +2934,23 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             ),
             child: Text(
               [
-                if (first.path.isNotEmpty) first.path.split('/').last,
+                if (_item.studios.isNotEmpty) _item.studios.join(' · '),
+                if (first.path.isNotEmpty) _fileNameOf(first.path),
                 [
                   widget.server.name,
+                  if (_item.dateCreated.length >= 19)
+                    _item.dateCreated.substring(0, 19).replaceAll('T', ' '),
                   if (first.container.isNotEmpty)
                     first.container.toUpperCase(),
                   if (first.sizeBytes > 0)
                     '${(first.sizeBytes / 1024 / 1024).toStringAsFixed(1)} MB',
                   if (first.bitrate > 0)
-                    '${(first.bitrate / 1000000).toStringAsFixed(3)} Mbps',
-                ].join(' · '),
+                    '${(first.bitrate / 1000).toStringAsFixed(3)} Kbps',
+                ].join('  '),
               ].join('\n'),
               textAlign: TextAlign.center,
               style: TextStyle(
+                  height: 1.5,
                   color: Theme.of(context).colorScheme.onSurfaceVariant),
             ),
           ),
@@ -2808,6 +2958,60 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     ];
   }
 
+
+  /// 「更多」：本季全部集纵向列表，点集直接播放。
+  void _allEpisodesSheet(int seasonIdx) {
+    final seasons = _detail?.seasons ?? const [];
+    if (seasonIdx >= seasons.length) return;
+    final eps = seasons[seasonIdx].episodes;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(ctx).height * 0.7,
+          child: Column(children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+              child: Row(children: [
+                Text('${seasons[seasonIdx].name} · ${eps.length} 集',
+                    style: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w700)),
+                const Spacer(),
+                IconButton(
+                    onPressed: () => Navigator.pop(ctx),
+                    icon: const Icon(Icons.close)),
+              ]),
+            ),
+            Expanded(
+              child: ListView.builder(
+                itemCount: eps.length,
+                itemBuilder: (_, i) {
+                  final ep = eps[i];
+                  return ListTile(
+                    leading: ep.played
+                        ? const Icon(Icons.check_circle, size: 20)
+                        : const Icon(Icons.play_circle_outline, size: 20),
+                    title: Text(ep.indexNumber > 0
+                        ? 'E${ep.indexNumber.toString().padLeft(2, '0')} · 第${ep.indexNumber}集'
+                        : ep.name),
+                    subtitle: ep.overview.isEmpty
+                        ? null
+                        : Text(ep.overview,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      _playEpisode(ep, seasonIdx, i);
+                    },
+                  );
+                },
+              ),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
 
   Future<void> _searchDetail() async {
     final ctl = TextEditingController();
@@ -2930,16 +3134,20 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                     style: const TextStyle(fontSize: 17)),
               ),
               style: FilledButton.styleFrom(
-                minimumSize: const Size.fromHeight(48),
+                // 参考界面：白底黑字大胶囊（浅色模式反过来）
+                backgroundColor: cs.onSurface,
+                foregroundColor: cs.surface,
+                minimumSize: const Size.fromHeight(52),
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(24)),
               ),
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(36, 18, 36, 0),
+            padding: const EdgeInsets.fromLTRB(36, 16, 36, 0),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              // 参考界面：已看/收藏居中成组，不再四散两边
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 _iconAction(
                     _played ? Icons.check_circle : Icons.check_circle_outline,
@@ -2993,6 +3201,18 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                         height: 1.45, color: cs.onSurfaceVariant)),
               ),
             ),
+          // 参考界面：简介下居中显示观看进度百分比
+          if (resumeItem != null && resumeItem.runtimeSec > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                Icon(Icons.play_circle_fill,
+                    size: 18, color: cs.primary),
+                const SizedBox(width: 6),
+                Text(
+                    '${(resumeItem.positionSec * 100 / resumeItem.runtimeSec).clamp(0, 100).round()}%'),
+              ]),
+            ),
           if (_detail == null && _error == null)
             const Padding(
               padding: EdgeInsets.all(36),
@@ -3017,13 +3237,67 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                   ]),
                 ),
                 const Spacer(),
-                Text('${seasons[seasonIdx].episodes.length} 集',
-                    style: TextStyle(color: cs.onSurfaceVariant)),
+                // 参考界面：季切换箭头 + 更多（全部集列表）
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: seasonIdx > 0
+                      ? () => setState(() {
+                            _seasonIndex = seasonIdx - 1;
+                            _epRange = 0;
+                          })
+                      : null,
+                  icon: const Icon(Icons.arrow_back, size: 20),
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
+                  onPressed: seasonIdx < seasons.length - 1
+                      ? () => setState(() {
+                            _seasonIndex = seasonIdx + 1;
+                            _epRange = 0;
+                          })
+                      : null,
+                  icon: const Icon(Icons.arrow_forward, size: 20),
+                ),
+                TextButton(
+                  onPressed: () => _allEpisodesSheet(seasonIdx),
+                  child: const Text('更多'),
+                ),
               ]),
             ),
+            // 集数范围胶囊 1-5 / 6-10…，点选横滑到该段
+            if (seasons[seasonIdx].episodes.length > 5)
+              SizedBox(
+                height: 40,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  itemCount:
+                      (seasons[seasonIdx].episodes.length + 4) ~/ 5,
+                  separatorBuilder: (_, __) => const SizedBox(width: 10),
+                  itemBuilder: (_, i) {
+                    final total = seasons[seasonIdx].episodes.length;
+                    final from = i * 5 + 1;
+                    final to = (i * 5 + 5).clamp(0, total);
+                    return ChoiceChip(
+                      label: Text('$from-$to'),
+                      selected: _epRange == i,
+                      onSelected: (_) {
+                        setState(() => _epRange = i);
+                        if (_epScroll.hasClients) {
+                          _epScroll.animateTo(i * 5 * 262.0,
+                              duration: const Duration(milliseconds: 350),
+                              curve: Curves.easeOut);
+                        }
+                      },
+                    );
+                  },
+                ),
+              ),
+            const SizedBox(height: 12),
             SizedBox(
-              height: 172,
+              height: 228,
               child: ListView.separated(
+                controller: _epScroll,
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 20),
                 itemCount: seasons[seasonIdx].episodes.length,
@@ -3123,15 +3397,58 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                           children: [
                             AspectRatio(
                               aspectRatio: 2 / 3,
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(14),
-                                child: CoverImage(
-                                  url: item.poster,
-                                  cacheWidth: 360,
-                                  placeholder:
-                                      Container(color: const Color(0xFF2A2A2E)),
+                              child: Stack(children: [
+                                Positioned.fill(
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(14),
+                                    child: CoverImage(
+                                      url: item.poster,
+                                      cacheWidth: 360,
+                                      placeholder: Container(
+                                          color: const Color(0xFF2A2A2E)),
+                                    ),
+                                  ),
                                 ),
-                              ),
+                                // 参考界面：右上集数蓝标、右下评分
+                                if (item.childCount > 0 && item.isSeries)
+                                  Positioned(
+                                    top: 6,
+                                    right: 6,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 7, vertical: 2),
+                                      decoration: const BoxDecoration(
+                                        color: Color(0xFF0A84FF),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Text('${item.childCount}',
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w700)),
+                                    ),
+                                  ),
+                                if (item.rating > 0)
+                                  Positioned(
+                                    bottom: 6,
+                                    right: 6,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 6, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black
+                                            .withValues(alpha: 0.55),
+                                        borderRadius:
+                                            BorderRadius.circular(6),
+                                      ),
+                                      child: Text(
+                                          item.rating.toStringAsFixed(1),
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 12)),
+                                    ),
+                                  ),
+                              ]),
                             ),
                             const SizedBox(height: 6),
                             Text(item.name,
@@ -3166,10 +3483,34 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
               tooltip: '返回',
             ),
             const Spacer(),
-            IconButton.filledTonal(
-              onPressed: _searchDetail,
-              icon: const Icon(Icons.search),
-              tooltip: '搜索',
+            // 参考界面：搜索+更多合成一个毛玻璃胶囊
+            Container(
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                IconButton(
+                  onPressed: _searchDetail,
+                  icon: const Icon(Icons.search, color: Colors.white),
+                  tooltip: '搜索',
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_horiz, color: Colors.white),
+                  tooltip: '更多',
+                  onSelected: (v) {
+                    if (v == 'server') {
+                      _toast(
+                          '${widget.server.name} · ${widget.server.server}');
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                        value: 'server',
+                        child: Text('来源：${widget.server.name}')),
+                  ],
+                ),
+              ]),
             ),
           ]),
         ),

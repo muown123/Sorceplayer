@@ -397,21 +397,18 @@ class _SearchPageState extends State<SearchPage> {
         _results.fold<int>(0, (sum, r) => sum + r.vods.length);
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('聚合搜索'),
-        actions: [
-          if (_searching)
-            TextButton(onPressed: _cancel, child: const Text('取消')),
-        ],
-      ),
       // 点搜索框外任意处收起键盘（子控件自己的点击不受影响）。
       body: GestureDetector(
         behavior: HitTestBehavior.translucent,
         onTap: _dismissKeyboard,
         child: Column(
           children: [
+            CompactRootHeader(title: '聚合搜索', actions: [
+              if (_searching)
+                TextButton(onPressed: _cancel, child: const Text('取消')),
+            ]),
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
               child: TextField(
                 controller: _ctl,
                 textInputAction: TextInputAction.search,

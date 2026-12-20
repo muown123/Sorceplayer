@@ -164,6 +164,7 @@ class _PlayerPageState extends State<PlayerPage>
   // 控制栏与手势
   bool _showControls = true;
   String? _gestureHint;
+  Timer? _hintTimer; // 短提示自动消失（切换内核等 ≤3 秒）
   double _brightness = 1.0; // 0.2~1.0，遮罩模拟
   double _volume = 1.0;
   Duration? _seekPreview;
@@ -698,8 +699,8 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  /// 进度条左上方精简媒体信息（仿参考图左上两行，去码率/下载）：
-  /// H.264 · 1080 · 30 fps / AAC · 48 kHz · 2.0。
+  /// 进度条左上方精简媒体信息一排（去码率/下载）：
+  /// H.264 · 1080 · 30 fps · AAC · 48 kHz · 2.0。
   /// 1920x1080 只显短边 1080，不显完整尺寸。只随控制栏
   /// （点屏）显示，调用处在 _showControls 分支内；网速不动。
   String _conciseMediaInfoLabel(KernelVideoController v) {
@@ -724,11 +725,11 @@ class _PlayerPageState extends State<PlayerPage>
             : '${(d.sampleRate / 1000).toStringAsFixed(1)} kHz',
       if (d.channelsLabel.isNotEmpty) d.channelsLabel,
     ].join(' · ');
-    final lines = [
+    final parts = [
       if (videoLine.isNotEmpty) videoLine,
       if (audioLine.isNotEmpty) audioLine,
     ];
-    return lines.isEmpty ? 'HW' : lines.join('\n');
+    return parts.isEmpty ? 'HW' : parts.join(' · ');
   }
 
   /// 右下媒体徽标：[(主文字, 副文字, 颜色, 是否带喇叭图标)]，
@@ -806,22 +807,24 @@ class _PlayerPageState extends State<PlayerPage>
     final badges = _mediaBadges(v);
     if (badges.isEmpty) return const SizedBox.shrink();
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 2),
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
       child: Align(
         alignment: Alignment.centerRight,
         child: Wrap(
           alignment: WrapAlignment.end,
-          spacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 5,
           runSpacing: 4,
           children: [
             for (final (main, sub, color, speaker) in badges)
+              // 注意：不能给 Container 加 alignment——会撑满
+              // Wrap 给的最大宽度，徽标变全宽竖排（真机截图）。
               Container(
-                height: 24,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                alignment: Alignment.center,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
                   color: Colors.black45,
-                  borderRadius: BorderRadius.circular(6),
+                  borderRadius: BorderRadius.circular(999),
                   border: Border.all(color: Colors.white24),
                 ),
                 child: sub.isEmpty
@@ -843,7 +846,7 @@ class _PlayerPageState extends State<PlayerPage>
                       )
                     : Column(
                         mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           Text(main,
                               style: TextStyle(
@@ -951,7 +954,7 @@ class _PlayerPageState extends State<PlayerPage>
     if (kernel == _activeKernel && _error == null) return;
     _kernelOverride = kernel;
     final pos = _video?.value.position ?? Duration.zero;
-    _hint('切换到${kernel.label}…');
+    _hintTransient('切换 ${kernel.shortLabel}…');
     await _open(_url, _headers,
         seekTo: pos.inSeconds > 2 ? pos : null);
     _armHideTimer();
@@ -1011,7 +1014,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// 直接保进度切 MPV 再列轨，不只弹提示让用户自己找。
   Future<void> _showAudioTracks() async {
     if (_activeKernel != PlayerKernel.mpv) {
-      _hint('切换 MPV 内核选音轨…');
+      _hintTransient('切换 MPV 选音轨…');
       await _switchKernel(PlayerKernel.mpv);
       if (!mounted) return;
       await _waitTracks(false);
@@ -1044,7 +1047,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// （系统重封装不带字幕轨，默认轨也选不了）。
   Future<void> _showSubtitleTracks() async {
     if (_activeKernel != PlayerKernel.mpv) {
-      _hint('切换 MPV 内核选字幕轨…');
+      _hintTransient('切换 MPV 选字幕轨…');
       await _switchKernel(PlayerKernel.mpv);
       if (!mounted) return;
       await _waitTracks(true);
@@ -1132,10 +1135,20 @@ class _PlayerPageState extends State<PlayerPage>
     var isRemux = false;
     String? remuxSourceUrl; // prepare 的源地址（查被丢弃音轨用）
     KernelVideoController? controller;
-    // 内核：播放中手动选优先，其次设置默认；失败自动切换时
-    // kernelsTried 记已试过的，顺序 MPV→KSPlayer→系统。
+    // 内核：播放中手动选优先；Emby 直链（/stream 直放，
+    // 含 sorceRemux 的 mkv/ts 直链）优先 MPV——libmpv 直放
+    // 原文件免本地重封装、免系统内核格式/DTS 无声失败，
+    // 旧版系统内核先失败再切 MPV，白等一轮初始化超时；
+    // Emby 转码清单（master.m3u8）仍走设置默认（系统硬解
+    // HLS 更稳），失败再自动切 MPV。其余走设置默认。
+    // 失败自动切换时 kernelsTried 记已试过的，只在已注入
+    // 内核间切（MPV↔系统），不进未注入的 KS/Aether。
+    final embyDirect = _isEmbyStream(url) &&
+        !url.toLowerCase().contains('master.m3u8');
     final kernel = _kernelOverride ??
-        await PlayerKernelSetting.ensureLoaded();
+        (embyDirect
+            ? PlayerKernel.mpv
+            : await PlayerKernelSetting.ensureLoaded());
     _activeKernel = kernel;
     final tried = {...?kernelsTried, kernel};
     final softKernel = kernel != PlayerKernel.system;
@@ -1189,8 +1202,8 @@ class _PlayerPageState extends State<PlayerPage>
         // 网速改走缓冲估算（_sampleNetSpeed 兜底），不为
         // 计量牺牲起播。
         if (mounted) {
-          _hint('正在连接服务器（候选 $_candidateIndex/$_candidateTotal'
-              ' · ${_candidateKind(url)}）…');
+          _hintTransient('连接服务器 候选$_candidateIndex/$_candidateTotal'
+              '·${_candidateKind(url)}…');
         }
         // 软内核直放 Emby mkv 候选时同样剥掉 sorceRemux
         // 本地标记，不带给服务器。
@@ -1257,9 +1270,9 @@ class _PlayerPageState extends State<PlayerPage>
           if (_kernelOverride == null &&
               !tried.contains(PlayerKernel.mpv)) {
             _kernelOverride = PlayerKernel.mpv;
-            _hint(dropped != null
-                ? '音轨为 $dropped，系统内核无声，自动切换 MPV 内核…'
-                : '$multiTrack，自动切换 MPV 内核选轨…');
+            _hintTransient(dropped != null
+                ? '音轨 $dropped 无声，切换 MPV…'
+                : '多轨，切换 MPV 选轨…');
             await _open(url, headers,
                 seekTo: seekTo,
                 resume: resume,
@@ -1299,7 +1312,7 @@ class _PlayerPageState extends State<PlayerPage>
         position: _controls.subtitlePosition,
       );
       final c = controller;
-      // 还有备用候选只等 10 秒就切下一条；最后一条给 20 秒
+      // 还有备用候选只等 8 秒就切下一条；最后一条给 15 秒
       // （云盘转码冷启动慢），不再备用一律等满 30 秒。
       // Emby 例外：转码冷启动（云盘拉取+ffmpeg 起转）常超
       // 10 秒，10 秒切候选等于每条都死在冷启动半路、永远
@@ -1307,8 +1320,8 @@ class _PlayerPageState extends State<PlayerPage>
       final initTimeout = isEmbyStream
           ? Duration(seconds: url.contains('master.m3u8') ? 25 : 15)
           : _fallbacks.isNotEmpty
-              ? const Duration(seconds: 10)
-              : const Duration(seconds: 20);
+              ? const Duration(seconds: 8)
+              : const Duration(seconds: 15);
       await c.initialize().timeout(initTimeout,
           onTimeout: () =>
               throw Exception('播放器初始化超时（${initTimeout.inSeconds} 秒），检查网络或换线路重试'));
@@ -1556,27 +1569,26 @@ class _PlayerPageState extends State<PlayerPage>
             kernelsTried: kernelsTried);
         return;
       }
-      // 内核自动切换：当前内核起播失败（格式/编码/未注入），
-      // 按 MPV→AetherEngine→KSPlayer→系统顺序换没试过的内核
-      // 同地址重试，保进度；全试过才走候选/报错。手动选的
-      // 内核也一样兜底，但不改设置默认。
+      // 内核自动切换：当前内核起播失败（格式/编码），只在
+      // 本构建已注入的 MPV↔系统之间换没试过的同地址重试，
+      // 保进度；全试过才走候选/报错，报错留真实原因。
+      // KSPlayer/AetherEngine 未注入，自动切换绝不进
+      // （旧版进 Aether→KS 必然未注入失败，候选诊断全被
+      // 「KSPlayer 内核未注入」盖掉，看不出直链/转码真因）。
+      // 手动选的内核也一样兜底，但不改设置默认。
       if (mounted) {
-        const order = [
-          PlayerKernel.mpv,
-          PlayerKernel.aether,
-          PlayerKernel.ksplayer,
-          PlayerKernel.system,
-        ];
+        const order = [PlayerKernel.mpv, PlayerKernel.system];
         PlayerKernel? nextKernel;
         for (final k in order) {
-          if (k.available && !tried.contains(k)) {
+          if (k.autoAvailable && !tried.contains(k)) {
             nextKernel = k;
             break;
           }
         }
         if (nextKernel != null) {
           _kernelOverride = nextKernel;
-          _hint('${kernel.label}播放失败，自动切换${nextKernel.label}…');
+          _hintTransient(
+              '${kernel.shortLabel}失败，切换 ${nextKernel.shortLabel}…');
           await _open(url, headers,
               seekTo: seekTo ??
                   ((_video?.value.position.inSeconds ?? 0) > 5
@@ -1887,8 +1899,9 @@ class _PlayerPageState extends State<PlayerPage>
 
   bool _isCandidateHint(String? hint) =>
       hint != null &&
-      (hint.startsWith('正在连接服务器') ||
-          hint.contains('正在切换候选') ||
+      (hint.startsWith('连接服务器') ||
+          hint.startsWith('正在连接服务器') ||
+          hint.contains('切换候选') ||
           hint.contains('正在自动重试') ||
           hint.startsWith('缓冲太久') ||
           hint.startsWith('播放卡死'));
@@ -1910,7 +1923,7 @@ class _PlayerPageState extends State<PlayerPage>
     _bufferingSince = null;
     _resetStallWatchdog();
     if (mounted) {
-      _hint('$hintPrefix，正在切换候选 $_candidateIndex/$_candidateTotal'
+      _hintTransient('切换候选 $_candidateIndex/$_candidateTotal'
           '（${_candidateKind(next.url)}）…');
     }
     return next;
@@ -2600,6 +2613,54 @@ class _PlayerPageState extends State<PlayerPage>
     Navigator.pop(context);
   }
 
+  /// 左边缘（24dp 内）起手右滑返回：播放中手势层与加载中/
+  /// 报错页共用。加载中（_video 还没建出来）旧版只有左上角
+  /// 返回按钮、没有手势层，PopScope 又拦了系统边缘返回，
+  /// 左滑完全没反应。锁定状态不返回，防误触退出。
+  bool _edgeBackStart(double dx) {
+    _edgeBackDrag = !_locked && _pointers.length <= 1 && dx <= 24;
+    _edgeBackDx = 0;
+    return _edgeBackDrag;
+  }
+
+  void _edgeBackUpdate(DragUpdateDetails d) {
+    _edgeBackDx += d.delta.dx;
+  }
+
+  void _edgeBackEnd(DragEndDetails d) {
+    final vx = d.velocity.pixelsPerSecond.dx;
+    _edgeBackDrag = false;
+    // 右滑超过 70dp，或快速右甩（>24dp 且 >350dp/s）即返回，
+    // 走与返回按钮相同的退出路径（含画中画；加载中无视频
+    // 直接 pop，后台解析靠 mounted 检查收尾不回填）。
+    if (_edgeBackDx > 70 || (_edgeBackDx > 24 && vx > 350)) {
+      unawaited(_exitWithPip());
+    }
+    _edgeBackDx = 0;
+  }
+
+  void _edgeBackCancel() {
+    _edgeBackDrag = false;
+    _edgeBackDx = 0;
+  }
+
+  /// 给加载中/报错页套左边缘右滑返回（translucent 不挡
+  /// 返回/重试按钮的点按，横滑才接管）。
+  Widget _withEdgeBack(Widget child) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: (d) => _edgeBackStart(d.localPosition.dx),
+      onHorizontalDragUpdate: (d) {
+        if (_edgeBackDrag) _edgeBackUpdate(d);
+      },
+      onHorizontalDragEnd: (d) {
+        if (_edgeBackDrag) _edgeBackEnd(d);
+      },
+      onHorizontalDragCancel: _edgeBackCancel,
+      child: child,
+    );
+  }
+
   void _onPipEvent(PipEvent event) {
     final v = _video;
     if (event == PipEvent.willStart) {
@@ -2674,9 +2735,10 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 解析超时：单线路 12 秒判死自动试下一线路，不再在
-  /// 详情页干等源站 30 秒+ 才提示失败。
-  static const _resolveTimeout = Duration(seconds: 12);
+  /// 解析超时：有备用线路 9 秒判死自动试下一线路；只有
+  /// 一条线路给 12 秒（切了也没下一条）。不再干等 30 秒+。
+  static const _resolveTimeout = Duration(seconds: 9);
+  static const _resolveTimeoutSingle = Duration(seconds: 12);
 
   Future<void> _playEpisode(int lineIdx, int epIdx) async {
     if (!_hasContext || _switching) return;
@@ -2743,10 +2805,12 @@ class _PlayerPageState extends State<PlayerPage>
             main = cands.first;
             fallbacks = cands.skip(1).toList();
           } else {
+            final resolveTimeout =
+                order.length > 1 ? _resolveTimeout : _resolveTimeoutSingle;
             final r = await widget.resolver!(line, epName, rawUrl).timeout(
-                _resolveTimeout,
+                resolveTimeout,
                 onTimeout: () => throw Exception(
-                    '解析超时（${_resolveTimeout.inSeconds} 秒），源站响应太慢'));
+                    '解析超时（${resolveTimeout.inSeconds} 秒），源站响应太慢'));
             if (r == null) throw Exception('播放页无直链（源可能失效）');
             main = r;
           }
@@ -2758,7 +2822,7 @@ class _PlayerPageState extends State<PlayerPage>
               _isTransientNetworkError('$e')) {
             _hint('网络偶发中断，正在重新解析「$line」…');
             await Future<void>.delayed(
-                const Duration(milliseconds: 700));
+                const Duration(milliseconds: 300));
             if (!mounted) return;
             continue;
           }
@@ -2849,7 +2913,7 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   /// 播放中后台预解析下一集+预热清单：自动连播/手动下一集
-  /// 时解析已完成，只剩播放器初始化。延迟 4 秒等当前集起播
+  /// 时解析已完成，只剩播放器初始化。延迟 2 秒等当前集起播
   /// 稳定再跑，不抢首播带宽/JS 队列；失败静默（真切集时
   /// 走原路径重试）。Emby 候选链不预（会起转码会话）。
   void _prefetchNextEpisode(int lineIdx, int epIdx) {
@@ -2858,7 +2922,7 @@ class _PlayerPageState extends State<PlayerPage>
     final (line, eps) = widget.lines[lineIdx];
     if (epIdx + 1 >= eps.length) return;
     final (epName, rawUrl) = eps[epIdx + 1];
-    Future<void>.delayed(const Duration(seconds: 4), () async {
+    Future<void>.delayed(const Duration(seconds: 2), () async {
       if (!mounted || _switching) return;
       try {
         final r = await widget.resolver!(line, epName, rawUrl);
@@ -3025,6 +3089,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   void _armHideTimer() {
     _hideTimer?.cancel();
+    _hintTimer?.cancel();
     if (_controls.autoHideSec <= 0) return; // 不隐藏
     _hideTimer = Timer(Duration(seconds: _controls.autoHideSec), () {
       if (mounted && (_video?.value.isPlaying ?? false)) {
@@ -3108,10 +3173,26 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   void _hint(String text) {
+    _hintTimer?.cancel();
+    _hintTimer = null;
     setState(() => _gestureHint = text);
   }
 
+  /// 短提示：最多停留 2.5 秒自动消失（切换内核等）。
+  /// 旧版切换提示一直挂到起播成功/失败，初始化等 15–25 秒
+  /// 就遮画面那么久；现在到时自收，缓冲指示照常显示进度。
+  void _hintTransient(String text) {
+    _hint(text);
+    _hintTimer = Timer(const Duration(milliseconds: 2500), () {
+      if (mounted && _gestureHint == text) {
+        setState(() => _gestureHint = null);
+      }
+    });
+  }
+
   void _clearHint() {
+    _hintTimer?.cancel();
+    _hintTimer = null;
     if (mounted) setState(() => _gestureHint = null);
   }
 
@@ -3564,7 +3645,7 @@ class _PlayerPageState extends State<PlayerPage>
     final cues = SubtitleTranslate.parse(content);
     if (cues.isEmpty) {
       if (_activeKernel != PlayerKernel.mpv) {
-        _hint('切换 MPV 内核加载字幕…');
+        _hintTransient('切换 MPV 加载字幕…');
         await _switchKernel(PlayerKernel.mpv);
       }
       final ok = await _video?.setExternalSubtitle(uri, title: name) ?? false;
@@ -4208,9 +4289,9 @@ class _PlayerPageState extends State<PlayerPage>
                         subtitle: k.desc,
                         checked: _kernelOverride != null && _activeKernel == k,
                         onTap: () => closeThen(() => _switchKernel(k))),
-                note('KSPlayer / AetherEngine 原生侧需 CI 注入，未注入的构建选它会'
-                    '自动切 MPV 不崩。AetherEngine 需 iOS 17.4+，倍速上限 2x。'
-                    '手动选只影响本页，默认内核在设置里改。'),
+                note('KSPlayer / AetherEngine 本构建未注入：自动切换不会进它们，'
+                    '手动选会失败并自动回退 MPV/系统。AetherEngine 需 iOS 17.4+，'
+                    '倍速上限 2x。手动选只影响本页，默认内核在设置里改。'),
               ];
 
           List<Widget> infoPage() => [
@@ -4276,7 +4357,7 @@ class _PlayerPageState extends State<PlayerPage>
                                     : 'main'),
                           )
                         else
-                          const SizedBox(width: 48),
+                          const SizedBox(width: 32),
                         Expanded(
                           child: Text(titles[page] ?? '设置',
                               textAlign: TextAlign.center,
@@ -5025,6 +5106,8 @@ class _PlayerPageState extends State<PlayerPage>
       case 'screenshot':
         // 与投屏/小窗等 IconButton 一致（图标 22），不再用大玻璃圆钮
         return IconButton(
+          padding: EdgeInsets.zero,
+          constraints: BoxConstraints.tightFor(width: 32, height: 32),
           tooltip: '截图',
           icon: const Icon(Icons.photo_camera_outlined,
               color: Colors.white, size: 22),
@@ -5043,16 +5126,22 @@ class _PlayerPageState extends State<PlayerPage>
         );
       case 'cast':
         return IconButton(
+          padding: EdgeInsets.zero,
+          constraints: BoxConstraints.tightFor(width: 32, height: 32),
           tooltip: _castDevice != null ? '投屏中：${_castDevice!.name}' : '投屏',
           icon: Icon(
               _castDevice != null ? Icons.cast_connected : Icons.cast,
-              color: _castDevice != null ? Colors.tealAccent : Colors.white),
+              color: _castDevice != null ? Colors.tealAccent : Colors.white,
+              size: 22),
           onPressed: _showCastSheet,
         );
       case 'pip':
         return IconButton(
+          padding: EdgeInsets.zero,
+          constraints: BoxConstraints.tightFor(width: 32, height: 32),
           tooltip: '画中画',
-          icon: const Icon(Icons.picture_in_picture_alt, color: Colors.white),
+          icon: const Icon(Icons.picture_in_picture_alt,
+              color: Colors.white, size: 22),
           // Emby 延迟 PiP 未 setup 时也可点，_startPip 内先 setup
           onPressed: _pipCanStart &&
                   (_pipReadyForCurrent || _isEmbyStream(_url))
@@ -5061,10 +5150,13 @@ class _PlayerPageState extends State<PlayerPage>
         );
       case 'fullscreen':
         return IconButton(
+          padding: EdgeInsets.zero,
+          constraints: BoxConstraints.tightFor(width: 32, height: 32),
           tooltip: _landscape ? '退出全屏' : '转屏/全屏',
           icon: Icon(
               _landscape ? Icons.fullscreen_exit : Icons.fullscreen,
-              color: Colors.white),
+              color: Colors.white,
+              size: 22),
           onPressed: _toggleFullscreen,
         );
       default:
@@ -5450,7 +5542,7 @@ class _PlayerPageState extends State<PlayerPage>
       backgroundColor: Colors.black,
       body: SafeArea(
         child: _error != null
-            ? Stack(
+            ? _withEdgeBack(Stack(
                 children: [
                   Positioned(
                     top: 0,
@@ -5489,9 +5581,9 @@ class _PlayerPageState extends State<PlayerPage>
                     ),
                   ),
                 ],
-              )
+              ))
             : v == null
-                ? Stack(
+                ? _withEdgeBack(Stack(
                     children: [
                       Positioned(
                         top: 0,
@@ -5524,7 +5616,7 @@ class _PlayerPageState extends State<PlayerPage>
                       ),
                     ),
                     ],
-                  )
+                  ))
                 : LayoutBuilder(
                     builder: (ctx, constraints) =>
                         _buildPlayer(ctx, v, constraints.maxWidth),
@@ -5760,12 +5852,8 @@ class _PlayerPageState extends State<PlayerPage>
             });
           },
           onHorizontalDragStart: (d) {
-            // 左边缘（24dp 内）起手右滑 = 返回，与横滑 seek 互斥；
-            // 锁定状态不返回，防误触退出。
-            _edgeBackDrag =
-                !_locked && _pointers.length <= 1 && d.localPosition.dx <= 24;
-            _edgeBackDx = 0;
-            if (_edgeBackDrag) return;
+            // 左边缘起手右滑 = 返回，与横滑 seek 互斥（见 _edgeBackStart）。
+            if (_edgeBackStart(d.localPosition.dx)) return;
             if (!_controls.horizontalSeek) return;
             if (_locked || _pointers.length > 1) return;
             if (_controls.hapticSlideSeek) {
@@ -5778,7 +5866,7 @@ class _PlayerPageState extends State<PlayerPage>
           },
           onHorizontalDragUpdate: (d) {
             if (_edgeBackDrag) {
-              _edgeBackDx += d.delta.dx;
+              _edgeBackUpdate(d);
               return;
             }
             if (!_draggingSeek || dur == Duration.zero) return;
@@ -5792,14 +5880,7 @@ class _PlayerPageState extends State<PlayerPage>
           },
           onHorizontalDragEnd: (d) {
             if (_edgeBackDrag) {
-              final vx = d.velocity.pixelsPerSecond.dx;
-              _edgeBackDrag = false;
-              // 右滑超过 70dp，或快速右甩（>24dp 且 >350dp/s）即返回，
-              // 走与返回按钮相同的退出路径（含画中画）。
-              if (_edgeBackDx > 70 || (_edgeBackDx > 24 && vx > 350)) {
-                unawaited(_exitWithPip());
-              }
-              _edgeBackDx = 0;
+              _edgeBackEnd(d);
               return;
             }
             if (_seekPreview != null) _seekTo(_seekPreview!);
@@ -5807,8 +5888,7 @@ class _PlayerPageState extends State<PlayerPage>
             _draggingSeek = false;
           },
           onHorizontalDragCancel: () {
-            _edgeBackDrag = false;
-            _edgeBackDx = 0;
+            _edgeBackCancel();
             if (_seekPreview != null) {
               setState(() => _seekPreview = null);
             }
@@ -5935,24 +6015,31 @@ class _PlayerPageState extends State<PlayerPage>
           },
           ),
         ),
-        // 手势提示
+        // 手势/切换提示：小胶囊、限宽，放在画面中上部，
+        // 不与居中的缓冲指示重叠（旧版 16pt 全宽长条压画面）。
         if (_gestureHint != null)
-          Center(
+          Align(
+            alignment: const Alignment(0, -0.38),
             child: IgnorePointer(
               child: Container(
+                constraints: const BoxConstraints(maxWidth: 260),
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 decoration: BoxDecoration(
                   color: Colors.black54,
-                  borderRadius: BorderRadius.circular(8),
+                  borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(_gestureHint!,
-                    style: const TextStyle(color: Colors.white, fontSize: 16)),
+                    textAlign: TextAlign.center,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 13)),
               ),
             ),
           ),
         if (_switching)
-          const Center(child: CircularProgressIndicator()),
+          const Center(
+              child: IgnorePointer(child: CircularProgressIndicator())),
         // seek/缓冲指示：转圈+文案，明确在加载而非卡死
         if (!_switching && (_seeking || v.value.isBuffering))
           Center(
@@ -6086,12 +6173,19 @@ class _PlayerPageState extends State<PlayerPage>
                       ],
                     ),
                   ),
-                  // 操作行：关闭/投屏/转屏/刷新 | 小窗/截图/倍速
-                  Row(
+                  // 操作行：左关闭/投屏/转屏/刷新，右小窗/截图/设置，
+                  // 统一 32 宽紧凑间距（默认 IconButton 48 太散）
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
                     children: [
                       IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            BoxConstraints.tightFor(width: 32, height: 32),
                         tooltip: '关闭',
-                        icon: const Icon(Icons.close, color: Colors.white),
+                        icon: const Icon(Icons.close,
+                            color: Colors.white, size: 22),
                         onPressed: () => Navigator.pop(context),
                       ),
                       if (_controls.buttonVisible('cast'))
@@ -6099,8 +6193,12 @@ class _PlayerPageState extends State<PlayerPage>
                       if (_controls.buttonVisible('fullscreen'))
                         _customButton('fullscreen', v),
                       IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            BoxConstraints.tightFor(width: 32, height: 32),
                         tooltip: '刷新',
-                        icon: const Icon(Icons.refresh, color: Colors.white),
+                        icon: const Icon(Icons.refresh,
+                            color: Colors.white, size: 22),
                         onPressed: _refreshCurrent,
                       ),
                       if (_adsStrippedSec > 0)
@@ -6128,13 +6226,14 @@ class _PlayerPageState extends State<PlayerPage>
                       IconButton(
                         padding: EdgeInsets.zero,
                         constraints:
-                            BoxConstraints.tightFor(width: 38, height: 38),
+                            BoxConstraints.tightFor(width: 32, height: 32),
                         tooltip: '播放设置',
                         icon: const Icon(Icons.settings_outlined,
-                            color: Colors.white, size: 23),
+                            color: Colors.white, size: 22),
                         onPressed: _showPlaybackSettings,
                       ),
                     ],
+                    ),
                   ),
                 ],
               ),
@@ -6183,25 +6282,27 @@ class _PlayerPageState extends State<PlayerPage>
                   // 信息行：左流信息，右音轨/字幕/弹幕/更多
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
-                    child: Row(
+                    child: SizedBox(
+                      height: 32,
+                      child: Row(
                       children: [
                         Expanded(
-                          // 精简媒体信息：只随点屏控制栏显示，
-                          // 在进度条左上方原信息行位置；网速仍在顶栏原位
+                          // 精简媒体信息一排：只随点屏控制栏显示，
+                          // 在进度条左上方；网速仍在顶栏原位
                           child: Text(
                               _controls.showVideoInfo
                                   ? _conciseMediaInfoLabel(v)
                                   : '',
-                              maxLines: 2,
+                              maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
                                   color: Colors.white70,
-                                  fontSize: 12,
-                                  height: 1.25)),
+                                  fontSize: 11.5,
+                                  height: 1)),
                         ),
                         IconButton(
                           padding: EdgeInsets.zero,
-                          constraints: BoxConstraints.tightFor(width: 34, height: 34),
+                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
                           tooltip: '音轨',
                           icon: const Icon(Icons.audiotrack,
                               color: Colors.white, size: 22),
@@ -6209,7 +6310,7 @@ class _PlayerPageState extends State<PlayerPage>
                         ),
                         IconButton(
                           padding: EdgeInsets.zero,
-                          constraints: BoxConstraints.tightFor(width: 34, height: 34),
+                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
                           tooltip: '字幕轨',
                           icon: const Icon(Icons.subtitles_outlined,
                               color: Colors.white, size: 22),
@@ -6244,9 +6345,11 @@ class _PlayerPageState extends State<PlayerPage>
                             child: InkWell(
                               onTap: _showDanmakuSettings,
                               onLongPress: _toggleDanmaku,
-                              child: Padding(
-                                padding: const EdgeInsets.all(2),
-                                child: Container(
+                              child: SizedBox(
+                                width: 32,
+                                height: 32,
+                                child: Center(
+                                  child: Container(
                                 width: 20,
                                 height: 20,
                                 alignment: Alignment.center,
@@ -6268,6 +6371,7 @@ class _PlayerPageState extends State<PlayerPage>
                                             ? null
                                             : TextDecoration.lineThrough,
                                         decorationColor: Colors.white38)),
+                                  ),
                                 ),
                               ),
                             ),
@@ -6290,7 +6394,7 @@ class _PlayerPageState extends State<PlayerPage>
                               ),
                           ],
                           child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            padding: const EdgeInsets.symmetric(horizontal: 4),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -6308,7 +6412,7 @@ class _PlayerPageState extends State<PlayerPage>
                           padding: EdgeInsets.zero,
                           tooltip: '更多',
                           icon: const Icon(Icons.more_horiz,
-                              color: Colors.white),
+                              color: Colors.white, size: 22),
                           onSelected: (action) {
                             switch (action) {
                               case 'download':
@@ -6353,6 +6457,7 @@ class _PlayerPageState extends State<PlayerPage>
                           ],
                         ),
                       ],
+                      ),
                     ),
                   ),
                   // 播放行（进度条上方）：锁 | 上集/播放暂停/下集 | 选集
@@ -6360,7 +6465,7 @@ class _PlayerPageState extends State<PlayerPage>
                     children: [
                       IconButton(
                         padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(width: 36, height: 36),
+                        constraints: BoxConstraints.tightFor(width: 32, height: 32),
                         tooltip: '锁定',
                         icon:
                             const Icon(Icons.lock_open, color: Colors.white),
@@ -6372,7 +6477,7 @@ class _PlayerPageState extends State<PlayerPage>
                       const Spacer(),
                       IconButton(
                         padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(width: 36, height: 36),
+                        constraints: BoxConstraints.tightFor(width: 32, height: 32),
                         tooltip: '上一集',
                         icon: Icon(Icons.skip_previous,
                             color:
@@ -6388,14 +6493,14 @@ class _PlayerPageState extends State<PlayerPage>
                             : null,
                         child: IconButton(
                         padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(width: 40, height: 40),
+                        constraints: BoxConstraints.tightFor(width: 36, height: 36),
                         tooltip: v.value.isPlaying ? '暂停' : '播放',
                         icon: Icon(
                             v.value.isPlaying
                                 ? Icons.pause
                                 : Icons.play_arrow,
                             color: Colors.white,
-                            size: 36),
+                            size: 32),
                         onPressed: () {
                           v.value.isPlaying ? v.pause() : v.play();
                           _armHideTimer();
@@ -6405,7 +6510,7 @@ class _PlayerPageState extends State<PlayerPage>
                       if (_controls.buttonVisible('next'))
                         IconButton(
                           padding: EdgeInsets.zero,
-                          constraints: BoxConstraints.tightFor(width: 36, height: 36),
+                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
                           tooltip: '下一集',
                           icon: Icon(Icons.skip_next,
                               color:
@@ -6420,7 +6525,7 @@ class _PlayerPageState extends State<PlayerPage>
                           _buttonAvailable('episodes'))
                         IconButton(
                           padding: EdgeInsets.zero,
-                          constraints: BoxConstraints.tightFor(width: 36, height: 36),
+                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
                           tooltip: '选集',
                           icon: const Icon(Icons.format_list_bulleted,
                               color: Colors.white),
@@ -6430,16 +6535,20 @@ class _PlayerPageState extends State<PlayerPage>
                         const SizedBox(width: 48),
                     ],
                   ),
-                  // 进度行移到最底部（参考截图）：当前时间 + 进度条 + 总时长，
-                  // 徽标/配置/播放行都在它上方、整体下移贴安全区
-                  Row(
+                  // 进度行在最底部：离底留 16 不贴边；滑杆压到 28 高，
+                  // 音轨行随之整体下移、离进度条更近
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: Row(
                     children: [
                       const SizedBox(width: 16),
                       Text(_fmt(pos.inSeconds),
                           style: const TextStyle(
                               color: Colors.white, fontSize: 13)),
                       Expanded(
-                        child: SliderTheme(
+                        child: SizedBox(
+                          height: 28,
+                          child: SliderTheme(
                           data: SliderTheme.of(context).copyWith(
                             trackHeight: 2,
                             thumbShape: const RoundSliderThumbShape(
@@ -6530,6 +6639,7 @@ class _PlayerPageState extends State<PlayerPage>
                                 ),
                             ],
                           ),
+                          ),
                         ),
                       ),
                       Text(_progressRightLabel(pos, dur),
@@ -6537,6 +6647,7 @@ class _PlayerPageState extends State<PlayerPage>
                               color: Colors.white, fontSize: 13)),
                       const SizedBox(width: 16),
                     ],
+                    ),
                   ),
                 ],
               ),

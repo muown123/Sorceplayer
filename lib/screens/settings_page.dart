@@ -749,9 +749,11 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                           }
                         : null,
                     title: Text(k.label),
-                    subtitle: Text(k.available
-                        ? k.desc
-                        : '${k.desc}（当前平台不可用）'),
+                    subtitle: Text(!k.available
+                        ? '${k.desc}（当前平台不可用）'
+                        : k.autoAvailable
+                            ? k.desc
+                            : '${k.desc}（本构建未注入，选它自动回退 MPV）'),
                   ),
                   if (k != PlayerKernel.values.last)
                     const Divider(height: 1),
@@ -759,7 +761,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                 const Padding(
                   padding: EdgeInsets.fromLTRB(16, 8, 16, 12),
                   child: Text(
-                    '播放中也可在右下「更多」里手动换内核；某内核播放失败会自动切换其他内核重试。',
+                    '播放中也可在右下「更多」里手动换内核；失败只在已注入的 MPV/系统间自动切换，Emby 直链优先 MPV。',
                     style: TextStyle(fontSize: 12),
                   ),
                 ),

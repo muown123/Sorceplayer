@@ -5,8 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../services/cloud_drives.dart';
+import '../widgets/cloud_icons.dart';
 import '../widgets/confirm_delete.dart';
 import 'player_page.dart';
+import 'tianyi_web_login.dart';
 import 'yidong_web_login.dart';
 
 /// 各网盘：扫码 / 账号密码 / Cookie / token 登录 +
@@ -137,14 +139,17 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
 
   Future<void> _webLogin() async {
     if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-      return _toast('桌面端没有内置网页登录，请在下方粘贴 Authorization');
+      return _toast('桌面端没有内置网页登录，请在下方粘贴凭据');
     }
     final ok = await Navigator.push<bool>(
       context,
-      MaterialPageRoute(builder: (_) => const YidongWebLoginPage()),
+      MaterialPageRoute(
+          builder: (_) => widget.kind == CloudKind.tianyi
+              ? const TianyiWebLoginPage()
+              : const YidongWebLoginPage()),
     );
     if (ok == true && mounted) {
-      _toast('移动云盘登录成功');
+      _toast('${widget.kind.label}登录成功');
       widget.onDone();
     }
   }
@@ -207,8 +212,13 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          Icon(k == CloudKind.xunlei ? Icons.bolt : Icons.cloud,
-              size: 56, color: cs.primary),
+          Center(
+              child: BrandIcon(k.name,
+                  size: 56,
+                  fallback: Icon(
+                      k == CloudKind.xunlei ? Icons.bolt : Icons.cloud,
+                      size: 56,
+                      color: cs.primary))),
           const SizedBox(height: 8),
           Text(k.label,
               textAlign: TextAlign.center,
@@ -271,12 +281,17 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
             const SizedBox(height: 20),
             FilledButton.icon(
               onPressed: _busy ? null : _webLogin,
-              icon: const Icon(Icons.sms),
-              label: const Text('网页短信登录'),
+              icon: Icon(
+                  k == CloudKind.tianyi ? Icons.language : Icons.sms),
+              label: Text(k == CloudKind.tianyi ? '网页登录' : '网页短信登录'),
             ),
             const SizedBox(height: 8),
-            Text('打开移动云盘官方登录页，用手机号+验证码登录，'
-                '登录后自动返回并保存授权（只存本机）。',
+            Text(
+                k == CloudKind.tianyi
+                    ? '打开天翼云盘官方登录页，扫码/短信/账号登录，'
+                        '登录后自动抓取 Cookie 并保存（只存本机），不用手动复制。'
+                    : '打开移动云盘官方登录页，用手机号+验证码登录，'
+                        '登录后自动返回并保存授权（只存本机）。',
                 style: TextStyle(color: cs.onSurfaceVariant)),
             const SizedBox(height: 24),
             const Divider(),

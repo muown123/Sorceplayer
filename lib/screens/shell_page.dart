@@ -12,6 +12,7 @@ import '../services/cover_image.dart';
 import '../services/discover_layout.dart';
 import '../services/favorites.dart';
 import '../services/icon_library.dart';
+import '../services/live.dart';
 import '../services/media_sources.dart';
 import '../services/offline.dart';
 import '../services/plugin_registry.dart';
@@ -172,14 +173,11 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
           }
           return false;
         },
-        child: Column(
+        // 追剧提醒浮在顶部，不占布局；否则外壳 SafeArea 与各页
+        // AppBar/SafeArea 重复吃状态栏高度，标题上方多出一大截空白。
+        child: Stack(
           children: [
-            // 追剧到期提醒：无到期时高度为 0，不占位。
-            const SafeArea(
-              bottom: false,
-              child: TrackReminderBanner(),
-            ),
-            Expanded(
+            Positioned.fill(
               child: IndexedStack(
         index: _index,
         children: [
@@ -200,6 +198,15 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
             onGoTab: (i) => _goTab(BottomBarConfig.defaultOrder[i]),
           ),
         ],
+              ),
+            ),
+            const Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              child: SafeArea(
+                bottom: false,
+                child: TrackReminderBanner(),
               ),
             ),
           ],
@@ -429,7 +436,11 @@ Future<void> _openFav(BuildContext context, FavEntry f) async {
             url: url,
             record: false,
             sourceName: f.sourceName,
-            historyKind: 'live');
+            historyKind: 'live',
+            lines: [
+              ('线路1', [(f.title, url)])
+            ],
+            resolver: (line, ep, raw) => LiveParser.resolvePlay(raw));
       }
     case 'music':
       if (e != null && e['plugin'] is Map && e['track'] is Map) {
@@ -1635,7 +1646,10 @@ class _HomePageState extends State<_HomePage> {
         behavior: HitTestBehavior.translucent,
         onLongPress: onLongPress,
         child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
+        // 标题与下方网格紧贴（2026-12-21 截图红标大空）：
+        // 上 20→12、下 10→2，且「更多」按钮压到 32 高，
+        // 否则按钮默认 48 高把标题行撑高、上下各多出一截空。
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
         child: Row(
           children: [
             Expanded(
@@ -1643,23 +1657,24 @@ class _HomePageState extends State<_HomePage> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                      fontSize: 20, fontWeight: FontWeight.w700)),
+                      fontSize: 20, height: 1.1, fontWeight: FontWeight.w700)),
             ),
             if (onMore != null)
               TextButton(
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(0, 32),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.compact,
+                ),
                 onPressed: onMore,
                 child: const Row(mainAxisSize: MainAxisSize.min, children: [
                   Text('更多'),
                   Icon(Icons.chevron_right, size: 18),
                 ]),
               ),
-            if (onLongPress != null)
-              Text('长按关闭',
-                  style: TextStyle(
-                      fontSize: 11,
-                      color: Theme.of(context)
-                          .colorScheme
-                          .onSurfaceVariant)),
+            // 长按关闭分区的功能保留，但不显示「长按关闭」提示文字
+            // （2026-12-21 他截图指出不需要出现该提示）。
           ],
         ),
         ),
@@ -1725,11 +1740,14 @@ class _HomePageState extends State<_HomePage> {
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
           child: GridView.builder(
+            // 嵌套网格必须显式零 padding：不写会默认吃 MediaQuery
+            // 状态栏高度，标题与海报间多出一截大空（2026-12-21 截图）。
+            padding: EdgeInsets.zero,
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: posterColumns(context),
-              mainAxisSpacing: 16,
+              mainAxisSpacing: 12,
               crossAxisSpacing: 12,
               childAspectRatio: 0.52,
             ),
@@ -1873,6 +1891,52 @@ class _HomePageState extends State<_HomePage> {
     }
   }
 
+  /// 媒体入口竖状卡：宽高比 0.85（高大于宽），图标在上、
+  /// 名称在下单行居中。底色沿用原胶囊按钮的 primary 半透明，
+  /// 圆角收为卡片式 18，深浅两模式都带细亮边。
+  Widget _mediaEntryCard(IconData icon, String label, VoidCallback onTap) {
+    final cs = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final radius = BorderRadius.circular(18);
+    return AspectRatio(
+      aspectRatio: 0.85,
+      child: Material(
+        color: cs.primary.withValues(alpha: 0.82),
+        borderRadius: radius,
+        child: InkWell(
+          borderRadius: radius,
+          onTap: onTap,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: radius,
+              border: Border.all(
+                color: Colors.white.withValues(alpha: dark ? 0.38 : 0.85),
+                width: 1.0,
+              ),
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, size: 27, color: cs.onPrimary),
+                const SizedBox(height: 8),
+                Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onPrimary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 媒体入口分区：四个快捷入口，样式同样可换。
   Widget _mediaSection(DiscoverSection sec) {
     final entries = <(IconData, String, VoidCallback)>[
@@ -1903,42 +1967,53 @@ class _HomePageState extends State<_HomePage> {
     ];
     switch (sec.style) {
       case DiscoverStyle.hScroll:
-        // 一排四个 tonal 按钮：一排四个 tonal 按钮。
+        // 一排四个竖状卡（2026-12-21 截图要求）：图标在上、名称在下
+        // 单行，不再用横向胶囊按钮把「音乐」挤成上下两字。
+        // 与上方只留 12dp 间距（有间距、不留大空；上方网格已零
+        // padding，不再叠加状态栏高度）。宽屏限宽，卡保持竖状。
         return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: Row(
-            children: [
-              for (final (icon, label, onTap) in entries)
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: FilledButton.tonalIcon(
-                      onPressed: onTap,
-                      icon: Icon(icon),
-                      label: Text(label),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 480),
+              child: Row(
+                children: [
+                  for (var i = 0; i < entries.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    Expanded(
+                      child: _mediaEntryCard(
+                          entries[i].$1, entries[i].$2, entries[i].$3),
                     ),
-                  ),
-                ),
-            ],
+                  ],
+                ],
+              ),
+            ),
           ),
         );
       case DiscoverStyle.grid:
+        // 网格样式同样四个竖状卡一排，与默认样式一致。
         return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: isWide(context) ? 4 : 2,
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: 2.4,
-            ),
-            itemCount: entries.length,
-            itemBuilder: (ctx, i) => FilledButton.tonalIcon(
-              onPressed: entries[i].$3,
-              icon: Icon(entries[i].$1),
-              label: Text(entries[i].$2),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 480),
+              child: GridView.builder(
+                // 嵌套网格必须显式零 padding：不写会默认吃 MediaQuery
+                // 状态栏高度，标题与海报间多出一截大空（2026-12-21 截图）。
+                padding: EdgeInsets.zero,
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate:
+                    const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 4,
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 0.85,
+                ),
+                itemCount: entries.length,
+                itemBuilder: (ctx, i) => _mediaEntryCard(
+                    entries[i].$1, entries[i].$2, entries[i].$3),
+              ),
             ),
           ),
         );
@@ -1985,7 +2060,7 @@ class _HomePageState extends State<_HomePage> {
   Widget _smallHScroll(List<_DiscoverItem> items) {
     final list = items.take(20).toList();
     return SizedBox(
-      height: 176,
+      height: 170,
       child: ListView.separated(
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -2060,6 +2135,10 @@ class _HomePageState extends State<_HomePage> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       content: Text('已关闭首页「$name」，可在设置→首页设置重开'),
+      // 带 action 的 SnackBar 默认 persist=true 会一直挂着不消失
+      // （2026-12-21 真机截图），明确 4 秒自动收起。
+      duration: const Duration(seconds: 4),
+      persist: false,
       action: SnackBarAction(
         label: '撤销',
         onPressed: () async {
@@ -2323,10 +2402,10 @@ class _HomePageState extends State<_HomePage> {
     }
 
     return SizedBox(
-      height: 62,
+      height: 56,
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(16, 14, 6, 4),
+        padding: const EdgeInsets.fromLTRB(16, 10, 6, 2),
         children: [
           capsule('最新', _homeCatId == null, () => _pickCategory(null)),
           for (final cat in _homeCats)
@@ -2399,13 +2478,15 @@ class _HomePageState extends State<_HomePage> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 10),
             child: GridView.builder(
+              // 同上：源分区网格零 padding，标题紧贴海报。
+              padding: EdgeInsets.zero,
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: isWide(context) ? posterColumns(context) : 3,
                 childAspectRatio: 0.47,
                 crossAxisSpacing: 8,
-                mainAxisSpacing: 12,
+                mainAxisSpacing: 10,
               ),
               itemCount: items.length,
               itemBuilder: (ctx, i) {
@@ -2489,7 +2570,7 @@ class _HomePageState extends State<_HomePage> {
             child: ListView(
               physics: const AlwaysScrollableScrollPhysics(),
               // 顶部留出固定顶栏高度，轮播在其下、滚动时透过毛玻璃。
-              padding: const EdgeInsets.only(top: 60),
+              padding: EdgeInsets.only(top: MediaQuery.paddingOf(context).top + 56),
               children: [
                 if (_homeLoading && _homeVods.isEmpty)
                   const Padding(
@@ -2537,7 +2618,7 @@ class _HomePageState extends State<_HomePage> {
             left: 0,
             right: 0,
             child: StickyGlassTopBar(
-                includeTopInset: false, child: _homeTopBar()),
+                child: _homeTopBar()),
           ),
         ]),
       ),
@@ -2644,10 +2725,13 @@ class _MorePageState extends State<_MorePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('更多')),
-      body: GridView.count(
+      body: Column(
+        children: [
+          const CompactRootHeader(title: '更多'),
+          Expanded(
+            child: GridView.count(
         crossAxisCount: cardColumns(context),
-        padding: centeredPadding(context, maxWidth: 980),
+        padding: centeredPadding(context, maxWidth: 980, top: 4),
         mainAxisSpacing: 14,
         crossAxisSpacing: 14,
         childAspectRatio: 1.28,
@@ -2787,6 +2871,9 @@ class _MorePageState extends State<_MorePage> {
             label: '设置',
             gradient: const [Color(0xFF333338), Color(0xFF222226)],
             onTap: () => _push(const SettingsPage()),
+          ),
+        ],
+            ),
           ),
         ],
       ),
@@ -3198,6 +3285,11 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
                       record: false,
                       sourceName: h.sourceName,
                       historyKind: 'live',
+                      lines: [
+                        ('线路1', [(h.title, h.url)])
+                      ],
+                      resolver: (line, ep, raw) =>
+                          LiveParser.resolvePlay(raw),
                     ),
                   ),
                 );

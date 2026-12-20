@@ -6,7 +6,6 @@ import 'package:file_picker/file_picker.dart'
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
-import '../widgets/cloud_icons.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -24,10 +23,6 @@ import '../services/jar_hint.dart';
 import '../services/local_files.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
-import 'emby_page.dart';
-import 'cloud_drive_page.dart';
-import '../services/cloud_drives.dart';
-import 'guangya_page.dart';
 import 'group_picker.dart';
 import 'html_page.dart';
 import 'live_page.dart';
@@ -134,7 +129,9 @@ class _HomePageState extends State<HomePage> {
                   child: const Text('粘贴'),
                 ),
               ),
-              keyboardType: TextInputType.url,
+              keyboardType: TextInputType.multiline,
+              minLines: 1,
+              maxLines: 5,
             ),
             ListTile(
               contentPadding: EdgeInsets.zero,
@@ -234,8 +231,29 @@ class _HomePageState extends State<HomePage> {
   /// Rex/py/js/AList/RSS）进点播订阅。识别/拉取失败时按
   /// 后缀兜底（.py/.m3u），再不行走原订阅流程不阻断添加。
   Future<void> _addSubscription() async {
-    final asked = await _askSource('添加链接', '粘贴任意源链接，自动识别');
+    final asked = await _askSource('添加来源', '粘贴任意包含链接的内容');
     if (asked == null) return;
+    final links = RegExp(r"https?://[^\s<>，。；、）】]+")
+        .allMatches(asked.url)
+        .map((m) => m[0]!.replaceAll(RegExp(r'[.,;]+$'), ''))
+        .toSet()
+        .toList();
+    if (links.length <= 1) {
+      await _addOneSource(links.isEmpty
+          ? asked
+          : asked.copyWith(
+              url: links.single,
+              name: asked.userNamed ? asked.name : links.single));
+      return;
+    }
+    for (final link in links) {
+      await _addOneSource(Subscription(
+          name: link, url: link, group: asked.group));
+    }
+    _toast('已按所选分组导入 ${links.length} 个链接');
+  }
+
+  Future<void> _addOneSource(Subscription asked) async {
     final lowerPath =
         (Uri.tryParse(TvBox.normalizeUrl(asked.url))?.path ?? '')
             .toLowerCase();
@@ -384,7 +402,7 @@ class _HomePageState extends State<HomePage> {
               leading: const Icon(Icons.link),
               title: const Text('添加链接'),
               subtitle: const Text(
-                  '粘贴任意链接自动识别：TVBox/HG/iDuanju/Rex/py/M3U/TXT直播/Venera/Legado/MusicFree/LX/AList/AngelLive/RSS'),
+                  '粘贴任意包含链接的内容自动识别：TVBox · M3U · Venera · Legado · LX Music · AList · AngelLive · RSS · 播客'),
               onTap: () => Navigator.pop(ctx, 'sub'),
             ),
             ListTile(
@@ -877,6 +895,16 @@ class _HomePageState extends State<HomePage> {
           _toast('已识别猫源并保存：猫源是 Node 服务端 bundle，'
               '当前版本引擎待接入，暂不能直接播放');
           return (status, '猫源引擎待接入');
+        }
+        if (zip.format == 'vod') {
+          final status = await _saveSub(Subscription(
+            name: zip.name,
+            url: '${LocalFiles.storedRef(zip.dir)}/${zip.entry}',
+            group: group,
+          ));
+          await _load();
+          _toast('已导入 TVBox 源包「${zip.name}」');
+          return (status, status == 'updated' ? '源包已覆盖更新' : '');
         }
         // 普通 zip：取包内第一个源文件按内容识别
         final inner = zip.files.firstWhere(
@@ -1376,7 +1404,7 @@ class _HomePageState extends State<HomePage> {
   bool _showDisabled = true;
   // 管理默认收起成一个盒子，点开才展开里面的功能。
   bool _manageExpanded = false;
-  // 点播源各分类（订阅/直播/网盘/本地文件/账户/媒体源及组）可点标题旁
+  // 点播源各分类（订阅/直播/媒体源及组；网盘/本地文件/账户已移资源库上方）可点标题旁
   // 箭头收起，免得订阅过多不停下滑；状态落盘记住。
   Set<String> _collapsed = {};
 
@@ -1713,71 +1741,6 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _gridCard(IconData icon, Color color, String title, String subtitle,
-      VoidCallback onTap,
-      {String? iconKey}) {
-    final cs = Theme.of(context).colorScheme;
-    final iconBytes = iconKey == null ? null : cloudIconBytes(iconKey);
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(10, 12, 12, 12),
-        decoration: BoxDecoration(
-          color: cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(20),
-        ),
-        child: Row(
-          children: [
-            if (iconBytes != null)
-              ClipRRect(
-                borderRadius: BorderRadius.circular(7),
-                child: Image.memory(iconBytes,
-                    width: 32,
-                    height: 32,
-                    fit: BoxFit.contain,
-                    filterQuality: FilterQuality.medium),
-              )
-            else
-              Icon(icon, color: color, size: 28),
-            const SizedBox(width: 9),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Text(title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 15, height: 1.2)),
-                  if (subtitle.isNotEmpty)
-                    Text(subtitle,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: 13,
-                            height: 1.25,
-                            color: cs.onSurfaceVariant)),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _grid(List<Widget> cards) {
-    return GridView.count(
-      crossAxisCount: cardColumns(context),
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: 10,
-      crossAxisSpacing: 10,
-      childAspectRatio: 1.95,
-      children: cards,
-    );
-  }
-
   String _hostOf(String url) {
     if (LocalFiles.isLocalRef(url)) return '从文件添加';
     return Uri.tryParse(url)?.host ?? url;
@@ -1891,24 +1854,21 @@ class _HomePageState extends State<HomePage> {
           i
     ];
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('点播源'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: IconButton.filledTonal(
+      body: Column(
+        children: [
+          CompactRootHeader(title: '点播源', actions: [
+            IconButton.filledTonal(
               icon: const Icon(Icons.add),
               onPressed: _showAddMenu,
             ),
-          ),
-        ],
-      ),
-      body: _loading
+          ]),
+          Expanded(
+            child: _loading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
-                padding: centeredPadding(context, maxWidth: 980, top: 8), // 底栏留白
+                padding: centeredPadding(context, maxWidth: 980, top: 6), // 底栏留白
                 children: [
                   Container(
                     padding: const EdgeInsets.all(18),
@@ -1944,8 +1904,9 @@ class _HomePageState extends State<HomePage> {
                                     Colors.redAccent, '${_lives.length}',
                                     '直播列表', '直播')),
                             Expanded(
-                                child: _statCell(Icons.cloud,
-                                    Colors.lightBlue, '0', '网盘', '网盘')),
+                                child: _statCell(Icons.perm_media,
+                                    Colors.lightBlue, '$_mediaTotal', '媒体源',
+                                    '全部')),
                           ],
                         ),
                       ],
@@ -1978,8 +1939,6 @@ class _HomePageState extends State<HomePage> {
                           '漫画',
                           '小说',
                           '听书',
-                          '网盘',
-                          '账户',
                           '管理'
                         ])
                           Padding(
@@ -2168,115 +2127,6 @@ class _HomePageState extends State<HomePage> {
                     ],
                     ],
                   ],
-                  if (show('网盘')) ...[
-                    _sectionHead('网盘', section: '网盘'),
-                    if (!_isCollapsed('网盘')) ...[
-                    _grid([
-                      for (final (kind, icon, color, sub, key) in [
-                        (CloudKind.quark, Icons.cloud, Colors.lightBlue,
-                            '扫码/Cookie', 'quark'),
-                        (CloudKind.uc, Icons.cloud, Colors.orange, 'Cookie',
-                            'uc'),
-                        (CloudKind.pan115, Icons.storage, Colors.teal,
-                            '扫码/Cookie', 'pan115'),
-                        (CloudKind.tianyi, Icons.cloud, Colors.redAccent,
-                            'Cookie', 'tianyi'),
-                        (CloudKind.baidu, Icons.cloud, Colors.indigoAccent,
-                            'Cookie', 'baidu'),
-                        (CloudKind.pikpak, Icons.cloud, Colors.blueAccent,
-                            '账号密码/token', 'pikpak'),
-                        (CloudKind.ali, Icons.cloud,
-                            Colors.deepPurpleAccent, 'refresh_token', 'ali'),
-                        (CloudKind.pan123, Icons.storage, Colors.green,
-                            '账号密码/token', 'pan123'),
-                        (CloudKind.xunlei, Icons.bolt, Colors.blueAccent,
-                            '短信验证码', 'xunlei'),
-                        (CloudKind.yidong, Icons.cloud, Colors.blue,
-                            '网页短信登录', 'yidong'),
-                      ])
-                        _gridCard(icon, color, kind.label, sub,
-                            () => Navigator.push(
-                                context,
-                                MaterialPageRoute(
-                                    builder: (_) =>
-                                        CloudDrivePage(kind: kind))),
-                            iconKey: key),
-                      _gridCard(Icons.wb_sunny, Colors.amber, '光鸭云盘',
-                          '短信/扫码登录',
-                          () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => const GuangyaPage())),
-                          iconKey: 'guangya'),
-                      _gridCard(Icons.dns_rounded, Colors.greenAccent, '资源库',
-                          '独立分类', () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => const EmbyPage()))),
-                    ]),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Text('光鸭短信/扫码；115/夸克扫码；迅雷短信验证码；移动网页短信登录；PikPak/123 账号密码；阿里 refresh_token；UC/百度/天翼 Cookie。凭据只存本机，密码不保存。',
-                          style: TextStyle(color: cs.onSurfaceVariant)),
-                    ),
-                    ],
-                  ],
-                  if (_filter == '全部') ...[
-                    _sectionHead('本地文件', section: '本地文件'),
-                    if (!_isCollapsed('本地文件'))
-                    _grid([
-                      _gridCard(Icons.smartphone, Colors.lightBlue, '本机',
-                          '我的 iPhone', () => openLocalDevice(context)),
-                      _gridCard(Icons.create_new_folder_outlined,
-                          cs.onSurfaceVariant, '添加文件夹', '',
-                          () => addLocalFolder(context)),
-                      _gridCard(Icons.play_circle, Colors.lightBlue, '播放文件',
-                          '', () => playLocalFile(context)),
-                      _gridCard(Icons.photo_library, Colors.blue, '从照片播放',
-                          '', () => playFromPhotos(context)),
-                      _gridCard(Icons.link, Colors.teal, '播放链接',
-                          'm3u8 / mp4 直链', () => playFromLink(context)),
-                    ]),
-                  ],
-                  if (show('账户')) ...[
-                    _sectionHead('账户', section: '账户'),
-                    if (!_isCollapsed('账户'))
-                    _grid([
-                      _gridCard(Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
-                          '免登录看 · 登录提画质',
-                          () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => const SitePage(
-                                      site: Site(
-                                          key: 'bilibili',
-                                          name: '哔哩哔哩',
-                                          type: 14,
-                                          api: 'bilibili://'))))),
-                      _gridCard(Icons.music_note, cs.onSurfaceVariant, '抖音',
-                          '热搜榜 · 点登录填Cookie',
-                          () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => const SitePage(
-                                      site: Site(
-                                          key: 'douyin',
-                                          name: '抖音',
-                                          type: 15,
-                                          api: 'douyin://'))))),
-                      _gridCard(Icons.person, Colors.indigoAccent, '红果短剧',
-                          '需App签名 · 看说明',
-                          () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => const SitePage(
-                                      site: Site(
-                                          key: 'hongguo',
-                                          name: '红果短剧',
-                                          type: 16,
-                                          api: 'hongguo://'))))),
-                    ]),
-                  ],
                   for (final kind in MediaKind.values)
                     if (show(kind.label)) ...[
                       _sectionHead(
@@ -2368,6 +2218,9 @@ class _HomePageState extends State<HomePage> {
                 ],
               ),
             ),
+          ),
+        ],
+      ),
     );
   }
 

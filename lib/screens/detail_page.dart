@@ -1265,7 +1265,8 @@ class _DetailPageState extends State<DetailPage> {
                   children: [
                     ClipRRect(
                       borderRadius: BorderRadius.circular(14),
-                      child: posterUrl.isEmpty
+                      child: posterUrl.isEmpty &&
+                              vod.coverVideoUrl.isEmpty
                           ? Container(
                               width: wide ? 160 : 118,
                               height: wide ? 224 : 165,
@@ -1275,6 +1276,7 @@ class _DetailPageState extends State<DetailPage> {
                             )
                           : CoverImage(
                               url: posterUrl,
+                              videoUrl: vod.coverVideoUrl,
                               headers: posterHeaders,
                               width: wide ? 160 : 118,
                               height: wide ? 224 : 165,

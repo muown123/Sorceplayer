@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart' show FilePickerResult, FileType;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
@@ -54,7 +56,7 @@ Future<List<LocalMediaItem>> scanLocalMedia(String root) async {
   try {
     await for (final e in dir.list(recursive: true, followLinks: false)) {
       if (e is! File) continue;
-      if (e.path.split(Platform.pathSeparator).any((s) => s.startsWith('.'))) {
+      if (e.path.split(Platform.pathSeparator).any((s) => s.startsWith('.') || s == 'private_vault')) {
         continue;
       }
       if (!isLocalImage(e.path) && !isLocalVideo(e.path)) continue;
@@ -570,5 +572,96 @@ Future<void> playFromLink(BuildContext context) async {
         url: link,
       ),
     ),
+  );
+}
+
+
+/// 本地私密：PIN 锁定的私密空间（App 文档目录 private_vault，
+/// 本地文件扫描会跳过它）。首次设置 PIN，之后验证；可导入文件进来。
+Future<void> openLocalPrivate(BuildContext context) async {
+  final saved = await Store.loadJsonList('local_private_pin');
+  final hash = saved.isEmpty ? '' : '${saved.first['hash'] ?? ''}';
+  if (!context.mounted) return;
+  final pin = await showDialog<String>(
+    context: context,
+    builder: (ctx) {
+      final ctl = TextEditingController();
+      return AlertDialog(
+        title: Text(hash.isEmpty ? '设置私密空间 PIN' : '输入 PIN'),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(
+              hintText: hash.isEmpty ? '设置 4-8 位数字 PIN' : '私密空间 PIN'),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+              child: Text(hash.isEmpty ? '设置并进入' : '进入')),
+        ],
+      );
+    },
+  );
+  if (pin == null || pin.isEmpty || !context.mounted) return;
+  final digest = sha256.convert(utf8.encode('sorce-private|$pin')).toString();
+  if (hash.isEmpty) {
+    if (!RegExp(r'^\d{4,8}$').hasMatch(pin)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('PIN 需为 4-8 位数字')));
+      return;
+    }
+    await Store.saveJsonList('local_private_pin', [
+      {'hash': digest}
+    ]);
+  } else if (digest != hash) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('PIN 不对')));
+    return;
+  }
+  final docs = await getApplicationDocumentsDirectory();
+  final vault = Directory('${docs.path}/private_vault');
+  await vault.create(recursive: true);
+  if (!context.mounted) return;
+  final action = await showModalBottomSheet<String>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          leading: const Icon(Icons.lock),
+          title: const Text('打开私密空间'),
+          onTap: () => Navigator.pop(ctx, 'open'),
+        ),
+        ListTile(
+          leading: const Icon(Icons.file_download_outlined),
+          title: const Text('导入文件到私密空间'),
+          subtitle: const Text('复制一份进来，原文件不动'),
+          onTap: () => Navigator.pop(ctx, 'import'),
+        ),
+      ]),
+    ),
+  );
+  if (action == null || !context.mounted) return;
+  if (action == 'import') {
+    final result = await FilePick.pick(
+        type: FileType.custom,
+        allowedExtensions: [..._videoExts, ..._imageExts]);
+    final f = result?.files.single;
+    if (f?.path == null || !context.mounted) return;
+    final name = f!.path!.split(Platform.pathSeparator).last;
+    await File(f.path!).copy('${vault.path}/$name');
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('已导入「$name」到私密空间')));
+  }
+  if (!context.mounted) return;
+  await Navigator.push(
+    context,
+    MaterialPageRoute(
+        builder: (_) => LocalMediaPage(title: '本地私密', root: vault.path)),
   );
 }

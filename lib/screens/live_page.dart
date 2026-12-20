@@ -145,10 +145,7 @@ class _LivePageState extends State<LivePage> {
                                         return AngelLiveSpider.resolvePlay(
                                             raw);
                                       }
-                                      return (
-                                        url: raw,
-                                        headers: const <String, String>{}
-                                      );
+                                      return LiveParser.resolvePlay(raw);
                                     },
                                   ),
                                 ),
