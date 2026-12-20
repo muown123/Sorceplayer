@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
-import 'package:video_player/video_player.dart';
+import '../services/kernel_video_controller.dart';
 
 import '../services/danmaku.dart';
 
@@ -14,7 +14,7 @@ import '../services/danmaku.dart';
 /// - 缓冲/暂停不重绘，同屏多时自动降帧；
 /// - 防挡人：轨道优先顶部，中间人脸带降透明，密度自适应限流。
 class DanmakuOverlay extends StatefulWidget {
-  final VideoPlayerController controller;
+  final KernelVideoController controller;
   final List<DanmakuItem> items;
   final DanmakuSettings settings;
 
