@@ -38,6 +38,7 @@ class DetectedSource {
         'musicfree' => 'MusicFree 音乐源',
         'musicfree-sub' => 'MusicFree 订阅',
         'rss' => 'RSS 订阅',
+        'podcast' => '播客',
         'alist' => 'AList 网盘',
         'angellive' => 'AngelLive 直播源',
         'sqlite' => 'SQLite 本地源库',
@@ -134,10 +135,17 @@ class SourceDetect {
       return const DetectedSource('m3u', 'live');
     }
 
-    // RSS / Atom
+    // RSS / Atom；播客（iTunes 命名空间/音频 enclosure）进听书
     if ((t.startsWith('<?xml') || t.startsWith('<rss') || t.startsWith('<feed')) &&
         (t.contains('<rss') || t.contains('<feed') || t.contains('<channel'))) {
-      return const DetectedSource('rss', 'video');
+      final lower = t.toLowerCase();
+      final podcast = lower.contains('itunes:') ||
+          lower.contains('podcast') ||
+          RegExp(r'<enclosure[^>]+type\s*=\s*["\']audio/', caseSensitive: false).hasMatch(t) ||
+          RegExp(r'<link[^>]+rel\s*=\s*["\']enclosure["\'][^>]+type\s*=\s*["\']audio/', caseSensitive: false).hasMatch(t);
+      return podcast
+          ? const DetectedSource('podcast', 'audiobook')
+          : const DetectedSource('rss', 'video');
     }
 
     // JSON 类
@@ -183,6 +191,14 @@ class SourceDetect {
       if (first['bookSourceName'] != null) {
         return DetectedSource('legado', MediaSources.legadoKindOf(t).name);
       }
+      if ('${first['type'] ?? ''}'.toLowerCase() == 'alist' ||
+          first['server'] is String || first['address'] is String) {
+        return const DetectedSource('alist', 'video');
+      }
+      if ('${first['type'] ?? ''}'.toLowerCase().contains('angellive') ||
+          (first['platform'] != null && first['url'] != null)) {
+        return const DetectedSource('angellive', 'live');
+      }
       if (first['api'] != null || first['name'] != null) {
         return const DetectedSource('tvbox', 'video');
       }
@@ -222,7 +238,7 @@ class SourceDetect {
     {
       final lines = t.split('\n').where((l) => l.trim().isNotEmpty).take(10);
       final hits = lines
-          .where((l) => l.contains(',http') || l.contains('#genre#'))
+          .where((l) => l.contains(',http') || l.contains(',video://') || l.contains('#genre#'))
           .length;
       if (hits >= 2) return const DetectedSource('m3u', 'live');
     }

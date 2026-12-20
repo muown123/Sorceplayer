@@ -10,6 +10,7 @@ import 'package:http/io_client.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'hd_image.dart';
+import 'video_cover.dart';
 
 /// 封面图磁盘缓存：Image.network 只有内存缓存，重启/翻页回来
 /// 全部重下。落盘到文档目录 cover_cache/，30 天有效。
@@ -31,6 +32,10 @@ class CoverImage extends StatefulWidget {
 
   /// 主图加载失败时再试的备用图（如集 still 404 退剧集背景图）。
   final String fallbackUrl;
+
+  /// 播放直链（单条 m3u8/mp4）：封面图本身是假地址/404 时
+  /// （瑟瑟.db 约 95% vod_pic 实测 404）从视频截一帧当封面。
+  final String videoUrl;
   final Map<String, String> headers;
   final double? width;
   final double? height;
@@ -54,6 +59,7 @@ class CoverImage extends StatefulWidget {
     super.key,
     required this.url,
     this.fallbackUrl = '',
+    this.videoUrl = '',
     this.headers = const {},
     this.width,
     this.height,
@@ -219,6 +225,22 @@ class _CoverImageState extends State<CoverImage> {
   bool _failed = false;
   bool _triedFallback = false;
 
+  /// 已加载图片的宽高比（读文件头）：解码宽要按 cover 裁切
+  /// 后的有效尺寸算，横图进竖卡时只按宽度解码高度不够、
+  /// 放大发糊（B站封面糊的主因，见 build）。
+  double _imgAspect = 0;
+
+  Future<double> _aspectOf(File? f) async {
+    if (f == null) return 0;
+    try {
+      final head = await f.openRead(0, 65536).fold<List<int>>(
+          <int>[], (a, b) => a..addAll(b));
+      final d = HdImage.dimensions(Uint8List.fromList(head));
+      if (d.width > 0 && d.height > 0) return d.width / d.height;
+    } catch (_) {}
+    return 0;
+  }
+
   String get _url => CoverImage.normalizeUrl(
       _triedFallback && widget.fallbackUrl.isNotEmpty
           ? widget.fallbackUrl
@@ -235,17 +257,20 @@ class _CoverImageState extends State<CoverImage> {
   @override
   void initState() {
     super.initState();
-    if (_cacheable) _load();
+    if (_cacheable || widget.videoUrl.isNotEmpty) _load();
   }
 
   @override
   void didUpdateWidget(CoverImage old) {
     super.didUpdateWidget(old);
-    if (old.url != widget.url || old.fallbackUrl != widget.fallbackUrl) {
+    if (old.url != widget.url ||
+        old.fallbackUrl != widget.fallbackUrl ||
+        old.videoUrl != widget.videoUrl) {
       _file = null;
       _failed = false;
       _triedFallback = false;
-      if (_cacheable) _load();
+      _imgAspect = 0;
+      if (_cacheable || widget.videoUrl.isNotEmpty) _load();
     }
   }
 
@@ -260,10 +285,27 @@ class _CoverImageState extends State<CoverImage> {
     if (w != null && w.isFinite && w * 3 > target) {
       target = (w * 3).round();
     }
-    if (target < 360) target = 360;
-    if (target > 1080) target = 1080;
+    // 网格/详情封面（cacheWidth>=360）高清下限 720：旧下限
+    // 360/540 时 Emby maxWidth=640、通用 w=500 等都不触发
+    // 升级，竖卡裁切后有效像素不够。小图（头像/图标）不抬。
+    final floor = widget.cacheWidth >= 360 ? 720 : 360;
+    if (target < floor) target = floor;
+    if (target > 1280) target = 1280;
     final uri = Uri.tryParse(url);
     if (uri == null) return const [];
+    // B站 hdslb：直接要 1600x900 90q webp（实测同图
+    // 1280 档默认质量仅 28KB 压缩过重、90q 为 55KB；
+    // 1600/90q 约 70KB）。不走 HdImage 原图推导——原图
+    // jpg 2560 宽 253KB，网格用纯浪费流量。
+    if (uri.host.contains('hdslb.com') && widget.cacheWidth >= 360) {
+      final m = RegExp(r'@(\d+)w').firstMatch(uri.path);
+      final cur = m == null ? 0 : int.parse(m.group(1)!);
+      if (cur >= 1600 && uri.path.contains('q.')) return const [];
+      final base = uri.path.replaceAll(RegExp(r'@[^/]*$'), '');
+      return [
+        uri.replace(path: '$base@1600w_900h_1c_90q.webp').toString()
+      ];
+    }
     final q = Map<String, String>.from(uri.queryParameters);
     // Emby/Jellyfin 图片接口：maxWidth/quality 抬档。
     if (uri.path.contains('/Images/') && q.containsKey('maxWidth')) {
@@ -361,24 +403,42 @@ class _CoverImageState extends State<CoverImage> {
       }
       final area = await _pixelArea(f);
       if (area > 0 && curArea > 0 && area <= curArea) continue;
+      final aspect = await _aspectOf(f);
       if (!mounted || _url != forUrl) return;
-      setState(() => _file = f);
+      setState(() {
+        _file = f;
+        if (aspect > 0) _imgAspect = aspect;
+      });
       return;
     }
   }
 
   Future<void> _load({bool force = false}) async {
     if (force) _failedUntil.remove(_key);
+    // 无封面地址但有播放直链：直接截帧，不走图片下载。
+    if (!_cacheable && widget.videoUrl.isNotEmpty) {
+      final thumb = await VideoCover.thumb(widget.videoUrl);
+      final aspect = await _aspectOf(thumb);
+      if (!mounted) return;
+      setState(() {
+        _file = thumb;
+        _failed = thumb == null;
+        if (aspect > 0) _imgAspect = aspect;
+      });
+      return;
+    }
     final url = _url;
     final hdUrls = _upgradeUrls(url);
     // 高清版已在磁盘缓存：直接用，不先闪一帧低清。
     for (final hd in hdUrls) {
       final cached = await _cachedFile(cacheKey(hd), widget.cacheDirName);
       if (cached != null) {
+        final aspect = await _aspectOf(cached);
         if (!mounted) return;
         setState(() {
           _file = cached;
           _failed = false;
+          if (aspect > 0) _imgAspect = aspect;
         });
         return;
       }
@@ -397,9 +457,18 @@ class _CoverImageState extends State<CoverImage> {
         return;
       }
     }
+    // 封面图下载失败（假地址 404 等）且有播放直链：截帧兜底。
+    var result = f;
+    if (result == null && widget.videoUrl.isNotEmpty) {
+      result = await VideoCover.thumb(widget.videoUrl);
+      if (!mounted) return;
+    }
+    final aspect = await _aspectOf(result);
+    if (!mounted) return;
     setState(() {
-      _file = f;
-      _failed = f == null;
+      _file = result;
+      _failed = result == null;
+      if (aspect > 0) _imgAspect = aspect;
     });
     if (f != null && hdUrls.isNotEmpty) {
       unawaited(_upgradeInBackground(f, hdUrls, url));
@@ -581,17 +650,46 @@ class _CoverImageState extends State<CoverImage> {
 
   @override
   Widget build(BuildContext context) {
-    // 解码宽按显示宽×设备像素比×1.5 过采样：旧实现网格统一
-    // 360 解码 + FilterQuality.low 缩放，海报明显发糊。
-    final dpr = MediaQuery.devicePixelRatioOf(context);
-    var decodeW = widget.cacheWidth;
-    final w = widget.width;
-    if (w != null && w.isFinite) {
-      final want = (w * dpr * 1.5).ceil();
-      if (want > decodeW) decodeW = want;
-    }
-    if (decodeW > 1600) decodeW = 1600;
-    if (!_cacheable) {
+    // 解码宽按实际布局尺寸算（LayoutBuilder）：网格传的
+    // width 多为 double.infinity，旧实现拿不到显示宽、解码
+    // 停在 cacheWidth 默认 540（Emby 网格甚至 360），横图
+    // 解成 540x304 再 cover 裁进竖卡（需约 354x501 物理
+    // 像素）高度被放大 1.6 倍——B站/横版封面糊的主因，
+    // 源图要多大都没用。cover 裁切下解码宽须同时满足
+    // 显示宽与 显示高×图片宽高比，过采样 1.25。
+    return LayoutBuilder(builder: (context, constraints) {
+      final dpr = MediaQuery.devicePixelRatioOf(context);
+      var decodeW = widget.cacheWidth;
+      double? dispW = constraints.maxWidth.isFinite
+          ? constraints.maxWidth
+          : (widget.width != null && widget.width!.isFinite
+              ? widget.width
+              : null);
+      double? dispH = constraints.maxHeight.isFinite
+          ? constraints.maxHeight
+          : (widget.height != null && widget.height!.isFinite
+              ? widget.height
+              : null);
+      if (dispW != null) {
+        final want = (dispW * dpr * 1.25).ceil();
+        if (want > decodeW) decodeW = want;
+      }
+      if (dispH != null && widget.fit == BoxFit.cover) {
+        // 宽高比未知（网络直连兜底）按 4:3 估，避免竖海报
+        // 被按横图过度解码；落盘图上图前已读文件头拿到真值。
+        final aspect = _imgAspect > 0 ? _imgAspect : 4 / 3;
+        final want = (dispH * dpr * 1.25 * aspect).ceil();
+        if (want > decodeW) decodeW = want;
+      }
+      final cap = widget.cacheWidth > 1920 ? widget.cacheWidth : 1920;
+      if (decodeW > cap) decodeW = cap;
+      return _buildImage(decodeW);
+    });
+  }
+
+  Widget _buildImage(int decodeW) {
+    // 截帧封面已落盘时优先显示（无封面地址/假地址走这条）。
+    if (!_cacheable && _file == null && widget.videoUrl.isEmpty) {
       return Image.network(
         _url,
         headers: widget.headers.isEmpty ? null : widget.headers,

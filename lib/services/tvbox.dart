@@ -702,7 +702,7 @@ class TvBox {
             '格式无法识别，请确认文件完整后重新导入');
       }
     }
-    if (isLocal || subPath.endsWith('.py')) {
+    if (subPath.endsWith('.py')) {
       final seg = isLocal
           ? [LocalFiles.fileNameOf(subscriptionUrl)]
           : Uri.tryParse(subscriptionUrl)
@@ -724,14 +724,22 @@ class TvBox {
       ];
     }
     // HGhubX 插件 / WeBox 明文源：先拉原文识别，不是 TVBox 订阅结构。
-    final rawResp = await _client
-        .get(Uri.parse(normalizeUrl(subscriptionUrl)),
-            headers: {'User-Agent': _ua})
-        .timeout(const Duration(seconds: 20));
-    if (rawResp.statusCode != 200) {
-      throw Exception('HTTP ${rawResp.statusCode}');
+    // 本地订阅文件（zip 包内 vod.json 等）：读本地原文走同一套
+    // sites/urls 解析，相对 api（./xx.py）按本地目录解析；
+    // 以前本地 .json 被误当 py 站，vod.json 根本进不去。
+    final String rawText;
+    if (isLocal) {
+      rawText = (await LocalFiles.readText(subscriptionUrl)).trim();
+    } else {
+      final rawResp = await _client
+          .get(Uri.parse(normalizeUrl(subscriptionUrl)),
+              headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
+      if (rawResp.statusCode != 200) {
+        throw Exception('HTTP ${rawResp.statusCode}');
+      }
+      rawText = utf8.decode(rawResp.bodyBytes).trim();
     }
-    final rawText = utf8.decode(rawResp.bodyBytes).trim();
     // siteFromText 内已按文件头/.webox.enc/.sjs 判加密并抛提示
     final textSite = siteFromText(subscriptionUrl, rawText);
     if (textSite != null) return [textSite];
@@ -786,6 +794,9 @@ class TvBox {
           .join('\n');
       data = jsonDecode(t);
     } on FormatException {
+      if (isLocal) {
+        throw Exception('本地订阅文件不是有效的 JSON，请确认文件完整后重新导入');
+      }
       data = await _getJson(subscriptionUrl);
     }
     // iDuanju 插件订阅 {name, plugins:[{id,name,manifest,type,...}]}：

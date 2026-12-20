@@ -940,7 +940,10 @@ class SqliteSpider implements Spider {
   String _listCols(_Schema s) => [
         if (s.hasRowid) 'rowid AS _rowid',
         for (final f in [
-          'id', 'title', 'pic', 'year', 'remarks', 'type', 'actor'
+          'id', 'title', 'pic', 'year', 'remarks', 'type', 'actor',
+          // 列表带首集直链：封面是假地址时截帧兜底（瑟瑟.db
+          // 约 95% vod_pic 实测 404，见 video_cover.dart）
+          'play', 'url'
         ])
           _col(s, f),
         // 标题/封面可能藏在 JSON 列，列表也带上首个 JSON 列兜底
@@ -977,9 +980,23 @@ class SqliteSpider implements Spider {
     return _fixUrl(p);
   }
 
+  /// 播放列文本里第一条媒体直链（列表截帧封面用，见
+  /// video_cover.dart）；集名$url / 多集 / JSON 形态都只取
+  /// 第一条带媒体后缀的 http 地址，取不到返回空。
+  static String _firstDirectUrl(String play, String url) {
+    for (final text in [play, url]) {
+      for (final u in _urlsIn(text)) {
+        final fixed = _fixUrl(u);
+        if (_mediaExtRe.hasMatch(fixed)) return fixed;
+      }
+    }
+    return '';
+  }
+
   Vod _vod(Map<String, Object?> r) {
     String v(String k) => _str(r[k]);
     final id = v('id').isNotEmpty ? v('id') : v('_rowid');
+    final direct = _firstDirectUrl(v('play'), v('url'));
     return Vod(
       id: id,
       name: _cleanTitle(v('title'), v('_json')),
@@ -988,6 +1005,8 @@ class SqliteSpider implements Spider {
       year: v('year').isEmpty ? null : v('year'),
       area: v('type').isEmpty ? null : v('type'),
       actor: v('actor').isEmpty ? null : v('actor'),
+      // 列表只带首集直链供封面截帧；详情页会用完整选集覆盖
+      playUrl: direct.isEmpty ? null : direct,
     );
   }
 

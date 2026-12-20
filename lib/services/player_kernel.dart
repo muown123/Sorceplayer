@@ -22,6 +22,23 @@ enum PlayerKernel {
       (this != PlayerKernel.ksplayer && this != PlayerKernel.aether) ||
           Platform.isIOS;
 
+  /// 本构建真正注入了原生侧、可被自动切换选中的内核。
+  /// KSPlayer/AetherEngine 桥已写但 CI 尚未注入：自动切换
+  /// 绝不进它们（旧版 available 只看平台，系统→MPV 失败后
+  /// 又进 Aether→KS 两个未注入内核，最终报错只剩 KS 未注入，
+  /// 把直链/转码的真实失败原因全盖掉）。注入落地后把对应
+  /// 内核加回这里即可。手动在播放页选仍可试（失败自动回退）。
+  bool get autoAvailable =>
+      this == PlayerKernel.system || this == PlayerKernel.mpv;
+
+  /// 切换提示用短名（提示要小、≤3 秒，不用全称长句）。
+  String get shortLabel => switch (this) {
+        PlayerKernel.system => '系统',
+        PlayerKernel.mpv => 'MPV',
+        PlayerKernel.ksplayer => 'KSPlayer',
+        PlayerKernel.aether => 'Aether',
+      };
+
   static PlayerKernel fromId(String? id) => PlayerKernel.values
       .firstWhere((k) => k.id == id, orElse: () => PlayerKernel.system);
 }
@@ -31,8 +48,13 @@ class PlayerKernelSetting {
   static PlayerKernel _cached = PlayerKernel.system;
   static bool _loaded = false;
 
-  static PlayerKernel get current =>
-      _cached.available ? _cached : PlayerKernel.system;
+  /// 默认内核：选了未注入的 KS/Aether 时回退 MPV，不让
+  /// 起播先撞一次未注入错误再切换；平台不可用回退系统。
+  static PlayerKernel get current => !_cached.available
+      ? PlayerKernel.system
+      : _cached.autoAvailable
+          ? _cached
+          : PlayerKernel.mpv;
 
   static Future<PlayerKernel> load() async {
     final prefs = await SharedPreferences.getInstance();

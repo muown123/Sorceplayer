@@ -414,6 +414,14 @@ class PySpider implements Spider {
       what: 'py 源「$name」解析播放地址',
     );
     final url = _playUrl(data['url']);
+    if (url.startsWith('magnet:') ||
+        url.startsWith('ed2k://') ||
+        url.startsWith('thunder://')) {
+      // 磁力线路（如 POMO4K 的 4K磁力）需要 BT 边下边播引擎，
+      // 当前版本没有；明确提示换直链线路，不让播放器报连接失败。
+      throw PySpiderException(
+          '该集是磁力链接，当前版本不支持磁力边下边播，请换一条直链线路播放。');
+    }
     if (url.isEmpty) {
       throw PySpiderException('py 源「$name」没有返回可播放地址。');
     }

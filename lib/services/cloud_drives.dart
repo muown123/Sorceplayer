@@ -22,8 +22,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// - 百度：只做粘贴 Cookie（BDUSS 等；扫码登录要走 passport
 ///   加密票据，未接入）。xpan/file 列表、xpan/multimedia dlink。
 ///   非会员 dlink 限速且大文件可能被拒，属百度侧限制。
-/// - 天翼：只做粘贴 Cookie（cloud.189.cn 的 COOKIE_LOGIN_USER
-///   等；账号密码登录有 RSA+图形验证码风控，未接入）。
+/// - 天翼：网页登录（App 内 WebView 打开 cloud.189.cn 官方页，
+///   扫码/短信/账号登录后跨域合并抓取登录 Cookie 并验证保存；
+///   登录项若为 HttpOnly 抓不到时明示），或粘贴 Cookie
+///   （cloud.189.cn 的 COOKIE_LOGIN_USER 等）。
 ///   api/open/file/listFiles + getFileDownloadUrl。
 /// - PikPak：邮箱/手机号+密码登录（shield/captcha/init 取
 ///   captcha_token，meta 按 Web 客户端签名；触发滑块人机验证时
@@ -102,7 +104,8 @@ extension CloudKindX on CloudKind {
       this == CloudKind.pan123 ||
       this == CloudKind.xunlei;
   bool get supportsSms => this == CloudKind.xunlei;
-  bool get supportsWebLogin => this == CloudKind.yidong;
+  bool get supportsWebLogin =>
+      this == CloudKind.yidong || this == CloudKind.tianyi;
   bool get isTokenKind =>
       this == CloudKind.pikpak ||
       this == CloudKind.ali ||
@@ -114,6 +117,7 @@ extension CloudKindX on CloudKind {
         CloudKind.pan123 => '粘贴 access token（可选）',
         CloudKind.xunlei => '粘贴 refresh_token（可选）',
         CloudKind.yidong => '粘贴 Authorization（可选）',
+        CloudKind.tianyi => '粘贴 Cookie（可选）',
         _ => '粘贴 Cookie',
       };
   String get credentialHelp => switch (this) {
@@ -139,7 +143,7 @@ extension CloudKindX on CloudKind {
         CloudKind.baidu =>
           '粘贴百度网盘网页版 Cookie（需含 BDUSS）。非会员播放会被百度限速，大文件可能拒绝直链。',
         CloudKind.tianyi =>
-          '粘贴天翼云盘网页版 Cookie：登录 cloud.189.cn 后复制该站请求头里整段 Cookie（含 COOKIE_LOGIN_USER 或 SSON/cookieUserSession 均可，带 Cookie: 前缀也能认）。不要只复制 www.189.cn 的。',
+          '推荐网页登录：在官方页面扫码/短信/账号登录，登录后自动抓取 Cookie 保存。也可粘贴 Cookie（cloud.189.cn 整段，含 COOKIE_LOGIN_USER 或 SSON/cookieUserSession）。',
         CloudKind.pikpak =>
           '邮箱/手机号 + 密码登录（密码不保存，只存令牌）；触发滑块验证时改粘贴 refresh_token。',
         CloudKind.ali => '粘贴 refresh_token 登录（约 30 天失效，到期重新粘贴）。',
@@ -744,7 +748,8 @@ class CloudDrives {
   static String _tianyiSessionHint(Object e) =>
       '天翼会话未建立（${_clean(e)}）：这段 Cookie 没被 cloud.189.cn 认下，'
       '多半复制不完整、只复制了 www.189.cn 的，或网页端已退出。'
-      '请重新登录 cloud.189.cn 后立刻复制该站请求头里整段 Cookie'
+      '请退出后用「网页登录」重新登录，或重新登录 cloud.189.cn 后'
+      '立刻复制该站请求头里整段 Cookie'
       '（含 COOKIE_LOGIN_USER 或 SSON/cookieUserSession）再粘贴。';
 
   /// 用现有 Cookie 走一遍 cloud.189.cn 登录重定向链换取云盘会话。
@@ -760,8 +765,8 @@ class CloudDrives {
         !cookie.contains('cookieUserSession=')) {
       throw Exception('这段 Cookie 里没有天翼登录项'
           '（COOKIE_LOGIN_USER/SSON/cookieUserSession），多半复制错站点了：'
-          '请在 cloud.189.cn 登录后复制该站请求头里整段 Cookie，'
-          '不要只复制 www.189.cn 的。');
+          '推荐改用「网页登录」自动抓取；或在 cloud.189.cn 登录后'
+          '复制该站请求头里整段 Cookie，不要只复制 www.189.cn 的。');
     }
     final r = Random.secure();
     final browserId =

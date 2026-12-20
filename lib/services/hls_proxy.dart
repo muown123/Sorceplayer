@@ -666,16 +666,17 @@ class HlsProxy {
         ..headers.addAll(withBrowserUa(headers))
         ..headers['Range'] = 'bytes=0-8191';
       final resp =
-          await _client.send(request).timeout(const Duration(seconds: 7));
+          await _client.send(request).timeout(const Duration(seconds: 4));
       if (resp.statusCode != 200 && resp.statusCode != 206) {
         await resp.stream.drain<void>().catchError((_) {});
         return false;
       }
       final buf = StringBuffer();
       await for (final chunk in resp.stream
-          .timeout(const Duration(seconds: 7))) {
+          .timeout(const Duration(seconds: 4))) {
         buf.write(utf8.decode(chunk, allowMalformed: true));
-        if (buf.length > 8192) break;
+        // 一看到清单头就断，不等 Range 被忽略时整文件下完。
+        if (buf.toString().contains('#EXTM3U') || buf.length > 8192) break;
       }
       return buf.toString().contains('#EXTM3U');
     } catch (_) {
@@ -863,18 +864,19 @@ class HlsProxy {
         List<(String, String)> qualities
       })> _prepareInner(String url, Map<String, String> headers) async {
     const empty = <(String, String)>[];
+    // 缓存先查：旧版先探 HLS+读广告开关才查缓存，命中也要
+    // 白等一轮网络探测，切集/重进同集不该再等。
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final hit = _prepareCache[url];
+    if (hit != null && hit.expiryMs > now) return hit.result;
     if (!isHls(url) && !await probeIsHls(url, headers)) {
       return (url: url, strippedSeconds: 0.0, qualities: empty);
     }
     // 广告屏蔽关也不删段（strip 内按开关判断），但仍要拉
     // master 选最高画质 variant，不能把 master 交给播放器
     // ABR 从低档起播。拉取失败下方 catch 回退原地址。
-    await AdBlock.load();
-    final now = DateTime.now().millisecondsSinceEpoch;
-    final hit = _prepareCache[url];
-    if (hit != null && hit.expiryMs > now) return hit.result;
     try {
-      await _ensureStarted();
+      await Future.wait([AdBlock.load(), _ensureStarted()]);
       final result = await _fetchAndStrip(url, headers);
       var stripped = result.strippedSeconds;
       var probeFailed = false;

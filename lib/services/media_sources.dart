@@ -10,6 +10,7 @@ import 'idj_spider.dart';
 import 'legado_spider.dart';
 import 'lx_spider.dart';
 import 'musicfree_spider.dart';
+import 'rss_spider.dart';
 import 'venera_spider.dart';
 import 'store.dart';
 import 'tvbox.dart';
@@ -447,6 +448,7 @@ class MediaSources {
         'cat' => '猫源',
         'lx' => 'LX Music 源',
         'rss' => 'RSS 订阅',
+        'podcast' => '播客',
         'alist' => 'AList 网盘',
         'angellive' => 'AngelLive 直播源',
         _ => '未知格式',
@@ -462,7 +464,8 @@ class MediaSources {
       format == 'musicfree-sub' ||
       format == 'legado' ||
       format == 'lx' ||
-      format == 'ctts';
+      format == 'ctts' ||
+      format == 'podcast';
 
   /// 自动备注名：订阅 name / 插件 manifest name / 书源名 / 文件名。
   static String suggestName(String origin, String text, String format) {
@@ -489,6 +492,10 @@ class MediaSources {
         }
       }
     } catch (_) {}
+    if (format == 'podcast' || format == 'rss') {
+      final title = RssSpider.parseFeed(text, baseUrl: origin).title;
+      if (title.isNotEmpty) return title;
+    }
     final m = RegExp(r"@name\s+(.+)").firstMatch(text);
     if (m != null) return m.group(1)!.trim();
     final seg = Uri.tryParse(origin)
@@ -631,6 +638,19 @@ class MediaSources {
           type: 'music',
           format: 'lx',
           version: TvBox.parseVersion(text) ?? entry.version,
+        )
+      ];
+    }
+    if (entry.format == 'podcast') {
+      final feed = RssSpider.parseFeed(text, baseUrl: entry.origin);
+      if (feed.entries.isEmpty) throw Exception('播客里没有节目');
+      return [
+        MediaPlugin(
+          name: feed.title.isEmpty ? entry.name : feed.title,
+          manifestUrl: entry.origin,
+          type: 'audiobook',
+          format: 'podcast',
+          audio: true,
         )
       ];
     }
@@ -881,6 +901,8 @@ class IdjMedia {
 
   bool get _isCtts => plugin.format == 'ctts';
 
+  bool get _isPodcast => plugin.format == 'podcast';
+
   Future<dynamic> _invokeCtts(String method, Map<String, dynamic> args) {
     final rest = plugin.manifestUrl.substring(5); // ctts:<dir>#<sourceId>
     final hash = rest.lastIndexOf('#');
@@ -927,8 +949,52 @@ class IdjMedia {
     return (url: url, headers: headers);
   }
 
+  Future<dynamic> _invokePodcast(
+      String method, Map<String, dynamic> args) async {
+    final text = await MediaSources.fetchText(plugin.manifestUrl);
+    final feed = RssSpider.parseFeed(text, baseUrl: plugin.manifestUrl);
+    Map<String, dynamic> item() => {
+          'id': plugin.manifestUrl,
+          'title': feed.title.isEmpty ? plugin.name : feed.title,
+          'cover': feed.entries.isEmpty ? '' : feed.entries.first.image,
+          'remarks': '${feed.entries.length} 期',
+        };
+    return switch (method) {
+      'home' => {
+          'categories': [
+            {'id': 'all', 'name': '全部'}
+          ],
+          'items': [item()]
+        },
+      'category' || 'search' => {
+          'items': [
+            if (method == 'category' ||
+                item()['title']
+                    .toString()
+                    .toLowerCase()
+                    .contains('${args['keyword'] ?? ''}'.toLowerCase()))
+              item()
+          ]
+        },
+      'detail' => {
+          'title': item()['title'],
+          'cover': item()['cover'],
+          'desc': feed.entries.isEmpty ? '' : feed.entries.first.summaryText,
+          'chapters': [
+            for (final e in feed.entries)
+              if (e.mediaUrl.isNotEmpty)
+                {'id': e.mediaUrl, 'name': e.title}
+          ],
+        },
+      'content' => {'audioUrl': '${args['chapterId'] ?? ''}'},
+      _ => throw Exception('播客不支持 $method'),
+    };
+  }
+
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) =>
-      _isCtts
+      _isPodcast
+          ? _invokePodcast(method, args)
+          : _isCtts
           ? _invokeCtts(method, args)
           : _isLegado
               ? _legado.invokeRaw(method, args)

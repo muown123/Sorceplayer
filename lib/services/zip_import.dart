@@ -19,6 +19,9 @@ class ZipImport {
   final String name;
   final String version;
 
+  /// vod 包入口 json 相对路径（format=vod 时非空）。
+  final String entry;
+
   /// 包内文件相对路径列表。
   final List<String> files;
 
@@ -29,12 +32,14 @@ class ZipImport {
     required this.version,
     required this.files,
     this.dbPaths = const [],
+    this.entry = '',
   });
 
   String get formatLabel => switch (format) {
         'ctts' => '听书插件',
         'cat' => '猫源',
         'sqlite' => 'SQLite 本地源库',
+        'vod' => 'TVBox 源包',
         _ => 'zip 源包',
       };
 
@@ -80,6 +85,10 @@ class ZipImport {
       done++;
       onProgress?.call(done, archive.files.length);
       var rel = f.name.replaceAll('\\', '/');
+      // 部分打包工具把中文文件名写成 #U78c1#U529b 转义，
+      // 还原成真名，否则 vod.json 里 ./xx磁力.py 对不上文件。
+      rel = rel.replaceAllMapped(RegExp(r'#U([0-9a-fA-F]{4})'),
+          (m) => String.fromCharCode(int.parse(m.group(1)!, radix: 16)));
       if (rel.startsWith('/') || rel.split('/').contains('..')) continue;
       if (!f.isFile) continue;
       final isDb = RegExp(r'\.(db|sqlite3?)$', caseSensitive: false)
@@ -164,6 +173,25 @@ class ZipImport {
           files: files,
         );
       }
+    }
+
+    // TVBox 源包：包内 json 含 sites[]（如 vod.json + 同目录
+    // 相对路径 py/js 爬虫）。整包保留，入口 json 作订阅，
+    // 相对 api 按包目录解析；只取单个文件会丢同目录爬虫。
+    for (final rel in files.where(
+        (e) => e.toLowerCase().endsWith('.json'))) {
+      try {
+        final j = jsonDecode(await readRel(rel));
+        if (j is Map && j['sites'] is List && (j['sites'] as List).isNotEmpty) {
+          return ZipImport(
+              dir: dir.path,
+              format: 'vod',
+              name: base,
+              version: '',
+              files: files,
+              entry: rel);
+        }
+      } catch (_) {}
     }
 
     return ZipImport(

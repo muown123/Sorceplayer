@@ -135,17 +135,18 @@ class BilibiliSpider implements Spider {
     var pic = '${v['pic'] ?? ''}';
     if (pic.startsWith('http://')) pic = 'https://${pic.substring(7)}';
     if (pic.startsWith('//')) pic = 'https:$pic';
-    // 封面清晰度同步原站：旧版要 672x378，竖卡裁切后
-    // 有效宽只剩约 252px，明显模糊。改要 1280x720 webp
-    // （实测同图 92KB，原图 jpg 293KB），裁切后约 480px，
-    // 够三列竖卡 3 倍屏；已带 @尺寸 的把尺寸抬到同档。
+    // 封面清晰度：要 1600x900 90q webp。实测（2026-12-21
+    // 热门同图）：原图 2560x1440 jpg 253KB；1280 档默认
+    // 质量 webp 仅 28KB 压缩过重、90q 为 55KB；1600/90q
+    // 约 70KB，竖卡裁切后有效约 637x900，够三列 3 倍屏
+    // 且详情背景全宽也不糊。已带 @尺寸 的抬到同档。
     if (pic.isNotEmpty) {
       if (pic.contains('@')) {
         pic = pic.replaceAll(
-            RegExp(r'@\d+w_\d+h(_\d+[a-z])?(\.[A-Za-z0-9]+)?$'),
-            '@1280w_720h_1c.webp');
+            RegExp(r'@\d+w_\d+h(_\d+[a-z])?(_\d+q)?(\.[A-Za-z0-9]+)?$'),
+            '@1600w_900h_1c_90q.webp');
       } else {
-        pic = '$pic@1280w_720h_1c.webp';
+        pic = '$pic@1600w_900h_1c_90q.webp';
       }
     }
     final owner = _asMap(v['owner']);

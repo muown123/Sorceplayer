@@ -33,14 +33,14 @@ class SiteCache {
   static const homeFresh = Duration(minutes: 10);
   static const detailFresh = Duration(minutes: 30);
 
-  /// 首页/分类加载规格（用户 2026-12-20）：7 秒还没出来
-  /// 提示「继续等待加载」，总共不超过 20 秒，超时快速失败
+  /// 首页/分类加载规格（用户 2026-12-21 要求缩短等待）：
+  /// 5 秒还没出来提示「继续等待加载」，总共不超过 15 秒，超时快速失败
   /// 并提示重试（以前插件类列表等满 30 秒）。内层请求不
   /// 取消、继续跑，迟到成功仍回写缓存，点重试多半直接
   /// 命中。等用户真人验证/新域名弹窗时暂停计时，不误杀
   /// 验证流程。健康检测不走这里，单站 20 秒规矩不变。
-  static const listSlowHint = Duration(seconds: 7);
-  static const listDeadline = Duration(seconds: 20);
+  static const listSlowHint = Duration(seconds: 5);
+  static const listDeadline = Duration(seconds: 15);
 
   static Future<T> _withListDeadline<T>(Future<T> future, String what,
       {void Function()? onSlow}) {
@@ -343,7 +343,9 @@ class SiteCache {
 
   static Future<Vod?> fetchDetail(Site site, String id) {
     final key = '${siteKey(site)}|detail|$id';
-    return _flight(key, () async {
+    // 详情同样 15 秒截止（旧版无截止，慢源能干等 30 秒+）；
+    // 内层继续跑并回写缓存，点重试多半直接命中。
+    return _withListDeadline(_flight(key, () async {
       final spider = await spiderForAsync(site);
       final vod = spider != null
           ? await spider.detail(id)
@@ -356,7 +358,7 @@ class SiteCache {
         }));
       }
       return vod;
-    });
+    }), '源「${site.name}」详情');
   }
 
   // ---- 搜索（内存 10 分钟，同词二次搜秒出）----
@@ -365,7 +367,7 @@ class SiteCache {
     final key = '${siteKey(site)}|search|$kw';
     final mem = _searchMem[key];
     if (mem != null && isFresh(mem.at, homeFresh)) return mem.vods;
-    return _flight(key, () async {
+    return _withListDeadline(_flight(key, () async {
       final spider = await spiderForAsync(site);
       final vods = spider != null
           ? await spider.search(kw)
@@ -374,7 +376,7 @@ class SiteCache {
         _searchMem[key] = (vods: vods, at: DateTime.now());
       }
       return vods;
-    });
+    }), '源「${site.name}」搜索');
   }
 
   /// 订阅覆盖更新/站点配置变更后清该站缓存，

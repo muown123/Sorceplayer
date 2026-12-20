@@ -75,6 +75,13 @@ class EmbyStreamInfo {
   final String channelLayout;
   final int sampleRate;
   final bool isDefault;
+  final String aspectRatio; // 长宽比，如 119:90 / 4:3
+  final double level; // 编码等级，如 31.0
+  final bool? isInterlaced; // 交错，服务器没给为 null 不显示
+  final String colorPrimaries; // 基色
+  final String pixelFormat; // 像素格式，如 yuv420p
+  final bool? isExternal; // 外部轨
+  final bool? isForced;
 
   const EmbyStreamInfo({
     this.type = '',
@@ -95,6 +102,13 @@ class EmbyStreamInfo {
     this.channelLayout = '',
     this.sampleRate = 0,
     this.isDefault = false,
+    this.aspectRatio = '',
+    this.level = 0,
+    this.isInterlaced,
+    this.colorPrimaries = '',
+    this.pixelFormat = '',
+    this.isExternal,
+    this.isForced,
   });
 }
 
@@ -123,6 +137,8 @@ class EmbyItem {
   final int parentIndexNumber; // 季号
   final String seriesName;
   final String premiereDate;
+  final List<String> studios; // 制作方（详情底部文件卡首行，如 TBS · JNN）
+  final String dateCreated; // 入库时间（底部文件卡）
   const EmbyItem({
     required this.id,
     required this.name,
@@ -146,6 +162,8 @@ class EmbyItem {
     this.parentIndexNumber = 0,
     this.seriesName = '',
     this.premiereDate = '',
+    this.studios = const [],
+    this.dateCreated = '',
   });
   bool get isSeries => type == 'Series';
   String get metaLine => [
@@ -1510,6 +1528,11 @@ class EmbySpider implements Spider {
       parentIndexNumber: (m['ParentIndexNumber'] as num?)?.toInt() ?? 0,
       seriesName: '${m['SeriesName'] ?? ''}',
       premiereDate: '${m['PremiereDate'] ?? ''}',
+      studios: [
+        for (final e in (m['Studios'] as List?) ?? const [])
+          if (e is Map && '${e['Name'] ?? ''}'.isNotEmpty) '${e['Name']}',
+      ],
+      dateCreated: '${m['DateCreated'] ?? ''}',
     );
   }
 
@@ -1526,7 +1549,7 @@ class EmbySpider implements Spider {
   // RecursiveItemCount 必须显式要：不带它服务器不回集数，
   // 角标只能拿到 ChildCount（季数）显示成 1。
   static const _itemFields =
-      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,RecursiveItemCount,PremiereDate';
+      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,RecursiveItemCount,PremiereDate,Studios,DateCreated';
 
   /// 列表轻字段：不带 People/ProviderIds（每条几十个演员是进服慢的主因），
   /// 详情页再拉全量。
@@ -1910,8 +1933,12 @@ class EmbySpider implements Spider {
           if (st is! Map) continue;
           final j = st.cast<String, dynamic>();
           final type = '${j['Type'] ?? ''}';
-          // 内嵌封面/附件/数据轨不是可播轨，不进媒体信息
-          if (type != 'Video' && type != 'Audio' && type != 'Subtitle') {
+          // 附件/数据轨不进媒体信息；内嵌封面（EmbeddedImage）
+          // 参考界面有「图片」卡，保留展示（不可播，不影响播放）。
+          if (type != 'Video' &&
+              type != 'Audio' &&
+              type != 'Subtitle' &&
+              type != 'EmbeddedImage') {
             continue;
           }
           // 90000 这类是时基不是帧率：只认 1~240 的真实帧率，
@@ -1939,6 +1966,15 @@ class EmbySpider implements Spider {
             channelLayout: '${j['ChannelLayout'] ?? ''}',
             sampleRate: asInt(j['SampleRate']),
             isDefault: j['IsDefault'] == true,
+            aspectRatio: '${j['AspectRatio'] ?? ''}',
+            level: asDouble(j['Level']),
+            isInterlaced:
+                j['IsInterlaced'] is bool ? j['IsInterlaced'] as bool : null,
+            colorPrimaries: '${j['ColorPrimaries'] ?? ''}',
+            pixelFormat: '${j['PixelFormat'] ?? ''}',
+            isExternal:
+                j['IsExternal'] is bool ? j['IsExternal'] as bool : null,
+            isForced: j['IsForced'] is bool ? j['IsForced'] as bool : null,
           ));
         }
         out.add(EmbyMediaInfo(

@@ -71,13 +71,19 @@ class LiveParser {
         if (group.isEmpty) group = '直播';
         continue;
       }
-      final idx = line.indexOf(',http');
+      // 频道名可含逗号：以 ,http / ,video:// / ,rtmp 等地址标记定位分隔。
+      var idx = -1;
+      for (final mark in [',video://', ',http://', ',https://', ',rtmp://', ',rtsp://']) {
+        final i = line.toLowerCase().indexOf(mark);
+        if (i > 0 && (idx < 0 || i < idx)) idx = i;
+      }
       if (idx <= 0) continue;
       final name = line.substring(0, idx).trim();
-      // 一行多线路用 # 分隔
+      // 一行多线路用 # 分隔（video://网页地址需嗅探，保留前缀标记）
       for (final u in line.substring(idx + 1).split('#')) {
         final url = u.trim();
-        if (url.startsWith('http')) {
+        if (url.startsWith('http') || url.startsWith('video://') ||
+            url.startsWith('rtmp://') || url.startsWith('rtsp://')) {
           rows.add((group: group, name: name, url: url));
         }
       }
@@ -96,7 +102,8 @@ class LiveParser {
         if (g != null && g.group(1)!.isNotEmpty) group = g.group(1)!;
         final comma = line.lastIndexOf(',');
         name = comma >= 0 ? line.substring(comma + 1).trim() : '';
-      } else if (line.startsWith('http')) {
+      } else if (line.startsWith('http') || line.startsWith('video://') ||
+          line.startsWith('rtmp://') || line.startsWith('rtsp://')) {
         rows.add((
           group: group,
           name: name.isEmpty ? '频道${rows.length + 1}' : name,
@@ -106,5 +113,59 @@ class LiveParser {
       }
     }
     return _merge(rows);
+  }
+
+  /// 播放解析：video://<网页> 需嗅探（如虎牙房间页），其余直链原样。
+  /// 虎牙：移动 UA 拉房间页，取 sHlsUrl+sStreamName+sHlsAntiCode 拼 HLS
+  /// （2026-12-20 实测房间 11602077 清单 200）；通用网页正则兜底
+  /// m3u8/mp4/flv。失败抛中文原因，不假装。
+  static Future<({String url, Map<String, String> headers})> resolvePlay(
+      String raw) async {
+    if (!raw.startsWith('video://')) {
+      return (url: raw, headers: const <String, String>{});
+    }
+    final page = raw.substring('video://'.length).trim();
+    const ua =
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15';
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 12);
+    try {
+      final req = await client.getUrl(Uri.parse(page));
+      req.headers.set('User-Agent', ua);
+      req.headers.set('Referer', page);
+      final resp = await req.close().timeout(const Duration(seconds: 18));
+      final html = await resp.transform(utf8.decoder).join();
+      String unesc(String v) => v
+          .replaceAll(r'\u002F', '/')
+          .replaceAll(r'\u0026', '&')
+          .replaceAll(r'\/', '/')
+          .replaceAll('&amp;', '&');
+      // 虎牙结构化字段优先（多 CDN 取第一个非空 sHlsUrl）
+      final stream = RegExp(r'"sStreamName":"([^"]+)"').firstMatch(html);
+      if (stream != null) {
+        for (final m
+            in RegExp(r'"sHlsUrl":"([^"]*)","sHlsUrlSuffix":"([^"]*)","sHlsAntiCode":"([^"]*)"')
+                .allMatches(html)) {
+          final base = unesc(m.group(1)!);
+          if (base.isEmpty) continue;
+          final anti = unesc(m.group(3)!);
+          final url =
+              '$base/${stream.group(1)}.${m.group(2)}${anti.isEmpty ? '' : '?$anti'}';
+          return (url: url, headers: {'User-Agent': ua, 'Referer': page});
+        }
+      }
+      // 通用嗅探：页面内直链（m3u8 优先，其次 mp4/flv）
+      final text = unesc(html);
+      for (final ext in ['m3u8', 'mp4', 'flv']) {
+        final m = RegExp('https?://[^"\'<>\\s]+\\.$ext(?:\\?[^"\'<>\\s]*)?')
+            .firstMatch(text);
+        if (m != null) {
+          return (url: m.group(0)!, headers: {'User-Agent': ua, 'Referer': page});
+        }
+      }
+      throw Exception('网页嗅探未找到播放地址（房间可能未开播）：$page');
+    } finally {
+      client.close(force: true);
+    }
   }
 }
