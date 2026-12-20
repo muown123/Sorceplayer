@@ -215,6 +215,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: 安装 Android SDK platform 36
+        run: |
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"; fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+          ls "$ANDROID_SDK_ROOT/platforms"
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
