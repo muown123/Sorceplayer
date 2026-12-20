@@ -71,6 +71,7 @@ class _OfflinePageState extends State<OfflinePage> {
               chapters: [MediaChapter(id: e.id, name: e.episode)],
               index: 0,
               localImages: images,
+              localPageNumbers: e.pages,
             ),
           ),
         );
@@ -109,7 +110,7 @@ class _OfflinePageState extends State<OfflinePage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除离线缓存'),
-        content: Text('删除「${e.title} ${e.episode}」？本地文件会一并删除。'),
+        content: Text('删除「${e.title} ${e.displayEpisode}」？本地文件会一并删除。'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(ctx, false),
@@ -213,12 +214,14 @@ class _OfflinePageState extends State<OfflinePage> {
                               title: Text(
                                 e.episode.isEmpty
                                     ? e.title
-                                    : '${e.title} · ${e.episode}',
+                                    : '${e.title} · ${e.displayEpisode}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               ),
                               subtitle: Text(
-                                '${e.kindLabel} · ${Offline.fmtSize(e.sizeBytes)}'
+                                '${e.kindLabel}'
+                                '${e.pages.isEmpty ? '' : ' · 已离线${e.pagesLabel}（共${e.pages.length}张）'}'
+                                ' · ${Offline.fmtSize(e.sizeBytes)}'
                                 '${e.sourceName.isEmpty ? '' : ' · ${e.sourceName}'}',
                                 style: TextStyle(
                                     color: Theme.of(context)

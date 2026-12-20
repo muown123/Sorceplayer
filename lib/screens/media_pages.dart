@@ -1924,8 +1924,11 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
           HdImage.isSmall(entry.imageWidth, entry.imageHeight)
               ? '，源图本身较小，未找到更大原图'
               : '';
+      final merged = entry.pages.length > 1
+          ? '，已与同章离线图片合并（${entry.pagesLabel}）'
+          : '';
       messenger.showSnackBar(SnackBar(
-          content: Text('第 ${i + 1} 张已下载到离线$size$small')));
+          content: Text('第 ${i + 1} 张已下载到离线$size$small$merged')));
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('下载失败：$e')));
     }
@@ -2608,6 +2611,10 @@ class ComicReaderPage extends StatefulWidget {
 
   /// 离线阅读：本地图片文件（非空时不走源）。
   final List<File>? localImages;
+
+  /// 单张合并离线时每张的原章节张号（与 localImages 一一对应；
+  /// 空 = 整章，张号即顺序号）。
+  final List<int> localPageNumbers;
   const ComicReaderPage({
     super.key,
     required this.plugin,
@@ -2617,6 +2624,7 @@ class ComicReaderPage extends StatefulWidget {
     required this.chapters,
     required this.index,
     this.localImages,
+    this.localPageNumbers = const [],
   });
 
   @override
@@ -2626,8 +2634,13 @@ class ComicReaderPage extends StatefulWidget {
 class _ComicReaderPageState extends State<ComicReaderPage> {
   late int _index = widget.index;
   List<({String url, Map<String, String> headers})> _images = [];
+  // 单张合并离线时与 _images 对齐的原张号；空 = 张号即顺序号。
+  List<int> _pageNumbers = [];
   bool _loading = true;
   String? _error;
+
+  int _pageNumber(int i) =>
+      i < _pageNumbers.length ? _pageNumbers[i] : i + 1;
 
   @override
   void initState() {
@@ -2656,9 +2669,15 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
             .map((f) =>
                 (url: Uri.file(f.path).toString(), headers: <String, String>{}))
             .toList();
+        _pageNumbers =
+            widget.localPageNumbers.length == local.length &&
+                    _index == widget.index
+                ? widget.localPageNumbers
+                : const [];
         if (mounted) setState(() => _loading = false);
         return;
       }
+      _pageNumbers = const [];
       if (widget.plugin.manifestUrl == 'offline') {
         throw Exception('这一章没有离线缓存');
       }
@@ -2726,7 +2745,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
       }
       if (hd.bytes.isEmpty) throw Exception('图片下载为空');
       await Gal.putImageBytes(hd.bytes,
-          name: 'sorce_${widget.title}_${i + 1}');
+          name: 'sorce_${widget.title}_${_pageNumber(i)}');
       if (mounted && toast) {
         final size = hd.width > 0 ? '（${hd.width}×${hd.height}）' : '';
         final small = HdImage.isSmall(hd.width, hd.height)
@@ -2757,16 +2776,17 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     }
   }
 
-  /// 单张下载到离线（不是整章）：离线页出现「章节 · 第N张」条目。
+  /// 单张下载到离线（不是整章）：同章单张自动合并成一条并显示张号。
   Future<void> _downloadImageOffline(int i) async {
     final messenger = ScaffoldMessenger.of(context);
+    final page = _pageNumber(i);
     messenger.showSnackBar(
-        SnackBar(content: Text('正在下载第 ${i + 1} 张到离线…')));
+        SnackBar(content: Text('正在下载第 $page 张到离线…')));
     try {
       final entry = await Offline.downloadComicImage(
         title: widget.title,
         episode: widget.chapters[_index].name,
-        pageIndex: i,
+        pageIndex: page - 1,
         coverUrl: widget.cover,
         sourceName: widget.plugin.name,
         image: _images[i],
@@ -2778,8 +2798,11 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           HdImage.isSmall(entry.imageWidth, entry.imageHeight)
               ? '，源图本身较小，未找到更大原图'
               : '';
+      final merged = entry.pages.length > 1
+          ? '，已与同章离线图片合并（${entry.pagesLabel}）'
+          : '';
       messenger.showSnackBar(SnackBar(
-          content: Text('第 ${i + 1} 张已下载到离线$size$small')));
+          content: Text('第 $page 张已下载到离线$size$small$merged')));
     } catch (e) {
       messenger.showSnackBar(SnackBar(content: Text('下载失败：$e')));
     }
@@ -2795,7 +2818,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
           children: [
             ListTile(
               leading: const Icon(Icons.save_alt),
-              title: Text('保存第 ${i + 1} 张到相册'),
+              title: Text('保存第 ${_pageNumber(i)} 张到相册'),
               onTap: () {
                 Navigator.pop(ctx);
                 _saveImageToAlbum(i);
@@ -2803,7 +2826,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
             ),
             ListTile(
               leading: const Icon(Icons.download_outlined),
-              title: Text('下载第 ${i + 1} 张到离线'),
+              title: Text('下载第 ${_pageNumber(i)} 张到离线'),
               onTap: () {
                 Navigator.pop(ctx);
                 _downloadImageOffline(i);
@@ -2835,6 +2858,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         pageBuilder: (_, __, ___) => ComicImageViewerPage(
           images: _images,
           initialIndex: i,
+          pageNumbers: _pageNumbers,
           title: '${widget.title} · ${widget.chapters[_index].name}',
           onSaveToAlbum: _saveImageToAlbum,
           onDownloadOffline: _downloadImageOffline,
@@ -2852,7 +2876,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
   }
 
   Widget _pageImage(int i) {
-    return GestureDetector(
+    final image = GestureDetector(
                     onTap: () => _openImageViewer(i),
                     onLongPress: () => _imageMenu(i),
                     child: _images[i].url.startsWith('file://')
@@ -2886,6 +2910,29 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                             ),
                           ),
                     );
+    if (_pageNumbers.isEmpty) return image;
+    // 单张合并离线：每张标原张号，免得合并后分不清是哪张。
+    return Stack(
+      children: [
+        image,
+        Positioned(
+          top: 8,
+          left: 8,
+          child: IgnorePointer(
+            child: Container(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: Colors.black54,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text('第${_pageNumber(i)}张',
+                  style: const TextStyle(color: Colors.white, fontSize: 12)),
+            ),
+          ),
+        ),
+      ],
+    );
   }
 
   @override
@@ -2893,8 +2940,11 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
     final chapter = widget.chapters[_index];
     return Scaffold(
       appBar: AppBar(
-        title: Text('${widget.title} · ${chapter.name}',
-            maxLines: 1, overflow: TextOverflow.ellipsis),
+        title: Text(
+            '${widget.title} · ${chapter.name}'
+            '${_pageNumbers.isEmpty ? '' : ' · ${OfflineEntry.pagesLabelFor(_pageNumbers)}'}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis),
         actions: [
           IconButton(
             tooltip: '保存本章全部图片到相册',
@@ -3012,6 +3062,8 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 class ComicImageViewerPage extends StatefulWidget {
   final List<({String url, Map<String, String> headers})> images;
   final int initialIndex;
+  // 单张合并离线时每张的原张号；空 = 张号即顺序号。
+  final List<int> pageNumbers;
   final String title;
   final Future<bool> Function(int i) onSaveToAlbum;
   final Future<void> Function(int i) onDownloadOffline;
@@ -3019,6 +3071,7 @@ class ComicImageViewerPage extends StatefulWidget {
     super.key,
     required this.images,
     required this.initialIndex,
+    this.pageNumbers = const [],
     required this.title,
     required this.onSaveToAlbum,
     required this.onDownloadOffline,
@@ -3034,6 +3087,9 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
       PageController(initialPage: widget.initialIndex);
   late int _index = widget.initialIndex;
   bool _barsVisible = true;
+
+  int _pageNumber(int i) =>
+      i < widget.pageNumbers.length ? widget.pageNumbers[i] : i + 1;
   final Map<int, TransformationController> _zoomCtls = {};
   TapDownDetails? _doubleTapPos;
 
@@ -3118,7 +3174,7 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
           children: [
             ListTile(
               leading: const Icon(Icons.save_alt),
-              title: Text('保存第 ${i + 1} 张到相册'),
+              title: Text('保存第 ${_pageNumber(i)} 张到相册'),
               onTap: () {
                 Navigator.pop(ctx);
                 widget.onSaveToAlbum(i);
@@ -3126,7 +3182,7 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
             ),
             ListTile(
               leading: const Icon(Icons.download_outlined),
-              title: Text('下载第 ${i + 1} 张到离线'),
+              title: Text('下载第 ${_pageNumber(i)} 张到离线'),
               onTap: () {
                 Navigator.pop(ctx);
                 widget.onDownloadOffline(i);
@@ -3232,6 +3288,7 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
                       backgroundColor: Colors.black54,
                       foregroundColor: Colors.white,
                       title: Text(
+                          '${widget.pageNumbers.isEmpty ? '' : '第${_pageNumber(_index)}张 · '}'
                           '${_index + 1}/${widget.images.length} · ${widget.title}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,

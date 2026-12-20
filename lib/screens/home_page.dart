@@ -318,7 +318,7 @@ class _HomePageState extends State<HomePage> {
         return;
       }
       if (detected.isEncrypted) {
-        // 确凿加密（文件头/.webox.enc）：按实际种类说清，
+        // 确凿加密（文件头/.webox.enc/.sjs）：按实际种类说清，
         // 添加时就拦，不存进去点开才报错。
         _toast(detected.encryptedMessage);
         return;
@@ -622,7 +622,7 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 导入文件（全格式，可多选批量）：.py/.js/.json/.m3u/.txt/.zip
+  /// 导入文件（全格式，可多选批量）：.py/.js/.json/.m3u/.txt/.zip/.sjs
   /// 内容自动识别，按目标分流到点播/直播/音乐/漫画/小说/听书；
   /// 批量时分组只选一次、逐个导入、重复可全部覆盖/全部跳过，
   /// 最后汇总成功（新增/覆盖）/跳过/失败，不逐个弹提示。
@@ -631,7 +631,7 @@ class _HomePageState extends State<HomePage> {
     // 大文件走路径流式复制/解压，小源文件才读字节识别。
     const exts = [
       'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3',
-      'html', 'htm', 'zip', 'enc'
+      'html', 'htm', 'zip', 'enc', 'sjs'
     ];
     FilePickerResult? result;
     try {
@@ -880,11 +880,12 @@ class _HomePageState extends State<HomePage> {
         }
         // 普通 zip：取包内第一个源文件按内容识别
         final inner = zip.files.firstWhere(
-            (e) => RegExp(r'\.(py|js|json|m3u|txt|xml)$', caseSensitive: false)
+            (e) => RegExp(r'\.(py|js|json|m3u|txt|xml|sjs)$',
+                caseSensitive: false)
                 .hasMatch(e),
             orElse: () => '');
         if (inner.isEmpty) {
-          _toast('zip 里没有可识别的源文件（py/js/json/m3u/txt）');
+          _toast('zip 里没有可识别的源文件（py/js/json/m3u/txt/sjs）');
           return ('failed', 'zip 里没有可识别的源文件');
         }
         final innerBytes = await File('${zip.dir}/$inner').readAsBytes();
@@ -1375,6 +1376,27 @@ class _HomePageState extends State<HomePage> {
   bool _showDisabled = true;
   // 管理默认收起成一个盒子，点开才展开里面的功能。
   bool _manageExpanded = false;
+  // 点播源各分类（订阅/直播/网盘/本地文件/账户/媒体源及组）可点标题旁
+  // 箭头收起，免得订阅过多不停下滑；状态落盘记住。
+  Set<String> _collapsed = {};
+
+  bool _isCollapsed(String key) =>
+      _query.isEmpty && _collapsed.contains(key);
+
+  void _toggleCollapsed(String key) {
+    setState(() {
+      if (!_collapsed.remove(key)) _collapsed.add(key);
+    });
+    Store.saveJsonList('home_collapsed_sections',
+        [for (final k in _collapsed) {'key': k}]);
+  }
+
+  Widget _collapseChevron(String key) => AnimatedRotation(
+        turns: _isCollapsed(key) ? -0.25 : 0,
+        duration: const Duration(milliseconds: 180),
+        child: Icon(Icons.expand_more,
+            color: Theme.of(context).colorScheme.onSurfaceVariant),
+      );
   Map<String, int> _siteCounts = {};
   final Map<MediaKind, List<MediaSourceEntry>> _media = {};
 
@@ -1392,6 +1414,8 @@ class _HomePageState extends State<HomePage> {
       _media[kind] = await MediaSources.load(kind);
     }
     _groups = await Store.loadGroups();
+    final collapsed = await Store.loadJsonList('home_collapsed_sections');
+    _collapsed = {for (final c in collapsed) '${c['key']}'}..remove('');
   }
 
   Future<void> _saveCount(String url, int count) async {
@@ -1456,14 +1480,29 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _sectionHead(String title, {String? action, VoidCallback? onAction}) {
+  Widget _sectionHead(String title,
+      {String? action, VoidCallback? onAction, String? section}) {
+    final head = Text(title,
+        style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600));
     return Padding(
       padding: const EdgeInsets.fromLTRB(2, 16, 2, 8),
       child: Row(
         children: [
-          Text(title,
-              style:
-                  const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+          if (section != null)
+            InkWell(
+              onTap: () => _toggleCollapsed(section),
+              borderRadius: BorderRadius.circular(8),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  head,
+                  const SizedBox(width: 2),
+                  _collapseChevron(section),
+                ]),
+              ),
+            )
+          else
+            head,
           const Spacer(),
           if (action != null)
             TextButton(onPressed: onAction, child: Text(action)),
@@ -1953,6 +1992,9 @@ class _HomePageState extends State<HomePage> {
                                 // 单独切到「管理」时直接展开盒子，
                                 // 不然整页只剩一个收起的盒子。
                                 if (f == '管理') _manageExpanded = true;
+                                // 单独切到某分类时展开它，
+                                // 不然整页只剩一个收起的标题。
+                                _collapsed.remove(f);
                               }),
                             ),
                           ),
@@ -1964,9 +2006,24 @@ class _HomePageState extends State<HomePage> {
                       padding: const EdgeInsets.fromLTRB(2, 20, 2, 10),
                       child: Row(
                         children: [
-                          Text('订阅  ${_subs.length}',
-                              style: const TextStyle(
-                                  fontSize: 20, fontWeight: FontWeight.w600)),
+                          InkWell(
+                            onTap: () => _toggleCollapsed('订阅'),
+                            borderRadius: BorderRadius.circular(8),
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text('订阅  ${_subs.length}',
+                                        style: const TextStyle(
+                                            fontSize: 20,
+                                            fontWeight: FontWeight.w600)),
+                                    const SizedBox(width: 2),
+                                    _collapseChevron('订阅'),
+                                  ]),
+                            ),
+                          ),
                           const Spacer(),
                           TextButton.icon(
                             onPressed: _refreshAll,
@@ -1981,6 +2038,7 @@ class _HomePageState extends State<HomePage> {
                         ],
                       ),
                     ),
+                    if (!_isCollapsed('订阅')) ...[
                     if (subs.isEmpty)
                       Padding(
                         padding: const EdgeInsets.all(24),
@@ -1991,21 +2049,27 @@ class _HomePageState extends State<HomePage> {
                     for (final (gname, gidxs) in groupSections(
                         subs, _groups, (i) => _subs[i].group)) ...[
                       if (_groups.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(2, 12, 2, 8),
-                          child: Row(children: [
-                            const Icon(Icons.folder_outlined, size: 18),
-                            const SizedBox(width: 6),
-                            Text(gname,
-                                style: const TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600)),
-                            const SizedBox(width: 8),
-                            Text('${gidxs.length}',
-                                style:
-                                    TextStyle(color: cs.onSurfaceVariant)),
-                          ]),
+                        InkWell(
+                          onTap: () => _toggleCollapsed('订阅组:$gname'),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(2, 12, 2, 8),
+                            child: Row(children: [
+                              const Icon(Icons.folder_outlined, size: 18),
+                              const SizedBox(width: 6),
+                              Text(gname,
+                                  style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600)),
+                              const SizedBox(width: 8),
+                              Text('${gidxs.length}',
+                                  style:
+                                      TextStyle(color: cs.onSurfaceVariant)),
+                              _collapseChevron('订阅组:$gname'),
+                            ]),
+                          ),
                         ),
+                      if (!_isCollapsed('订阅组:$gname'))
                       for (final i in gidxs)
                       _rowCard(
                         icon: Icons.movie_filter,
@@ -2037,26 +2101,40 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ),
                     ],
+                    ],
                   ],
                   if (show('直播')) ...[
                     _sectionHead('直播  ${_lives.length}',
-                        action: '+ 添加', onAction: _addSubscription),
+                        action: '+ 添加',
+                        onAction: _addSubscription,
+                        section: '直播'),
+                    if (!_isCollapsed('直播')) ...[
                     for (final (gname, gidxs) in groupSections(
                         List.generate(_lives.length, (i) => i),
                         _groups,
                         (i) => _lives[i].group)) ...[
                       if (_groups.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(2, 12, 2, 8),
-                          child: Row(children: [
-                            const Icon(Icons.folder_outlined, size: 18),
-                            const SizedBox(width: 6),
-                            Text(gname,
-                                style: const TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600)),
-                          ]),
+                        InkWell(
+                          onTap: () => _toggleCollapsed('直播组:$gname'),
+                          borderRadius: BorderRadius.circular(8),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(2, 12, 2, 8),
+                            child: Row(children: [
+                              const Icon(Icons.folder_outlined, size: 18),
+                              const SizedBox(width: 6),
+                              Text(gname,
+                                  style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600)),
+                              const SizedBox(width: 8),
+                              Text('${gidxs.length}',
+                                  style:
+                                      TextStyle(color: cs.onSurfaceVariant)),
+                              _collapseChevron('直播组:$gname'),
+                            ]),
+                          ),
                         ),
+                      if (!_isCollapsed('直播组:$gname'))
                       for (final i in gidxs)
                       _rowCard(
                         icon: Icons.sensors,
@@ -2088,9 +2166,11 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ),
                     ],
+                    ],
                   ],
                   if (show('网盘')) ...[
-                    _sectionHead('网盘'),
+                    _sectionHead('网盘', section: '网盘'),
+                    if (!_isCollapsed('网盘')) ...[
                     _grid([
                       for (final (kind, icon, color, sub, key) in [
                         (CloudKind.quark, Icons.cloud, Colors.lightBlue,
@@ -2103,6 +2183,16 @@ class _HomePageState extends State<HomePage> {
                             'Cookie', 'tianyi'),
                         (CloudKind.baidu, Icons.cloud, Colors.indigoAccent,
                             'Cookie', 'baidu'),
+                        (CloudKind.pikpak, Icons.cloud, Colors.blueAccent,
+                            '账号密码/token', 'pikpak'),
+                        (CloudKind.ali, Icons.cloud,
+                            Colors.deepPurpleAccent, 'refresh_token', 'ali'),
+                        (CloudKind.pan123, Icons.storage, Colors.green,
+                            '账号密码/token', 'pan123'),
+                        (CloudKind.xunlei, Icons.bolt, Colors.blueAccent,
+                            '短信验证码', 'xunlei'),
+                        (CloudKind.yidong, Icons.cloud, Colors.blue,
+                            '网页短信登录', 'yidong'),
                       ])
                         _gridCard(icon, color, kind.label, sub,
                             () => Navigator.push(
@@ -2110,16 +2200,6 @@ class _HomePageState extends State<HomePage> {
                                 MaterialPageRoute(
                                     builder: (_) =>
                                         CloudDrivePage(kind: kind))),
-                            iconKey: key),
-                      for (final (name, icon, color, key) in [
-                        ('123 云盘', Icons.storage, Colors.green, 'pan123'),
-                        ('移动云盘', Icons.cloud, Colors.blue, 'yidong'),
-                        ('阿里云盘', Icons.cloud, Colors.deepPurpleAccent,
-                            'ali'),
-                        ('迅雷', Icons.bolt, Colors.blueAccent, 'xunlei'),
-                      ])
-                        _gridCard(icon, color, name, '登录',
-                            () => _soon('$name 登录'),
                             iconKey: key),
                       _gridCard(Icons.wb_sunny, Colors.amber, '光鸭云盘',
                           '短信/扫码登录',
@@ -2136,12 +2216,14 @@ class _HomePageState extends State<HomePage> {
                     ]),
                     Padding(
                       padding: const EdgeInsets.only(top: 6),
-                      child: Text('光鸭/115/夸克可扫码；UC/百度/天翼粘贴 Cookie。凭据只存本机。',
+                      child: Text('光鸭短信/扫码；115/夸克扫码；迅雷短信验证码；移动网页短信登录；PikPak/123 账号密码；阿里 refresh_token；UC/百度/天翼 Cookie。凭据只存本机，密码不保存。',
                           style: TextStyle(color: cs.onSurfaceVariant)),
                     ),
+                    ],
                   ],
                   if (_filter == '全部') ...[
-                    _sectionHead('本地文件'),
+                    _sectionHead('本地文件', section: '本地文件'),
+                    if (!_isCollapsed('本地文件'))
                     _grid([
                       _gridCard(Icons.smartphone, Colors.lightBlue, '本机',
                           '我的 iPhone', () => openLocalDevice(context)),
@@ -2157,7 +2239,8 @@ class _HomePageState extends State<HomePage> {
                     ]),
                   ],
                   if (show('账户')) ...[
-                    _sectionHead('账户'),
+                    _sectionHead('账户', section: '账户'),
+                    if (!_isCollapsed('账户'))
                     _grid([
                       _gridCard(Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
                           '免登录看 · 登录提画质',
@@ -2199,11 +2282,13 @@ class _HomePageState extends State<HomePage> {
                       _sectionHead(
                           '${kind.label}  ${_media[kind]?.length ?? 0}',
                           action: '+ 添加',
+                          section: kind.label,
                           onAction: () async {
                             if (await addMediaSource(context, kind)) {
                               await _load();
                             }
                           }),
+                      if (!_isCollapsed(kind.label)) ...[
                       for (final e in () {
                         final list = (_media[kind] ?? [])
                             .where((e) => _showDisabled || e.enabled)
@@ -2274,6 +2359,7 @@ class _HomePageState extends State<HomePage> {
                             }
                           },
                         ),
+                      ],
                     ],
                   if (show('管理')) ...[
                     const SizedBox(height: 16),
@@ -2646,6 +2732,14 @@ class _SiteListPageState extends State<_SiteListPage> {
                   return Opacity(
                     opacity: pref.enabled ? 1 : 0.55,
                     child: ListTile(
+                      dense: true,
+                      visualDensity:
+                          const VisualDensity(horizontal: -2, vertical: -4),
+                      contentPadding:
+                          const EdgeInsets.fromLTRB(12, 0, 2, 0),
+                      minVerticalPadding: 2,
+                      minLeadingWidth: 22,
+                      horizontalTitleGap: 8,
                       leading: Icon(
                         r != null
                             ? switch (r.status) {
@@ -2667,10 +2761,14 @@ class _SiteListPageState extends State<_SiteListPage> {
                                 SourceCheckStatus.skipped => Colors.grey,
                               }
                             : (pref.enabled ? null : Colors.grey),
+                        size: 20,
                       ),
                       title: Text(
                           pref.name.isEmpty ? site.name : pref.name,
-                          style: TextStyle(color: grey)),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: grey, fontSize: 13.5, height: 1.15)),
                       subtitle: Text(
                           withRemark(
                               r?.msg ??
@@ -2682,23 +2780,44 @@ class _SiteListPageState extends State<_SiteListPage> {
                                               ? _spiderLabel(site)
                                               : 'CMS 源'))),
                               pref.remark),
-                          style: TextStyle(color: grey)),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: grey, fontSize: 11, height: 1.1)),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Switch(
-                            value: pref.enabled,
-                            onChanged: (_) => _togglePref(site, 'toggle'),
+                          SizedBox(
+                            width: 44,
+                            height: 32,
+                            child: Transform.scale(
+                              scale: 0.82,
+                              child: Switch(
+                                value: pref.enabled,
+                                materialTapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                                onChanged: (_) =>
+                                    _togglePref(site, 'toggle'),
+                              ),
+                            ),
                           ),
                           if (_inFlight.contains(i) ||
                               (_checking && r == null))
                             const SizedBox(
-                                width: 20,
+                                width: 28,
                                 height: 20,
-                                child:
-                                    CircularProgressIndicator(strokeWidth: 2))
+                                child: Center(
+                                    child: SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                            strokeWidth: 2))))
                           else
                             PopupMenuButton<String>(
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                  minWidth: 28, minHeight: 32),
+                              iconSize: 20,
                               icon: const Icon(Icons.more_vert),
                               onSelected: (v) => v == 'recheck'
                                   ? _checkOne(i)

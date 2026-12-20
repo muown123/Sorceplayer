@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -6,9 +7,10 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../services/cloud_drives.dart';
 import '../widgets/confirm_delete.dart';
 import 'player_page.dart';
+import 'yidong_web_login.dart';
 
-/// 115 / 夸克 / UC / 百度 / 天翼云盘：扫码或 Cookie 登录 +
-/// 文件浏览 + 视频播放。凭据只存本机，不进日志/备份。
+/// 各网盘：扫码 / 账号密码 / Cookie / token 登录 +
+/// 文件浏览 + 视频播放。凭据只存本机，不进日志/备份；密码不落盘。
 class CloudDrivePage extends StatefulWidget {
   final CloudKind kind;
   const CloudDrivePage({super.key, required this.kind});
@@ -50,6 +52,13 @@ class _CloudLoginPage extends StatefulWidget {
 
 class _CloudLoginPageState extends State<_CloudLoginPage> {
   final _cookie = TextEditingController();
+  final _user = TextEditingController();
+  final _pass = TextEditingController();
+  final _phone = TextEditingController();
+  final _smsCode = TextEditingController();
+  String _smsVid = '';
+  int _smsCountdown = 0;
+  Timer? _smsTimer;
   bool _busy = false;
   String _qrData = '';
   String _qrCred = '';
@@ -58,7 +67,12 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
   @override
   void dispose() {
     _poll?.cancel();
+    _smsTimer?.cancel();
     _cookie.dispose();
+    _user.dispose();
+    _pass.dispose();
+    _phone.dispose();
+    _smsCode.dispose();
     super.dispose();
   }
 
@@ -68,8 +82,75 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
     }
   }
 
+  Future<void> _loginPassword() async {
+    if (_user.text.trim().isEmpty || _pass.text.isEmpty) {
+      return _toast('先填账号和密码');
+    }
+    setState(() => _busy = true);
+    try {
+      await CloudDrives.loginWithPassword(
+          widget.kind, _user.text, _pass.text);
+      _toast('${widget.kind.label}登录成功');
+      widget.onDone();
+    } catch (e) {
+      _toast('$e'.replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _sendSms() async {
+    if (_phone.text.trim().isEmpty) return _toast('先填手机号');
+    setState(() => _busy = true);
+    try {
+      _smsVid = await CloudDrives.sendXunleiSms(_phone.text);
+      _toast('验证码已发送');
+      setState(() => _smsCountdown = 60);
+      _smsTimer?.cancel();
+      _smsTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted || _smsCountdown <= 0) return t.cancel();
+        setState(() => _smsCountdown--);
+      });
+    } catch (e) {
+      _toast(_clean(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _loginSms() async {
+    if (_smsVid.isEmpty) return _toast('先点「发送验证码」');
+    if (_smsCode.text.trim().isEmpty) return _toast('填短信验证码');
+    setState(() => _busy = true);
+    try {
+      await CloudDrives.loginXunleiSms(_phone.text, _smsVid, _smsCode.text);
+      _toast('迅雷登录成功');
+      widget.onDone();
+    } catch (e) {
+      _toast(_clean(e));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _webLogin() async {
+    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+      return _toast('桌面端没有内置网页登录，请在下方粘贴 Authorization');
+    }
+    final ok = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(builder: (_) => const YidongWebLoginPage()),
+    );
+    if (ok == true && mounted) {
+      _toast('移动云盘登录成功');
+      widget.onDone();
+    }
+  }
+
   Future<void> _loginCookie() async {
-    if (_cookie.text.trim().isEmpty) return _toast('先粘贴 Cookie');
+    if (_cookie.text.trim().isEmpty) {
+      return _toast('先${widget.kind.credentialLabel}');
+    }
     setState(() => _busy = true);
     try {
       await CloudDrives.loginWithCookie(widget.kind, _cookie.text);
@@ -124,7 +205,8 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
-          Icon(Icons.cloud, size: 56, color: cs.primary),
+          Icon(k == CloudKind.xunlei ? Icons.bolt : Icons.cloud,
+              size: 56, color: cs.primary),
           const SizedBox(height: 8),
           Text(k.label,
               textAlign: TextAlign.center,
@@ -138,6 +220,65 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
           Text('登录凭据只保存在本机，不上传、不进备份。',
               textAlign: TextAlign.center,
               style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+          if (k.supportsSms) ...[
+            const SizedBox(height: 20),
+            TextField(
+              controller: _phone,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                labelText: '手机号',
+                hintText: '迅雷账号绑定的手机号',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            if (_smsVid.isEmpty)
+              FilledButton(
+                onPressed: _busy ? null : _sendSms,
+                child: Text(_busy ? '发送中…' : '发送验证码'),
+              )
+            else ...[
+              Row(children: [
+                Expanded(
+                  child: TextField(
+                    controller: _smsCode,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: '短信验证码',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                OutlinedButton(
+                  onPressed: (_busy || _smsCountdown > 0) ? null : _sendSms,
+                  child:
+                      Text(_smsCountdown > 0 ? '${_smsCountdown}s' : '重新发送'),
+                ),
+              ]),
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: _busy ? null : _loginSms,
+                child: Text(_busy ? '登录中…' : '登录'),
+              ),
+            ],
+            const SizedBox(height: 24),
+            const Divider(),
+          ],
+          if (k.supportsWebLogin) ...[
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              onPressed: _busy ? null : _webLogin,
+              icon: const Icon(Icons.sms),
+              label: const Text('网页短信登录'),
+            ),
+            const SizedBox(height: 8),
+            Text('打开移动云盘官方登录页，用手机号+验证码登录，'
+                '登录后自动返回并保存授权（只存本机）。',
+                style: TextStyle(color: cs.onSurfaceVariant)),
+            const SizedBox(height: 24),
+            const Divider(),
+          ],
           if (k.supportsQr) ...[
             const SizedBox(height: 20),
             FilledButton.icon(
@@ -162,27 +303,58 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
             const SizedBox(height: 24),
             const Divider(),
           ],
+          if (k.supportsPassword) ...[
+            const SizedBox(height: 20),
+            TextField(
+              controller: _user,
+              keyboardType: TextInputType.emailAddress,
+              autocorrect: false,
+              decoration: InputDecoration(
+                labelText: k == CloudKind.pikpak ? '邮箱 / 手机号' : '账号',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _pass,
+              obscureText: true,
+              autocorrect: false,
+              decoration: const InputDecoration(
+                labelText: '密码（只用于登录，不保存）',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: _busy ? null : _loginPassword,
+              child: Text(_busy ? '登录中…' : '账号密码登录'),
+            ),
+            const SizedBox(height: 24),
+            const Divider(),
+          ],
           const SizedBox(height: 16),
           TextField(
             controller: _cookie,
-            minLines: 3,
+            minLines: k.isTokenKind ? 2 : 3,
             maxLines: 6,
+            autocorrect: false,
             decoration: InputDecoration(
-              labelText: '粘贴 Cookie',
+              labelText: k.credentialLabel,
               hintText: k.cookieHint,
               border: const OutlineInputBorder(),
             ),
           ),
           const SizedBox(height: 8),
-          Text(
-              '获取方法：电脑浏览器登录网盘网页版，按 F12 打开开发者工具，'
-              '在网络请求或 Application → Cookies 里复制整段 Cookie。'
-              'Cookie 等同登录状态，不要发给任何人。',
+          Text(k.credentialHelp,
               style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
           const SizedBox(height: 16),
           OutlinedButton(
             onPressed: _busy ? null : _loginCookie,
-            child: Text(_busy ? '验证中…' : '用 Cookie 登录'),
+            child: Text(_busy
+                ? '验证中…'
+                : k.isTokenKind
+                    ? '用 token 登录'
+                    : '用 Cookie 登录'),
           ),
         ],
       ),

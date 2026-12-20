@@ -20,6 +20,7 @@ import 'player_gestures_page.dart';
 import 'player_interface_page.dart';
 import 'source_manage_page.dart';
 import '../services/player_controls.dart';
+import '../services/player_kernel.dart';
 
 /// 设置页：只放大类入口——主题、首页（收起，点击展开）、播放器设置（点进去）、
 /// 数据与资源、缓存与数据、关于。默认倍速等播放相关项都在播放器设置里。
@@ -349,7 +350,7 @@ class _SettingsPageState extends State<SettingsPage> {
             child: ListTile(
               leading: const Icon(Icons.view_column_outlined),
               title: const Text('自定义底栏'),
-              subtitle: const Text('底栏五栏的显示、隐藏与排序，改完即时生效'),
+              subtitle: const Text('底栏五栏的显示、隐藏、排序与默认启动页，改完即时生效'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => Navigator.push(
                 context,
@@ -492,8 +493,9 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 }
 
-/// 自定义底栏：拖动排序、开关显示/隐藏，改动即时生效并保存。
-/// 「更多」是设置入口锁定显示；至少保留两栏。
+/// 自定义底栏：拖动排序、开关显示/隐藏、单选默认启动页，改动即时生效并保存。
+/// 「更多」是设置入口锁定显示；至少保留两栏；默认启动页只能选显示中的栏，
+/// 把默认页隐藏时默认自动落到第一个显示的栏（bottom_bar.dart 容错）。
 class BottomBarSettingsPage extends StatefulWidget {
   const BottomBarSettingsPage({super.key});
 
@@ -555,7 +557,8 @@ class _BottomBarSettingsPageState extends State<BottomBarSettingsPage> {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
             child: Text(
-              '拖动右侧把手排序，开关控制显示/隐藏，改完底栏即时生效。'
+              '拖动右侧把手排序，开关控制显示/隐藏，单选框设进入 App 时'
+              '默认打开的页面，改完即时生效。'
               '「更多」是设置入口，不能隐藏；至少保留两栏。',
               style: Theme.of(context).textTheme.bodySmall,
             ),
@@ -587,14 +590,27 @@ class _BottomBarSettingsPageState extends State<BottomBarSettingsPage> {
                             ? null
                             : TextStyle(
                                 color: Theme.of(context).disabledColor)),
-                    subtitle: Text(locked
-                        ? '设置入口，始终显示'
-                        : visible
-                            ? '显示中'
-                            : '已隐藏'),
+                    subtitle: Text(_config.defaultTab == id
+                        ? '默认启动页 · 进入 App 先打开这一页'
+                        : locked
+                            ? '设置入口，始终显示'
+                            : visible
+                                ? '显示中'
+                                : '已隐藏'),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
+                        // 默认启动页单选：隐藏的栏不能设为默认。
+                        IconButton(
+                          tooltip: '设为默认启动页',
+                          icon: Icon(_config.defaultTab == id
+                              ? Icons.radio_button_checked
+                              : Icons.radio_button_unchecked),
+                          onPressed: visible
+                              ? () => _apply(
+                                  _config.copyWith(defaultTab: id))
+                              : null,
+                        ),
                         Switch(
                           value: visible,
                           onChanged: locked
@@ -651,6 +667,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
   bool _pipEnabled = true;
   bool _adBlockEnabled = true;
   bool _autoLandscape = true;
+  PlayerKernel _kernel = PlayerKernel.system;
 
   @override
   void initState() {
@@ -672,6 +689,9 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
     });
     PlayerControls.load().then((c) {
       if (mounted) setState(() => _autoLandscape = c.autoLandscape);
+    });
+    PlayerKernelSetting.load().then((k) {
+      if (mounted) setState(() => _kernel = k);
     });
   }
 
@@ -713,7 +733,41 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
       body: ListView(
         padding: centeredPadding(context, bottom: 32),
         children: [
-          _section('默认倍速'),
+          _section('播放内核'),
+          Card(
+            child: Column(
+              children: [
+                for (final k in PlayerKernel.values) ...[
+                  RadioListTile<PlayerKernel>(
+                    value: k,
+                    groupValue: _kernel,
+                    onChanged: k.available
+                        ? (v) async {
+                            if (v == null) return;
+                            setState(() => _kernel = v);
+                            await PlayerKernelSetting.save(v);
+                          }
+                        : null,
+                    title: Text(k.label),
+                    subtitle: Text(k.available
+                        ? k.desc
+                        : '${k.desc}（当前平台不可用）'),
+                  ),
+                  if (k != PlayerKernel.values.last)
+                    const Divider(height: 1),
+                ],
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 8, 16, 12),
+                  child: Text(
+                    '播放中也可在右下「更多」里手动换内核；某内核播放失败会自动切换其他内核重试。',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 24),
+          _section('默认倍速 · 记忆上次播放倍速'),
           Card(
             child: Padding(
               padding: const EdgeInsets.all(12),
@@ -845,7 +899,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                 ListTile(
                   leading: const Icon(Icons.info_outline),
                   title: const Text('OSD信息显示'),
-                  subtitle: const Text('时间、帧率、网速、播放速度、电量等常驻小字'),
+                  subtitle: const Text('时间、网速、电量常驻小字，及右下媒体徽标自选'),
                   trailing: const Icon(Icons.chevron_right),
                   onTap: () => Navigator.push(
                     context,

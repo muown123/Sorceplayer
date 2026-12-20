@@ -80,7 +80,8 @@ class _PosterBadges extends StatelessWidget {
 }
 
 /// 服务器连接呼吸灯：连接成功绿色、失败红色、探测中灰色，
-/// 明暗+光晕周期呼吸；页面不可见时停动画省电。
+/// 明暗+光晕+大小同步周期呼吸（圆圈随呼吸变大变小）；
+/// 页面不可见时停动画省电。
 class _BreathingDot extends StatefulWidget {
   final bool? online; // null=探测中
   final bool animate;
@@ -134,19 +135,31 @@ class _BreathingDotState extends State<_BreathingDot>
         animation: _c,
         builder: (_, __) {
           final t = Curves.easeInOut.transform(_c.value);
-          return Container(
-            width: 8,
-            height: 8,
+          // 实体圆圈本身随呼吸明显胀缩：5↔12.5dp（2.5 倍），
+          // 不是只变光晕/透明度。外层固定 14dp 占位，
+          // 防缩放时把服名/卡片布局顶来顶去。
+          final d = 5.0 + 7.5 * t;
+          return SizedBox(
+            width: 14,
+            height: 14,
+            child: Center(
+              child: Container(
+            width: d,
+            height: d,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: color.withValues(alpha: 0.45 + 0.55 * t),
+              // 实体保持接近不透明，胀缩一眼可见；
+              // 明暗只做辅助，不靠变淡冒充变小。
+              color: color.withValues(alpha: 0.8 + 0.2 * t),
               boxShadow: [
                 BoxShadow(
-                  color: color.withValues(alpha: 0.15 + 0.45 * t),
-                  blurRadius: 3 + 5 * t,
-                  spreadRadius: 0.5 + 1.5 * t,
+                  color: color.withValues(alpha: 0.2 + 0.5 * t),
+                  blurRadius: 3 + 6 * t,
+                  spreadRadius: 0.5 + 2 * t,
                 ),
               ],
+            ),
+              ),
             ),
           );
         },
@@ -1155,7 +1168,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         onTap: () => _enterServer(s),
         onLongPress: () => _serverMenu(s),
         child: Container(
-          padding: const EdgeInsets.fromLTRB(16, 11, 14, 10),
+          padding: const EdgeInsets.fromLTRB(14, 11, 12, 10),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(24),
             gradient: LinearGradient(
@@ -1190,11 +1203,12 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                     child: Row(children: [
                       Flexible(
                         child: Text(s.name,
-                            maxLines: 1,
+                            maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                                 color: fg,
-                                fontSize: 17,
+                                fontSize: 15,
+                                height: 1.15,
                                 fontWeight: FontWeight.w700)),
                       ),
                       const SizedBox(width: 6),
@@ -1215,11 +1229,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                   const SizedBox(width: 8),
                   // 右上图标：自定义图片/emoji，未自定义默认
                   // Emby 绿色播放标（与首页选源列表同步）。
-                  EmbyServerIcon(server: s, tint: tint, fg: fg, dark: dark),
+                  EmbyServerIcon(server: s, tint: tint, fg: fg, dark: dark, size: 36),
                 ],
               ),
               SizedBox(
-                height: 17,
+                height: 15,
                 child: s.remark.isEmpty
                     ? null
                     : Align(
@@ -1227,20 +1241,20 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         child: Text(s.remark,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: sub, fontSize: 13)),
+                            style: TextStyle(color: sub, fontSize: 11.5)),
                       ),
               ),
               const Spacer(),
               Row(children: [
-                Icon(Icons.movie_outlined, size: 16, color: sub),
+                Icon(Icons.movie_outlined, size: 14, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.movieCount),
-                    style: TextStyle(color: sub, fontSize: 13.5)),
+                    style: TextStyle(color: sub, fontSize: 12)),
                 const SizedBox(width: 14),
-                Icon(Icons.live_tv_outlined, size: 16, color: sub),
+                Icon(Icons.live_tv_outlined, size: 14, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.seriesCount),
-                    style: TextStyle(color: sub, fontSize: 13.5)),
+                    style: TextStyle(color: sub, fontSize: 12)),
               ]),
               const SizedBox(height: 4),
               Row(children: [
@@ -1248,10 +1262,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                   child: Text(backups > 0 ? '主线路 · 备用$backups' : '主线路',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: sub, fontSize: 13)),
+                      style: TextStyle(color: sub, fontSize: 11.5)),
                 ),
                 Text(_relativeTime(_lastPlayedMs(s)),
-                    style: TextStyle(color: sub, fontSize: 13)),
+                    style: TextStyle(color: sub, fontSize: 11.5)),
               ]),
             ],
           ),
@@ -1301,9 +1315,6 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                 tooltip: '添加服务器',
               ),
             ]),
-            const SizedBox(height: 4),
-            Text('点服务器直接进入，长按编辑 · 呼吸灯绿=连接成功 红=失败',
-                style: TextStyle(color: cs.onSurfaceVariant)),
             const SizedBox(height: 16),
             if (_servers.isEmpty)
               Padding(

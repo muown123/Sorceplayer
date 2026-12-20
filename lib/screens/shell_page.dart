@@ -13,6 +13,7 @@ import '../services/discover_layout.dart';
 import '../services/favorites.dart';
 import '../services/icon_library.dart';
 import '../services/media_sources.dart';
+import '../services/offline.dart';
 import '../services/plugin_registry.dart';
 import '../services/site_cache.dart';
 import '../services/source_router.dart';
@@ -50,14 +51,22 @@ class ShellPage extends StatefulWidget {
 class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   // 当前栏 id（自定义底栏可隐藏/排序，页面本体仍按固定顺序放 IndexedStack，
   // 保住各页状态不因改底栏重建）。
-  String _tabId = 'home';
+  // 初始先按已加载的配置（热重启/二次进入时 notifier 已有值），
+  // 冷启动配置异步读回后在 initState 里再对齐到默认启动页。
+  String _tabId = BottomBarSettings.notifier.value.defaultTab;
+  // 用户手动切过栏后，迟到的配置读回不再把页面拽回默认页。
+  bool _userSwitched = false;
   int get _index => BottomBarConfig.defaultOrder.indexOf(_tabId);
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    BottomBarSettings.load();
+    BottomBarSettings.load().then((config) {
+      if (mounted && !_userSwitched && _tabId != config.defaultTab) {
+        setState(() => _tabId = config.defaultTab);
+      }
+    });
     BottomBarSettings.notifier.addListener(_onBarConfigChanged);
     // 插件自动更新：启动静默检查（6 小时节流在注册表内）
     PluginRegistry.maybeAutoCheck();
@@ -85,8 +94,24 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
       PluginRegistry.maybeAutoCheck();
     }
   }
-  int _moreTick = 0;
+  // 各栏重置计数：底栏点哪个就把哪栏的 key 换掉重建，
+  // 回到该栏最开始页面（如资源库已进服内，点资源库回服务器列表；
+  // 首页/点播源回顶部、搜索清词条结果、更多回根页）。
+  // 只重置被点的那栏，其余栏状态保留到它被点时再重置。
+  final Map<String, int> _tabTicks = {};
   bool _barCollapsed = false; // 滑动时收起底栏（仿映匣）
+
+  /// 切到某栏并回到它的最开始页面（底栏点选、更多页快捷入口共用）。
+  void _goTab(String id) {
+    setState(() {
+      _userSwitched = true;
+      _collapseTimer?.cancel();
+      _collapseTimer = null;
+      _barCollapsed = false;
+      _tabId = id;
+      _tabTicks[id] = (_tabTicks[id] ?? 0) + 1;
+    });
+  }
   Timer? _collapseTimer; // 上滑收起延迟 0.3 秒，防误收
 
   static const _tabs = {
@@ -109,9 +134,10 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
     final glassBorder = dark
         ? Colors.white.withValues(alpha: 0.28)
         : Colors.white.withValues(alpha: 0.9);
-    final selectedPill = dark
-        ? Colors.white.withValues(alpha: 0.22)
-        : Colors.black.withValues(alpha: 0.12);
+    // Rex 式底栏：选中用强调色 + 淡色胶囊，未选中中性灰白，
+    // 不再整栏纯白靠字重区分。
+    final accent = Theme.of(context).colorScheme.primary;
+    final selectedPill = accent.withValues(alpha: dark ? 0.20 : 0.14);
     final fg = dark ? Colors.white : const Color(0xFF111114);
     final fgDim = dark
         ? Colors.white.withValues(alpha: 0.82)
@@ -157,20 +183,21 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
               child: IndexedStack(
         index: _index,
         children: [
-          _HomePage(active: _index == 0),
-          const HomePage(),
-          EmbyPage(active: _index == 2, embedded: true),
-          const SearchPage(),
+          _HomePage(
+              key: ValueKey('home-${_tabTicks['home'] ?? 0}'),
+              active: _index == 0),
+          HomePage(key: ValueKey('sources-${_tabTicks['sources'] ?? 0}')),
+          EmbyPage(
+              key: ValueKey('library-${_tabTicks['library'] ?? 0}'),
+              active: _index == 2,
+              embedded: true),
+          SearchPage(key: ValueKey('search-${_tabTicks['search'] ?? 0}')),
           _MorePage(
-            key: ValueKey(_moreTick),
+            key: ValueKey('more-${_tabTicks['more'] ?? 0}'),
             // i 是固定顺序下标（1 点播源 / 2 资源库）；该栏被用户隐藏时
             // 也照常跳过去（快捷入口是明确意图），底栏只是没有选中态。
-            onGoTab: (i) => setState(() {
-              _collapseTimer?.cancel();
-              _collapseTimer = null;
-              _barCollapsed = false;
-              _tabId = BottomBarConfig.defaultOrder[i];
-            }),
+            // 同样回到该栏最开始页面。
+            onGoTab: (i) => _goTab(BottomBarConfig.defaultOrder[i]),
           ),
         ],
               ),
@@ -250,13 +277,9 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                             Expanded(
                               child: GestureDetector(
                                 behavior: HitTestBehavior.opaque,
-                                onTap: () => setState(() {
-                                  _collapseTimer?.cancel();
-                                  _collapseTimer = null;
-                                  _barCollapsed = false;
-                                  _tabId = id;
-                                  if (id == 'more') _moreTick++; // 更多页计数刷新
-                                }),
+                                // 点哪个回哪个自己的最开始页面
+                                //（不是回 App 首页），已在该栏也重置。
+                                onTap: () => _goTab(id),
                                 child: Container(
                                   padding:
                                       const EdgeInsets.symmetric(vertical: 6),
@@ -271,7 +294,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                                     children: [
                                       Icon(_tabs[id]!.$1,
                                           size: 24,
-                                          color: _tabId == id ? fg : fgDim),
+                                          color: _tabId == id ? accent : fgDim),
                                       const SizedBox(height: 1),
                                       Text(_tabs[id]!.$2,
                                           style: TextStyle(
@@ -279,8 +302,9 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
                                               fontWeight: _tabId == id
                                                   ? FontWeight.w700
                                                   : FontWeight.w600,
-                                              color:
-                                                  _tabId == id ? fg : fgDim)),
+                                              color: _tabId == id
+                                                  ? accent
+                                                  : fgDim)),
                                     ],
                                   ),
                                 ),
@@ -491,7 +515,7 @@ class _HomePage extends StatefulWidget {
   /// 是否当前 tab：IndexedStack 会预建所有页，首页源（可能是
   /// JS 插件站）只在首页可见时才拉，避免启动即执行插件。
   final bool active;
-  const _HomePage({this.active = false});
+  const _HomePage({super.key, this.active = false});
 
   @override
   State<_HomePage> createState() => _HomePageState();
@@ -1606,7 +1630,11 @@ class _HomePageState extends State<_HomePage> {
     }
   }
 
-  Widget _title(String t, {VoidCallback? onMore}) => Padding(
+  Widget _title(String t, {VoidCallback? onMore, VoidCallback? onLongPress}) =>
+      GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onLongPress: onLongPress,
+        child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
         child: Row(
           children: [
@@ -1625,7 +1653,15 @@ class _HomePageState extends State<_HomePage> {
                   Icon(Icons.chevron_right, size: 18),
                 ]),
               ),
+            if (onLongPress != null)
+              Text('长按关闭',
+                  style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context)
+                          .colorScheme
+                          .onSurfaceVariant)),
           ],
+        ),
         ),
       );
 
@@ -1992,6 +2028,48 @@ class _HomePageState extends State<_HomePage> {
     );
   }
 
+  /// 长按关闭继续观看/收藏/待看整栏：落盘开关（设置里可重开），
+  /// SnackBar 可撤销，不删任何数据。
+  Future<void> _closeSmallSection(DiscoverSection sec) async {
+    final name = sec.displayTitle;
+    void apply(bool v) {
+      switch (sec.source) {
+        case DiscoverSource.continueWatching:
+          _showContinueWatching = v;
+        case DiscoverSource.favorites:
+          _showFavorites = v;
+        case DiscoverSource.watchlist:
+          _showWatchlist = v;
+        default:
+          break;
+      }
+    }
+
+    Future<void> save(bool v) => switch (sec.source) {
+          DiscoverSource.continueWatching =>
+            DiscoverLayout.saveHomeToggle(continueWatching: v),
+          DiscoverSource.favorites =>
+            DiscoverLayout.saveHomeToggle(favorites: v),
+          DiscoverSource.watchlist =>
+            DiscoverLayout.saveHomeToggle(watchlist: v),
+          _ => Future.value(),
+        };
+    if (!mounted) return;
+    setState(() => apply(false));
+    await save(false);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text('已关闭首页「$name」，可在设置→首页设置重开'),
+      action: SnackBarAction(
+        label: '撤销',
+        onPressed: () async {
+          if (mounted) setState(() => apply(true));
+          await save(true);
+        },
+      ),
+    ));
+  }
+
   /// 一个分区；隐藏/空/站点拉取失败返回 null 不占位。
   /// 继续观看/收藏/待看还受首页开关控制，关了整栏不显示。
   Widget? _sectionWidget(DiscoverSection sec) {
@@ -2015,15 +2093,25 @@ class _HomePageState extends State<_HomePage> {
     }
     final items = _itemsFor(sec);
     if (items.isEmpty) return null;
-    return Column(
+    final body = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _title(sec.displayTitle, onMore: _edit),
+        _title(sec.displayTitle,
+            onMore: _edit,
+            onLongPress:
+                smallRow != null ? () => _closeSmallSection(sec) : null),
         if (smallRow != null)
           _smallHScroll(items)
         else
           _sectionBody(sec, items),
       ],
+    );
+    // 继续观看/收藏/待看：整栏（含条目）长按直接关闭。
+    if (smallRow == null) return body;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onLongPress: () => _closeSmallSection(sec),
+      child: body,
     );
   }
 
@@ -2249,7 +2337,8 @@ class _HomePageState extends State<_HomePage> {
     );
   }
 
-  /// 首页源分区：当前分类横滑海报 + 更多（进站点页）。
+  /// 首页源分区：当前分类全部资源三列网格尽量多展示 + 更多（进站点页）。
+  /// 继续观看/收藏/待看等仍只一排横滑（见 _smallHScroll）。
   Widget? _homeSection() {
     final site = _homeSite;
     if (site == null) return null;
@@ -2260,7 +2349,6 @@ class _HomePageState extends State<_HomePage> {
             .map((c) => c.name)
             .firstOrNull;
     final items = _homeList
-        .take(20)
         .map((v) => _DiscoverItem(
               title: v.name,
               subtitle: [
@@ -2308,47 +2396,44 @@ class _HomePageState extends State<_HomePage> {
                 style: _subtitleStyle),
           )
         else
-          LayoutBuilder(builder: (context, constraints) {
-            const side = 16.0, gap = 12.0;
-            final w = constraints.maxWidth;
-            final cols = w >= 900 ? 6 : (w >= 600 ? 4 : 3);
-            final cardW = (w - side * 2 - gap * (cols - 1)) / cols;
-            return SizedBox(
-            height: 238,
-            child: ListView.separated(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: side),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: isWide(context) ? posterColumns(context) : 3,
+                childAspectRatio: 0.47,
+                crossAxisSpacing: 8,
+                mainAxisSpacing: 12,
+              ),
               itemCount: items.length,
-              separatorBuilder: (_, __) => const SizedBox(width: gap),
               itemBuilder: (ctx, i) {
                 final item = items[i];
                 return GestureDetector(
                   onTap: item.onTap,
-                  child: SizedBox(
-                    width: cardW,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        SizedBox(height: 166, child: _itemPoster(item)),
-                        const SizedBox(height: 6),
-                        Text(item.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                fontSize: 14, fontWeight: FontWeight.w600)),
-                        if (item.subtitle.isNotEmpty)
-                          Text(item.subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: _subtitleStyle),
-                      ],
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(child: _itemPoster(item)),
+                      const SizedBox(height: 6),
+                      Text(item.title,
+                          maxLines: 3,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12,
+                              height: 1.15,
+                              fontWeight: FontWeight.w600)),
+                      Text(item.subtitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: _subtitleStyle),
+                    ],
                   ),
                 );
               },
             ),
-            );
-          }),
+          ),
       ],
     );
   }
@@ -2364,9 +2449,19 @@ class _HomePageState extends State<_HomePage> {
   @override
   Widget build(BuildContext context) {
     final rendered = <Widget>[];
+    final smallRendered = <Widget>[];
     for (final sec in _sections) {
       final w = _sectionWidget(sec);
-      if (w != null) rendered.add(w);
+      if (w == null) continue;
+      // 继续观看/收藏/待看只一排，排在源列表上方；
+      // 源网格全量展示后它们不会被顶到很下面。
+      if (sec.source == DiscoverSource.continueWatching ||
+          sec.source == DiscoverSource.favorites ||
+          sec.source == DiscoverSource.watchlist) {
+        smallRendered.add(w);
+      } else {
+        rendered.add(w);
+      }
     }
     final cs = Theme.of(context).colorScheme;
     final homeSection = _homeSection();
@@ -2404,9 +2499,10 @@ class _HomePageState extends State<_HomePage> {
                 else
                   _carouselWidget(_carouselItems),
                 _categoryCapsules(),
+                ...smallRendered,
                 if (homeSection != null) homeSection,
                 ...rendered,
-                if (rendered.isEmpty && homeSection == null && _loaded)
+                if (rendered.isEmpty && smallRendered.isEmpty && homeSection == null && _loaded)
                   Padding(
                     padding: const EdgeInsets.all(40),
                     child: Column(
@@ -2461,6 +2557,7 @@ class _MorePage extends StatefulWidget {
 class _MorePageState extends State<_MorePage> {
   int _historyCount = 0;
   int _favCount = 0;
+  int _offlineCount = 0;
   bool _incognito = false;
 
   @override
@@ -2473,10 +2570,13 @@ class _MorePageState extends State<_MorePage> {
     final h = await Store.loadHistory();
     final f = await Favorites.loadAll();
     final inc = await Store.loadIncognito();
+    // 一个列表条目算一个（同章合并后的漫画也只算一条）。
+    final offline = await Offline.load();
     if (mounted) {
       setState(() {
         _historyCount = h.length;
         _favCount = f.length;
+        _offlineCount = offline.length;
         _incognito = inc;
       });
     }
@@ -2642,6 +2742,7 @@ class _MorePageState extends State<_MorePage> {
             icon: Icons.download_for_offline,
             iconColor: Colors.lightBlueAccent,
             label: '离线缓存',
+            count: '$_offlineCount',
             gradient: const [Color(0xFF1E3A3E), Color(0xFF182628)],
             onTap: () => _push(const OfflinePage()),
           ),

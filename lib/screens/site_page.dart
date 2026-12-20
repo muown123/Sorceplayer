@@ -16,6 +16,7 @@ import '../services/site_cache.dart';
 import '../services/store.dart';
 import 'detail_page.dart';
 import 'html_page.dart';
+import 'platform_login_page.dart';
 import 'source_config_page.dart';
 import '../services/source_config.dart';
 import '../widgets/responsive.dart';
@@ -97,6 +98,23 @@ class _SitePageState extends State<SitePage> {
   }
 
   Future<void> _openConfig() async {
+    if (_isPlatform) {
+      // 平台直连源先进登录页（扫码/验证码/密码/网页登录，
+      // 仿截图几种方式），手动粘贴 Cookie 在登录页里。
+      final ok = await Navigator.push<bool>(
+        context,
+        MaterialPageRoute(
+          builder: (_) => PlatformLoginPage(
+            type: widget.site.type,
+            name: widget.site.name,
+            configKey: widget.site.api,
+          ),
+        ),
+      );
+      await _loadLoginState();
+      if (ok == true && mounted) _loadHome(force: true);
+      return;
+    }
     await Navigator.push(
       context,
       MaterialPageRoute(
@@ -112,15 +130,15 @@ class _SitePageState extends State<SitePage> {
     _loadLoginState();
   }
 
+  /// 登录提示横幅：未登录才显示，登录后关闭（顶栏
+  /// 「已登录」仍可点进去重新登录/退出/改 Cookie）。
+  /// 红果扫码保存登录态，但播放仍卡 App 签名，横幅说明。
   Widget _platformBanner() {
     final (text, btn) = switch (widget.site.type) {
-      14 => _hasCookie
-          ? ('已填登录 Cookie，播放请求 1080P', '修改')
-          : ('免登录可看（最高 720P），登录后可请求 1080P', '登录'),
-      15 => _hasCookie
-          ? ('已填登录 Cookie，可搜索/播放', '修改')
-          : ('热搜免登录；搜索/播放需登录 Cookie', '登录'),
-      _ => ('需红果 App 设备签名，填 Cookie 也解决不了', '看说明'),
+      14 => ('免登录可看（最高 720P），登录后可请求 1080P', '登录'),
+      15 => ('热搜免登录；搜索/播放需登录', '登录'),
+      _ => ('红果常常不为未登录的设备播放，扫码登录后保存登录态'
+            '（播放仍需 App 签名）', '扫码登录'),
     };
     final cs = Theme.of(context).colorScheme;
     return Container(
@@ -132,8 +150,10 @@ class _SitePageState extends State<SitePage> {
       ),
       child: Row(
         children: [
-          Icon(_hasCookie ? Icons.check_circle : Icons.login,
-              size: 20, color: cs.primary),
+          Icon(
+              Icons.login,
+              size: 20,
+              color: cs.primary),
           const SizedBox(width: 10),
           Expanded(child: Text(text, style: const TextStyle(fontSize: 13))),
           const SizedBox(width: 8),
@@ -460,15 +480,15 @@ class _SitePageState extends State<SitePage> {
     }
   }
 
-  /// 影片网格：手机两列（封面更大、标题能露两行看清大概），
-  /// 宽屏保持多列。骨架屏与真实网格共用同一 delegate 不跳版。
+  /// 影片网格：手机三列，宽屏保持多列。标题三行小字号
+  /// 尽量展示剧名。骨架屏与真实网格共用同一 delegate 不跳版。
   SliverGridDelegate _gridDelegate() =>
       SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: isWide(context) ? posterColumns(context) : 2,
-        // 封面约 2:3 + 标题两行 + 备注一行预留，行高据此定。
-        childAspectRatio: 0.53,
-        crossAxisSpacing: 10,
-        mainAxisSpacing: 14,
+        crossAxisCount: isWide(context) ? posterColumns(context) : 3,
+        // 封面约 2:3 + 标题三行 + 备注一行预留，行高据此定。
+        childAspectRatio: 0.47,
+        crossAxisSpacing: 8,
+        mainAxisSpacing: 12,
       );
 
   /// 加载骨架屏：与真实网格同布局占位，内容到达不跳版，
@@ -476,10 +496,10 @@ class _SitePageState extends State<SitePage> {
   Widget _skeletonGrid() {
     final base = Theme.of(context).colorScheme.surfaceContainerHighest;
     return GridView.builder(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(10),
       physics: const NeverScrollableScrollPhysics(),
       gridDelegate: _gridDelegate(),
-      itemCount: 8,
+      itemCount: 9,
       itemBuilder: (_, __) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -493,11 +513,13 @@ class _SitePageState extends State<SitePage> {
             ),
           ),
           const SizedBox(height: 6),
-          Container(height: 12, width: 120, color: base),
+          Container(height: 11, width: 100, color: base),
           const SizedBox(height: 5),
-          Container(height: 12, width: 84, color: base),
+          Container(height: 11, width: 88, color: base),
           const SizedBox(height: 5),
-          Container(height: 10, width: 56, color: base),
+          Container(height: 11, width: 64, color: base),
+          const SizedBox(height: 5),
+          Container(height: 10, width: 48, color: base),
         ],
       ),
     );
@@ -516,13 +538,9 @@ class _SitePageState extends State<SitePage> {
             TextButton.icon(
               onPressed: _openConfig,
               icon: Icon(
-                  widget.site.type == 16
-                      ? Icons.info_outline
-                      : (_hasCookie ? Icons.check_circle : Icons.login),
+                  _hasCookie ? Icons.check_circle : Icons.login,
                   size: 20),
-              label: Text(widget.site.type == 16
-                  ? '说明'
-                  : (_hasCookie ? '已登录' : '登录')),
+              label: Text(_hasCookie ? '已登录' : '登录'),
             )
           else
             IconButton(
@@ -538,7 +556,8 @@ class _SitePageState extends State<SitePage> {
       ),
       body: Column(
         children: [
-          if (_isPlatform) _platformBanner(),
+          if (_isPlatform && !_hasCookie)
+            _platformBanner(),
           if (_cats.isNotEmpty)
             SizedBox(
               height: 48,
@@ -628,7 +647,7 @@ class _SitePageState extends State<SitePage> {
                               return false;
                             },
                             child: GridView.builder(
-                              padding: const EdgeInsets.all(12),
+                              padding: const EdgeInsets.all(10),
                               gridDelegate: _gridDelegate(),
                               itemCount: _vods.length,
                               itemBuilder: (ctx, i) {
@@ -701,18 +720,18 @@ class _SitePageState extends State<SitePage> {
                                         ),
                                       ),
                                       const SizedBox(height: 5),
-                                      // 标题两行小字号：两列宽约 178dp，
-                                      // 一行约 13 字、两行约 26 字，
-                                      // 足够看出视频大概；预留两行高，
+                                      // 标题三行小字号：三列宽约 118dp，
+                                      // 一行约 9 字、三行约 27 字，
+                                      // 尽量展示完整剧名；预留三行高，
                                       // 同行封面等高不歪。
                                       SizedBox(
-                                        height: 34,
+                                        height: 45,
                                         child: Text(vod.name,
-                                            maxLines: 2,
+                                            maxLines: 3,
                                             overflow: TextOverflow.ellipsis,
                                             style: const TextStyle(
-                                                fontSize: 13,
-                                                height: 1.3,
+                                                fontSize: 12,
+                                                height: 1.25,
                                                 fontWeight: FontWeight.w500)),
                                       ),
                                       const SizedBox(height: 2),

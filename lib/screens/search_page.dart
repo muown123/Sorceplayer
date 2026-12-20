@@ -13,7 +13,8 @@ import '../widgets/confirm_delete.dart';
 import '../widgets/responsive.dart';
 import 'detail_page.dart';
 
-/// 聚合搜索：跨已启用订阅的站点搜片名，结果按站点分组陆续出。
+/// 聚合搜索：跨已启用订阅的站点 + 资源库（Emby/Jellyfin 服务器）
+/// 搜片名，结果按站点分组陆续出；选择源时按自建分组分层。
 ///
 /// - 搜索框下常驻搜索记录（点记录直接搜，单条/清空都二次确认）。
 /// - 点搜索框外任意处收起键盘，滑动结果列表也收。
@@ -35,15 +36,27 @@ class SearchPage extends StatefulWidget {
 class _Target {
   final String subName;
   final Site site;
-  final String key; // Store.sitePrefKey(订阅链接, 站点)
-  const _Target(this.subName, this.site, this.key);
+  final String key; // Store.sitePrefKey(订阅链接, 站点)；资源库为 emby|服务器
+  /// 所属自建分组（单源偏好分组优先，其次订阅分组；空=未分组）。
+  final String group;
+  /// 分组排序（资源库最前，其次按自建分组创建顺序，未分组最后）。
+  final int groupOrder;
+  final bool isLibrary; // 资源库 Emby/Jellyfin 服务器
+  final bool locked; // 资源库加密服：只展示，验 PIN 前不搜（不绕本地锁）
+  const _Target(this.subName, this.site, this.key,
+      {this.group = '',
+      this.groupOrder = 999,
+      this.isLibrary = false,
+      this.locked = false});
+  String get section => isLibrary ? '资源库' : (group.isEmpty ? '未分组' : group);
 }
 
 class _SiteResult {
   final String subName;
   final Site site;
   final List<Vod> vods;
-  const _SiteResult(this.subName, this.site, this.vods);
+  final String group;
+  const _SiteResult(this.subName, this.site, this.vods, [this.group = '']);
 }
 
 class _SearchPageState extends State<SearchPage> {
@@ -162,7 +175,9 @@ class _SearchPageState extends State<SearchPage> {
 
   void _dismissKeyboard() => FocusScope.of(context).unfocus();
 
-  /// 全部已启用订阅里可搜索、未禁用的站点（并发拉订阅，失败跳过）。
+  /// 全部可搜索目标：已启用订阅里可搜索、未禁用的站点，
+  /// 加资源库全部 Emby/Jellyfin 服务器（加密服带 locked 标记，
+  /// 只在选择器展示、不实际搜）。带上自建分组归属供选择器分层。
   Future<List<_Target>> _loadTargets({bool refresh = false}) async {
     if (!refresh && _targetsCache != null) return _targetsCache!;
     // 订阅/偏好本地数据损坏时 loadSubscriptions 会抛，
@@ -170,13 +185,44 @@ class _SearchPageState extends State<SearchPage> {
     List<Subscription> subs;
     Map<String, ({bool pinned, bool enabled, String name, String remark, String group})>
         prefs;
+    List<EmbyServer> servers;
+    List<SourceGroup> groups;
     try {
       subs =
           (await Store.loadSubscriptions()).where((s) => s.enabled).toList();
       prefs = await Store.loadSitePrefs();
+      servers = await Store.loadEmbyServers();
+      groups = await Store.loadGroups();
     } catch (_) {
       return _targetsCache ?? const [];
     }
+    int orderOf(String g) {
+      final i = groups.indexWhere((e) => e.name == g);
+      return i < 0 ? 900 : i;
+    }
+
+    // 资源库在前：每台服一个 type=9 站（与订阅里 emby:// 同款，
+    // 账号/token 走源配置键=服务器地址，搜索/详情/播放全复用）。
+    final library = <_Target>[
+      for (final sv in servers)
+        if (sv.server.isNotEmpty)
+          _Target(
+            '资源库',
+            Site(
+                key: 'emby:${Uri.tryParse(sv.server)?.host ?? sv.server}',
+                name: sv.name.isEmpty ? sv.server : sv.name,
+                type: 9,
+                api: sv.server),
+            'emby|${sv.server}',
+            group: '资源库',
+            groupOrder: -1,
+            isLibrary: true,
+            locked: sv.locked,
+          ),
+    ];
+    final libraryApis = {
+      for (final t in library) t.site.api.replaceAll(RegExp(r'/+$'), '')
+    };
     final perSub = await Future.wait(subs.map((sub) async {
       try {
         final sites = await TvBox.fetchSites(sub.url)
@@ -184,14 +230,24 @@ class _SearchPageState extends State<SearchPage> {
         return [
           for (final site in sites)
             if (site.searchable &&
-                (prefs[Store.sitePrefKey(sub.url, site)]?.enabled ?? true))
-              _Target(sub.name, site, Store.sitePrefKey(sub.url, site)),
+                (prefs[Store.sitePrefKey(sub.url, site)]?.enabled ?? true) &&
+                // 同一台 Emby 服已在资源库里，不重复搜两遍。
+                !(site.type == 9 &&
+                    libraryApis
+                        .contains(site.api.replaceAll(RegExp(r'/+$'), ''))))
+              () {
+                final prefGroup =
+                    prefs[Store.sitePrefKey(sub.url, site)]?.group ?? '';
+                final g = prefGroup.isNotEmpty ? prefGroup : sub.group;
+                return _Target(sub.name, site, Store.sitePrefKey(sub.url, site),
+                    group: g, groupOrder: g.isEmpty ? 999 : orderOf(g));
+              }(),
         ];
       } catch (_) {
         return <_Target>[]; // 订阅拉取失败跳过，不阻断其他订阅
       }
     }));
-    final targets = [for (final list in perSub) ...list];
+    final targets = [...library, for (final list in perSub) ...list];
     _targetsCache = targets;
     return targets;
   }
@@ -247,9 +303,11 @@ class _SearchPageState extends State<SearchPage> {
 
     final all = await _loadTargets();
     if (!mounted || run != _runId) return;
+    // 加密的资源库服不搜（本地锁不绕）；其余全部/勾选照常。
+    final searchable = all.where((t) => !t.locked).toList();
     final targets = _scopeCustom
-        ? all.where((t) => _scopeSites.contains(t.key)).toList()
-        : all;
+        ? searchable.where((t) => _scopeSites.contains(t.key)).toList()
+        : searchable;
     setState(() => _total = targets.length);
     if (targets.isEmpty) {
       setState(() => _searching = false);
@@ -266,7 +324,7 @@ class _SearchPageState extends State<SearchPage> {
         setState(() {
           _done++;
           if (vods.isNotEmpty) {
-            _results = [..._results, _SiteResult(t.subName, t.site, vods)];
+            _results = [..._results, _SiteResult(t.subName, t.site, vods, t.group)];
           }
         });
       } catch (_) {
@@ -279,7 +337,8 @@ class _SearchPageState extends State<SearchPage> {
     }
 
     // CMS 并发池（4 路）+ 爬虫串行队列，两路同时推进。
-    bool isCms(_Target t) => t.site.type == 1 || t.site.type == 0;
+    bool isCms(_Target t) =>
+        t.site.type == 1 || t.site.type == 0 || t.site.type == 9; // Emby 走 HTTP 并发
     final cms = targets.where(isCms).toList();
     final spiders = targets.where((t) => !isCms(t)).toList();
     var cmsIdx = 0;
@@ -498,7 +557,7 @@ class _SearchPageState extends State<SearchPage> {
                               : _keyword.isEmpty
                                   ? (_scopeCustom
                                       ? '输入片名，只在已选的 ${_scopeSites.length} 个源里搜\n不输入直接点搜索，搜热门「$_hotWord」'
-                                      : '输入片名，跨全部订阅一起搜\n不输入直接点搜索，搜热门「$_hotWord」')
+                                      : '输入片名，跨全部源和资源库一起搜\n不输入直接点搜索，搜热门「$_hotWord」')
                                   : '没有搜到，换个关键词，或到「选择源」里扩大搜索范围',
                           textAlign: TextAlign.center,
                         ),
@@ -519,7 +578,7 @@ class _SearchPageState extends State<SearchPage> {
                               padding:
                                   const EdgeInsets.symmetric(vertical: 8),
                               child: Text(
-                                '${r.site.name} · ${r.subName}（${r.vods.length}）',
+                                '${r.site.name} · ${r.subName}${r.group.isNotEmpty && r.group != r.subName ? ' · ${r.group}' : ''}（${r.vods.length}）',
                                 style:
                                     Theme.of(context).textTheme.titleSmall,
                               ),
@@ -650,6 +709,12 @@ class _ScopePickerState extends State<_ScopePicker> {
   late bool _custom = widget.custom;
   late final Set<String> _selected = {...widget.selected};
   String _filter = '';
+  // 分层折叠：资源库/自建分组/未分组 → 订阅 → 源，
+  // 默认只显外层，点开才展开，不全部铺开。
+  final Set<String> _expanded = {};
+  bool _allExpanded = false;
+  bool _isExpanded(String key) =>
+      _allExpanded || _expanded.contains(key) || _filter.trim().isNotEmpty;
 
   @override
   void initState() {
@@ -692,13 +757,21 @@ class _ScopePickerState extends State<_ScopePicker> {
         : targets
             .where((t) =>
                 t.site.name.toLowerCase().contains(kw) ||
-                t.subName.toLowerCase().contains(kw))
+                t.subName.toLowerCase().contains(kw) ||
+                t.section.toLowerCase().contains(kw))
             .toList();
-    // 按订阅分组（保持订阅原序）。
-    final groups = <String, List<_Target>>{};
+    final searchableCount = targets.where((t) => !t.locked).length;
+    // 有资源库或自建分组时按「资源库/分组/未分组」分层；
+    // 都没有就保持原来的按订阅平铺，不多套一层。
+    final sectioned =
+        targets.any((t) => t.isLibrary || t.group.isNotEmpty);
+    final sections = <String, List<_Target>>{};
     for (final t in visible) {
-      groups.putIfAbsent(t.subName, () => []).add(t);
+      sections.putIfAbsent(t.section, () => []).add(t);
     }
+    final sectionNames = sections.keys.toList()
+      ..sort((a, b) => sections[a]!.first.groupOrder
+          .compareTo(sections[b]!.first.groupOrder));
     return Padding(
       // 键盘弹起时弹层跟着上移，不挡筛选框。
       padding: EdgeInsets.only(
@@ -750,8 +823,8 @@ class _ScopePickerState extends State<_ScopePicker> {
                 padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
                 child: Text(
                   _custom
-                      ? '只搜勾选的 ${_selected.length} 个源；新加的源默认不搜，勾上才搜。'
-                      : '搜全部已启用订阅的可搜索源（共 ${targets.length} 个）。',
+                      ? '只搜勾选的 ${_selected.length} 个源；点分组/订阅展开选源，新加的源默认不搜。'
+                      : '搜全部源和资源库（共 $searchableCount 个，含自建分组里的源）。',
                   style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
               ),
@@ -760,7 +833,7 @@ class _ScopePickerState extends State<_ScopePicker> {
                   padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
                   child: TextField(
                     decoration: const InputDecoration(
-                      hintText: '筛源名 / 订阅名',
+                      hintText: '筛源名 / 订阅名 / 分组名',
                       prefixIcon: Icon(Icons.search, size: 20),
                       isDense: true,
                       border: OutlineInputBorder(),
@@ -774,7 +847,7 @@ class _ScopePickerState extends State<_ScopePicker> {
                     children: [
                       TextButton(
                         onPressed: () => _apply(true,
-                            {..._selected, for (final t in visible) t.key}),
+                            {..._selected, for (final t in visible) if (!t.locked) t.key}),
                         child: Text(kw.isEmpty ? '全选' : '全选筛出的'),
                       ),
                       TextButton(
@@ -784,6 +857,14 @@ class _ScopePickerState extends State<_ScopePicker> {
                         }),
                         child: Text(kw.isEmpty ? '全不选' : '取消筛出的'),
                       ),
+                      if (kw.isEmpty)
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _allExpanded = !_allExpanded;
+                            if (!_allExpanded) _expanded.clear();
+                          }),
+                          child: Text(_allExpanded ? '全部收起' : '全部展开'),
+                        ),
                       const Spacer(),
                       Text('已选 ${_selected.length}',
                           style: TextStyle(
@@ -798,13 +879,13 @@ class _ScopePickerState extends State<_ScopePicker> {
                     ? const Center(child: CircularProgressIndicator())
                     : targets.isEmpty
                         ? const Center(
-                            child: Text('没有可搜索的源，先到点播源添加并启用订阅'))
+                            child: Text('没有可搜索的源，先到点播源添加订阅，或到资源库添加服务器'))
                         : !_custom
                             ? Center(
                                 child: Padding(
                                   padding: const EdgeInsets.all(24),
                                   child: Text(
-                                    '当前搜全部 ${targets.length} 个源。\n想只搜某些源，切到「自定义选择」勾选。',
+                                    '当前搜全部 $searchableCount 个源（资源库和自建分组都带上）。\n想只搜某些源/某个分组，切到「自定义选择」勾选。',
                                     textAlign: TextAlign.center,
                                     style:
                                         TextStyle(color: cs.onSurfaceVariant),
@@ -819,10 +900,18 @@ class _ScopePickerState extends State<_ScopePicker> {
                                             .onDrag,
                                     padding:
                                         const EdgeInsets.only(bottom: 32),
-                                    children: [
-                                      for (final entry in groups.entries)
-                                        ..._groupTiles(entry.key, entry.value),
-                                    ],
+                                    children: sectioned
+                                        ? [
+                                            for (final name in sectionNames)
+                                              ..._sectionTiles(
+                                                  name, sections[name]!),
+                                          ]
+                                        : [
+                                            for (final entry
+                                                in _bySub(visible).entries)
+                                              ..._groupTiles(
+                                                  '', entry.key, entry.value),
+                                          ],
                                   ),
               ),
             ],
@@ -832,47 +921,140 @@ class _ScopePickerState extends State<_ScopePicker> {
     );
   }
 
-  List<Widget> _groupTiles(String subName, List<_Target> sites) {
-    final picked = sites.where((t) => _selected.contains(t.key)).length;
+  Map<String, List<_Target>> _bySub(List<_Target> sites) {
+    final m = <String, List<_Target>>{};
+    for (final t in sites) {
+      m.putIfAbsent(t.subName, () => []).add(t);
+    }
+    return m;
+  }
+
+  Checkbox _tristateBox(List<_Target> sites) {
+    final selectable = sites.where((t) => !t.locked).toList();
+    final picked = selectable.where((t) => _selected.contains(t.key)).length;
+    return Checkbox(
+      tristate: true,
+      value: selectable.isEmpty || picked == 0
+          ? false
+          : picked == selectable.length
+              ? true
+              : null,
+      onChanged: selectable.isEmpty
+          ? null
+          : (v) {
+              final next = {..._selected};
+              if (v == true) {
+                next.addAll(selectable.map((t) => t.key));
+              } else {
+                next.removeAll(selectable.map((t) => t.key));
+              }
+              _apply(true, next);
+            },
+    );
+  }
+
+  /// 外层：资源库 / 自建分组 / 未分组，勾选=整组全选/全不选，
+  /// 点行展开组内订阅（资源库展开是各台服务器）。
+  List<Widget> _sectionTiles(String section, List<_Target> sites) {
+    final selectable = sites.where((t) => !t.locked).length;
+    final picked = sites
+        .where((t) => !t.locked && _selected.contains(t.key))
+        .length;
+    final lockedCount = sites.where((t) => t.locked).length;
+    final key = 'sec:$section';
+    final expanded = _isExpanded(key);
+    final isLibrary = sites.first.isLibrary;
     return [
-      CheckboxListTile(
+      ListTile(
         dense: true,
-        tristate: true,
-        value: picked == 0
-            ? false
-            : picked == sites.length
-                ? true
-                : null,
+        leading: _tristateBox(sites),
+        title: Row(children: [
+          Icon(isLibrary ? Icons.dns_rounded : Icons.folder_outlined,
+              size: 18),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(section,
+                style: const TextStyle(
+                    fontSize: 15, fontWeight: FontWeight.w800)),
+          ),
+        ]),
+        subtitle: Text(
+            '已选 $picked/$selectable 个源${lockedCount > 0 ? ' · $lockedCount 台已加密不搜' : ''}'),
+        trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+        onTap: () => setState(() {
+          if (!_expanded.remove(key)) _expanded.add(key);
+        }),
+      ),
+      if (expanded)
+        for (final entry in _bySub(sites).entries)
+          ..._groupTiles(section, entry.key, entry.value),
+    ];
+  }
+
+  List<Widget> _groupTiles(
+      String section, String subName, List<_Target> sites) {
+    final picked = sites
+        .where((t) => !t.locked && _selected.contains(t.key))
+        .length;
+    final selectable = sites.where((t) => !t.locked).length;
+    Checkbox siteBox(_Target t) => Checkbox(
+          value: _selected.contains(t.key),
+          onChanged: t.locked
+              ? null
+              : (v) {
+                  final next = {..._selected};
+                  if (v == true) {
+                    next.add(t.key);
+                  } else {
+                    next.remove(t.key);
+                  }
+                  _apply(true, next);
+                },
+        );
+    Widget siteTile(_Target t, double left) => ListTile(
+          dense: true,
+          contentPadding: EdgeInsets.only(left: left, right: 16),
+          leading: siteBox(t),
+          title: Text(t.site.name, style: const TextStyle(fontSize: 14)),
+          subtitle: t.locked
+              ? const Text('已加密 · 到资源库验 PIN 后才能搜',
+                  style: TextStyle(fontSize: 12))
+              : t.isLibrary
+                  ? const Text('资源库 · Emby/Jellyfin',
+                      style: TextStyle(fontSize: 12))
+                  : section.isEmpty
+                      ? Text(subName, style: const TextStyle(fontSize: 12))
+                      : null,
+          trailing: t.locked ? const Icon(Icons.lock_outline, size: 18) : null,
+          onTap: t.locked
+              ? null
+              : () => siteBox(t).onChanged?.call(!_selected.contains(t.key)),
+        );
+    // 单源订阅/单台服务器直接显源，不多套一层折叠。
+    if (sites.length == 1) {
+      return [siteTile(sites.first, section.isEmpty ? 16 : 36)];
+    }
+    // 多源订阅：外层只显订阅行，点开才展开其内所有源；
+    // 筛选时自动展开命中的订阅，免得筛到了还看不见。
+    final key = 'sub:$section|$subName';
+    final expanded = _isExpanded(key);
+    return [
+      ListTile(
+        dense: true,
+        contentPadding:
+            EdgeInsets.only(left: section.isEmpty ? 16 : 36, right: 16),
+        leading: _tristateBox(sites),
         title: Text(subName,
             style:
                 const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-        subtitle: Text('已选 $picked/${sites.length}'),
-        onChanged: (v) {
-          final next = {..._selected};
-          if (v == true) {
-            next.addAll(sites.map((t) => t.key));
-          } else {
-            next.removeAll(sites.map((t) => t.key));
-          }
-          _apply(true, next);
-        },
+        subtitle: Text('已选 $picked/$selectable 个源'),
+        trailing: Icon(expanded ? Icons.expand_less : Icons.expand_more),
+        onTap: () => setState(() {
+          if (!_expanded.remove(key)) _expanded.add(key);
+        }),
       ),
-      for (final t in sites)
-        CheckboxListTile(
-          dense: true,
-          contentPadding: const EdgeInsets.only(left: 36, right: 16),
-          value: _selected.contains(t.key),
-          title: Text(t.site.name, style: const TextStyle(fontSize: 14)),
-          onChanged: (v) {
-            final next = {..._selected};
-            if (v == true) {
-              next.add(t.key);
-            } else {
-              next.remove(t.key);
-            }
-            _apply(true, next);
-          },
-        ),
+      if (expanded)
+        for (final t in sites) siteTile(t, section.isEmpty ? 52 : 72),
     ];
   }
 }
