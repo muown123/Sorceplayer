@@ -1163,7 +1163,7 @@ class _PlayerPageState extends State<PlayerPage>
         // 不在本地解析上干等（后台准备完会进缓存，下次秒开）。
         // sorceRemux 是本地标记，不能带给服务器（未知参数
         // 部分反代/服直接 400 或拖慢 Range 响应）。
-        var remuxUrl = url.replaceAll(
+        var remuxUrl = url.replaceAllMapped(
             RegExp(r'([?&])sorceRemux=(mkv|ts|m2ts)&?'),
             (m) => m.group(1) == '?' ? '?' : '');
         if (remuxUrl.endsWith('?')) {
@@ -1197,7 +1197,7 @@ class _PlayerPageState extends State<PlayerPage>
         playUrl = remuxExt == null
             ? url
             : url
-                .replaceAll(RegExp(r'([?&])sorceRemux=(mkv|ts|m2ts)&?'),
+                .replaceAllMapped(RegExp(r'([?&])sorceRemux=(mkv|ts|m2ts)&?'),
                     (m) => m.group(1) == '?' ? '?' : '')
                 .replaceAll(RegExp(r'\?$'), '');
         // 不在拉清单前报 Playing：官方客户端都是起播后才报，

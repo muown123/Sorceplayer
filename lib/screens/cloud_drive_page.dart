@@ -76,6 +76,8 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
     super.dispose();
   }
 
+  String _clean(Object e) => '$e'.replaceFirst('Exception: ', '');
+
   void _toast(String s) {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(s)));
