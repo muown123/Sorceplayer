@@ -3439,7 +3439,7 @@ class _NovelReaderPageState extends State<NovelReaderPage> {
                             ),
                             const SizedBox(width: 12),
                             FilledButton(
-                              onPressed: () => _load(force: true),
+                              onPressed: () => _load(),
                               child: const Text('重试'),
                             ),
                           ],
