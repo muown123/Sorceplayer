@@ -155,23 +155,27 @@ class SourceConfigNeeds {
         const SourceConfigNeeds(cookie: true, worker: true, debug: true),
       14 => const SourceConfigNeeds(
           cookie: true,
-          note: '哔哩哔哩免登录可看（最高 720P）；'
-              '粘贴登录 Cookie（需含 SESSDATA）可请求 1080P。'),
+          note: '哔哩哔哩免登录可看（最高 720P）；登录页可扫码/'
+              '手机号验证码/账号密码登录，登录后可请求 1080P。'
+              '这里也可手动粘贴登录 Cookie（需含 SESSDATA）。'),
       15 => const SourceConfigNeeds(
           cookie: true,
-          note: '抖音热搜免登录可看；搜索/详情/播放需粘贴 '
-              'douyin.com 登录 Cookie。'),
-      5 || 6 || 7 => const SourceConfigNeeds(
+          note: '抖音热搜免登录可看；搜索/详情/播放需登录，'
+              '登录页可扫码或网页登录，这里也可手动粘贴 Cookie。'),
+      5 || 6 || 7 || 17 => const SourceConfigNeeds(
           cookie: true,
           note: '该插件平时无需配置；只有真人验证过不了时，'
               '才需要手填浏览器里拿到的 Cookie。'),
       16 => const SourceConfigNeeds(
-          note: '红果短剧需要 App 签名，不是账号登录，'
-              '填 Cookie/账号也解决不了，此源无需配置。'),
+          cookie: true,
+          note: '红果可扫码登录保存登录态（登录页）；短剧播放'
+              '还卡 App 设备签名，登录本身解不了播放。'),
       _ => const SourceConfigNeeds(note: '此源无需配置，可直接使用。'),
     };
     final e = (ext ?? '').toLowerCase();
-    if (e.isNotEmpty && e.length <= 200000) {
+    // type=17 的 ext 是 JS 源码，里面出现 cookie/username
+    // 字样不代表源需要配置，不按声明扫描。
+    if (type != 17 && e.isNotEmpty && e.length <= 200000) {
       final declaresCookie =
           e.contains('cookie') || e.contains('登录态');
       final declaresAccount = e.contains('password') ||

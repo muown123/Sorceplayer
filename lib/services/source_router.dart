@@ -17,12 +17,14 @@ import 'encrypted_source.dart';
 import 'local_files.dart';
 import 'tvbox.dart';
 import 'webox_spider.dart';
+import 'catvod_js_spider.dart';
 
 /// 按 Site.type / api 返回对应 Spider：
 /// 5=HGhubX 插件，6=WeBox 明文，7=iDuanju 插件，8=Rex JS 模块，
 /// 9=Emby/Jellyfin 服务器，10=AList 网盘，11=RSS 订阅，
 /// 12=SQLite 本地源库，13=HTML 网页，14=哔哩哔哩，
 /// 15=抖音，16=红果短剧（平台直连，见 platform_spiders），
+/// 17=CatVod/FongMi JS 爬虫（export default __spider），
 /// 3=drpy JS / py 爬虫。
 /// type=3 但 api 是 csp_ jar 爬虫：iOS 跑不了 Java jar，
 /// 抛明确异常由界面提示（不静默跳过、不闪退）。
@@ -78,6 +80,8 @@ Spider? _spiderForFresh(Site site) {
       return DouyinSpider(name: site.name);
     case 16:
       return HongguoSpider(name: site.name);
+    case 17:
+      return CatvodJsSpider(name: site.name, api: site.api, ext: site.ext);
     case 3:
       final api = site.api.trim();
       final lower = api.toLowerCase();
@@ -88,6 +92,10 @@ Spider? _spiderForFresh(Site site) {
       if (lower.endsWith('.py')) {
         return PySpider(name: site.name, apiUrl: api, ext: site.ext);
       }
+      if (lower.endsWith('.js')) {
+        // 订阅里的 CatVod JS 爬虫（api=js 链接，ext=init 配置）
+        return CatvodJsSpider(name: site.name, api: api, ext: site.ext);
+      }
       if (lower.startsWith('csp_')) {
         // 安卓走原生 jar 引擎（DexClassLoader），iOS/Windows 提示
         if (JarSpider.supported) {
@@ -97,8 +105,8 @@ Spider? _spiderForFresh(Site site) {
         throw Exception(JarHint.message(site.name, api));
       }
       if (LocalFiles.isLocalRef(api)) {
-        // 同步判定拿不到内容：仅 .webox.enc 扩展名可判
-        // WeBox 加密；文件名带 enc 不猜，按格式无法识别提示。
+        // 同步判定拿不到内容：仅 .webox.enc / .sjs 扩展名
+        // 可判加密；文件名带 enc 不猜，按格式无法识别提示。
         throw Exception(EncryptedSource.messageOfNameOnly(api) ??
             '本地源文件「${LocalFiles.fileNameOf(api)}」格式无法识别，'
                 '请确认文件完整后重新导入');
@@ -131,7 +139,8 @@ Future<Site> resolveSite(Site site) async {
       version: site.version);
   final needsHeal = (site.type == 3 &&
           !rel.toLowerCase().endsWith('.py')) ||
-      ((site.type == 5 || site.type == 6 || site.type == 8) &&
+      ((site.type == 5 || site.type == 6 || site.type == 8 ||
+              site.type == 17) &&
           (site.ext == null || site.ext!.trim().isEmpty ||
               site.ext!.trim() == '{}'));
   if (!needsHeal) return migrated;

@@ -1345,6 +1345,20 @@ class SqliteSpider implements Spider {
     final alt = url.startsWith('http://')
         ? 'https://${url.substring(7)}'
         : 'http://${url.substring(8)}';
+    // cdn2020 镜像：瑟瑟.db 实测 t26/t27/t30 同路径清单
+    // 404/空回复/超时（占库内约 88%），换 t33 同路径清单与
+    // 首分片均 200/206。先探镜像，通就用镜像，免在死主机
+    // 上先等满探测超时；镜像不通再回原地址/另一 scheme，
+    // 用户网络若镜像被拦仍有原路。
+    final uri = Uri.tryParse(url);
+    if (uri != null &&
+        RegExp(r'^t\d+\.cdn2020\.com$').hasMatch(uri.host) &&
+        uri.host != 't33.cdn2020.com') {
+      final mirror = uri.replace(host: 't33.cdn2020.com').toString();
+      if (await _reachable(mirror, headers)) {
+        return (url: mirror, parse: false, headers: headers);
+      }
+    }
     if (await _reachable(url, headers)) {
       return (url: url, parse: false, headers: headers);
     }

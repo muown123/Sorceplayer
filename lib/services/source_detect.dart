@@ -9,14 +9,14 @@ import 'media_sources.dart';
 class DetectedSource {
   /// tvbox / m3u / py / drpy / hg / webox / idj-sub / idj-plugin /
   /// venera / venera-repo / legado / lx / musicfree / musicfree-sub /
-  /// rex / rexenc / fwenc / weboxenc /
+  /// rex / rexenc / fwenc / weboxenc / sjsenc /
   /// rss / alist / angellive / sqlite / ctts / cat / unknown
   final String format;
 
   /// 归属：video（点播）/ live / music / comic / novel / audiobook
   final String target;
 
-  /// 加密证据（文件头 REXENC/FWENC2/WBXJS1 或 .webox.enc），
+  /// 加密证据（文件头 REXENC/FWENC2/WBXJS1、.webox.enc 或 .sjs），
   /// 非加密为空。提示按实际证据写，不猜。
   final String evidence;
 
@@ -47,14 +47,18 @@ class DetectedSource {
         'rexenc' => 'Rex 加密模块',
         'fwenc' => 'Forward 加密模块',
         'weboxenc' => 'WeBox 加密源',
+        'sjsenc' => '专属加密源（.sjs）',
         'html' => 'HTML 网页',
         _ => '未知格式',
       };
 
-  /// 确凿加密（文件头 REXENC/FWENC/WBXJS1 或 .webox.enc）：
-  /// 提示必须与种类对应，不凭文件名猜（见 EncryptedSource）。
+  /// 确凿加密（文件头 REXENC/FWENC/WBXJS1、.webox.enc 或
+  /// .sjs 专属加密后缀）：提示与种类对应（见 EncryptedSource）。
   bool get isEncrypted =>
-      format == 'rexenc' || format == 'fwenc' || format == 'weboxenc';
+      format == 'rexenc' ||
+      format == 'fwenc' ||
+      format == 'weboxenc' ||
+      format == 'sjsenc';
 
   /// 与种类对应的准确提示（非加密返回空串）。
   String get encryptedMessage => switch (format) {
@@ -64,12 +68,14 @@ class DetectedSource {
           EncryptedSource.messageForKind('forward', evidence: evidence),
         'weboxenc' =>
           EncryptedSource.messageForKind('webox', evidence: evidence),
+        'sjsenc' =>
+          EncryptedSource.messageForKind('sjs', evidence: evidence),
         _ => '',
       };
 
   /// 引擎是否已接入（false 时 UI 明确提示待接入）。
   bool get engineReady => switch (format) {
-        'cat' || 'rexenc' || 'fwenc' || 'weboxenc' => false,
+        'cat' || 'rexenc' || 'fwenc' || 'weboxenc' || 'sjsenc' => false,
         'unknown' => false,
         _ => true,
       };
@@ -95,15 +101,16 @@ class SourceDetect {
       return const DetectedSource('html', 'video');
     }
 
-    // 加密源：只认文件头 REXENC/FWENC/WBXJS1 与 .webox.enc
-    // 扩展名（内容明文除外）；文件名带 enc 不算加密证据，
-    // 明文 enc.js 走下面正常识别打开。
+    // 加密源：只认文件头 REXENC/FWENC/WBXJS1 与 .webox.enc /
+    // .sjs 扩展名（内容明文除外）；文件名带 enc 不算加密
+    // 证据，明文 enc.js 走下面正常识别打开。
     final encKind = EncryptedSource.kindOf(t, name: fileName);
     if (encKind != null) {
       return DetectedSource(
           switch (encKind) {
             'rex' => 'rexenc',
             'forward' => 'fwenc',
+            'sjs' => 'sjsenc',
             _ => 'weboxenc',
           },
           'video',

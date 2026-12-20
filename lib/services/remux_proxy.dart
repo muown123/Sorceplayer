@@ -15,7 +15,9 @@ import 'hls_proxy.dart';
 ///   H264/H265 + AAC/AC3/EAC3 重封装为 fMP4 HLS（init + ~6 秒一段，
 ///   段界落在关键帧）。不转码，只换容器，所以 CPU 开销很小。
 ///   视频编码不兼容（VP9/AV1/MPEG2 等）直接抛错说明；
-///   音频不兼容（DTS/TrueHD/Opus 等）降级为无声视频，不整片失败。
+///   音频不兼容（DTS/TrueHD/Opus 等）本身降级为无声视频，
+///   但会记下被丢弃的音轨编码（droppedAudioCodecFor），
+///   播放页据此在起播前自动切 MPV 内核，避免静默无声。
 /// - TS（188 包）：不改数据，playlist 用 EXT-X-BYTERANGE 切块，
 ///   /raw 端点按 Range 转发。注意：TS 里的 HEVC AVPlayer 可能不播
 ///   （Apple 对 TS 只保证 H264），这里不假装能播，交给播放器报错。
@@ -70,6 +72,61 @@ class RemuxProxy {
 
   static String _playlistUrl(String sessionId) =>
       'http://127.0.0.1:$_port/remux/$sessionId/index.m3u8';
+
+  /// [url] 对应 MKV 会话因编码不兼容被丢弃的音轨编码
+  /// （如 DTS/TrueHD，115 等网盘 mkv 常见）；有可用音轨、
+  /// 文件本身无音轨或非 MKV 会话返回 null。播放页在
+  /// prepare 后、起播前查：非空说明系统内核播出来没声音，
+  /// 应自动切 MPV 内核直放原文件。
+  static String? droppedAudioCodecFor(String url) {
+    final id = _byUrl[url];
+    if (id == null) return null;
+    return _sessions[id]?.mkv?.droppedAudioCodec;
+  }
+
+  /// [url] 对应 MKV 含字幕轨或多条音轨时的说明（如
+  /// 「含 3 条字幕轨、2 条音轨」）；单音轨无字幕、非 MKV
+  /// 会话返回 null。重封装只带一条音轨且不带字幕，播放页
+  /// 据此在起播前自动切 MPV 内核直放原文件，音轨/字幕轨
+  /// 都能列出切换，不再静默丢轨。
+  static String? multiTrackReasonFor(String url) {
+    final id = _byUrl[url];
+    if (id == null) return null;
+    final info = _sessions[id]?.mkv;
+    if (info == null) return null;
+    final parts = [
+      if (info.subtitleTrackCount > 0)
+        '${info.subtitleTrackCount} 条字幕轨',
+      if (info.audioTrackCount > 1) '${info.audioTrackCount} 条音轨',
+    ];
+    return parts.isEmpty ? null : '含 ${parts.join('、')}';
+  }
+
+  /// [url] 对应 MKV 会话的媒体徽标信息（分辨率/视频编码/
+  /// 音频编码/声道），播放页右下四徽标用；非 MKV 会话
+  /// 返回 null。音频取实际选中轨，没有选中轨（被丢弃）
+  /// 取默认轨的真实编码/声道，不编造。
+  static ({int width, int height, String videoCodec, String audioCodec, int channels})?
+      badgeInfoFor(String url) {
+    final id = _byUrl[url];
+    if (id == null) return null;
+    final info = _sessions[id]?.mkv;
+    if (info == null) return null;
+    final v = info.video;
+    return (
+      width: v.displayWidth > 0 ? v.displayWidth : v.width,
+      height: v.displayHeight > 0 ? v.displayHeight : v.height,
+      videoCodec: info.dvProfile > 0
+          ? '杜比视界'
+          : v.codec == 'V_MPEG4/ISO/AVC'
+              ? 'H264'
+              : v.codec == 'V_MPEGH/ISO/HEVC'
+                  ? 'HEVC'
+                  : _friendlyVideoCodec(v.codec),
+      audioCodec: info.badgeAudioCodec,
+      channels: info.badgeChannels,
+    );
+  }
 
   static Future<String> _prepareInner(
       String url, Map<String, String> headers, String titleHint) async {
@@ -608,16 +665,11 @@ class _RemoteReader extends _Reader {
 
   @override
   Future<Uint8List> readSmall(int offset, int len) async {
-    if (offset >= length || len <= 0) return Uint8List(0);
-    final end = math.min(offset + len, length);
-    // 命中块缓存直接切片，否则精确小 Range（不下载整块）。
-    final index = offset ~/ _blockSize;
-    final cached = _blocks[index];
-    if (cached != null && end <= (index + 1) * _blockSize) {
-      final within = offset - index * _blockSize;
-      return Uint8List.sublistView(cached, within, within + (end - offset));
-    }
-    return _fetchRange(offset, end - 1);
+    // 走 512KB 块缓存：旧版每次小读都发一次精确 Range，
+    // MKV 头部解析要读几十个元素头，Emby 云盘服单请求
+    // 0.3-1 秒，prepare 必然超 10 秒被判重封装超时。
+    // 块缓存后头部区域只拉 1-2 块，后续小读全命中。
+    return read(offset, len);
   }
 }
 
@@ -789,6 +841,19 @@ class _MkvInfo {
   int segEnd = 0;
   late _MkvTrack video;
   _MkvTrack? audio;
+
+  /// 有音轨但全部与 AVPlayer 不兼容（或压缩/缺采样率）被
+  /// 丢弃时的编码友好名；audio 非空或文件无音轨时为 null。
+  String? droppedAudioCodec;
+
+  /// 启用的音轨/字幕轨条数：重封装只带一条音轨、不带
+  /// 字幕，多轨文件播放页切 MPV 内核列轨切换。
+  int audioTrackCount = 0;
+  int subtitleTrackCount = 0;
+
+  /// 媒体徽标用音频编码/声道：选中轨优先，无选中轨取默认轨。
+  String badgeAudioCodec = '';
+  int badgeChannels = 0;
   bool isHevc = false;
   Uint8List videoConfig = Uint8List(0); // avcC / hvcC 原样
   int nalLengthSize = 4;
@@ -1150,6 +1215,20 @@ String _friendlyVideoCodec(String codec) {
   return codec;
 }
 
+String _friendlyAudioCodec(String codec) {
+  if (codec.startsWith('A_DTS')) return 'DTS';
+  if (codec.startsWith('A_TRUEHD')) return 'TrueHD';
+  if (codec.startsWith('A_FLAC')) return 'FLAC';
+  if (codec.startsWith('A_OPUS')) return 'Opus';
+  if (codec.startsWith('A_VORBIS')) return 'Vorbis';
+  if (codec.startsWith('A_PCM')) return 'PCM';
+  if (codec.startsWith('A_MP3') || codec == 'A_MPEG/L3') return 'MP3';
+  if (codec.startsWith('A_AAC')) return 'AAC';
+  if (codec.startsWith('A_AC3')) return 'AC3';
+  if (codec.startsWith('A_EAC3')) return 'EAC3';
+  return codec.startsWith('A_') ? codec.substring(2) : codec;
+}
+
 /// 选视频轨（必须 H264/H265）与兼容音频轨（AAC/AC3/EAC3，可无）。
 void _selectTracks(_MkvInfo info, List<_MkvTrack> tracks) {
   final videos = tracks.where((t) => t.type == 1).toList();
@@ -1230,27 +1309,57 @@ void _selectTracks(_MkvInfo info, List<_MkvTrack> tracks) {
 
   final audios =
       tracks.where((t) => t.type == 2 && t.flagEnabled).toList();
+  // 兼容轨按默认轨优先排序，逐条试：默认轨压缩/缺采样率时
+  // 退到下一条兼容轨，不因一条坏轨整片无声（如默认 DTS +
+  // 备用 AAC 的双音轨文件，选 AAC 照常有声）。
   final compatAudio = audios
       .where((t) =>
           t.codec == 'A_AAC' || t.codec == 'A_AC3' || t.codec == 'A_EAC3')
-      .toList();
-  if (compatAudio.isNotEmpty) {
-    final audio = compatAudio.firstWhere((t) => t.flagDefault,
-        orElse: () => compatAudio.first);
+      .toList()
+    ..sort((a, b) =>
+        (b.flagDefault ? 1 : 0).compareTo(a.flagDefault ? 1 : 0));
+  for (final audio in compatAudio) {
     if (audio.compressed) {
-      // 压缩音轨无法解包，降级无声（不整片失败）。
-      _log('音频轨 ${audio.codec} 使用了内容压缩，输出无声视频');
-    } else if (audio.sampleRate <= 0) {
-      _log('音频轨 ${audio.codec} 缺少采样率，输出无声视频');
-    } else {
-      if (audio.channels <= 0) audio.channels = 2;
-      info.audio = audio;
+      _log('音频轨 ${audio.codec} 使用了内容压缩，跳过该轨');
+      continue;
     }
-  } else if (audios.isNotEmpty) {
-    // DTS/TrueHD/Opus/Vorbis/FLAC 等 AVPlayer 不支持：无声输出，不抛错。
-    _log('音轨编码 ${audios.first.codec} 与 iOS 不兼容，输出无声视频');
+    if (audio.sampleRate <= 0) {
+      _log('音频轨 ${audio.codec} 缺少采样率，跳过该轨');
+      continue;
+    }
+    if (audio.channels <= 0) audio.channels = 2;
+    info.audio = audio;
+    break;
   }
-  // 字幕轨忽略（AVPlayer fMP4 内嵌字幕不在本期范围）。
+  if (info.audio == null && audios.isNotEmpty) {
+    // DTS/TrueHD/Opus/Vorbis/FLAC 等 AVPlayer 不支持：重封装
+    // 只能无声输出。记下编码，播放页起播前自动切 MPV 内核
+    // 直放原文件（libmpv 全解），不再静默无声。
+    final shown =
+        audios.firstWhere((t) => t.flagDefault, orElse: () => audios.first);
+    info.droppedAudioCodec = _friendlyAudioCodec(shown.codec);
+    _log('音轨编码 ${shown.codec} 与 iOS 不兼容，重封装无声，'
+        '待播放页切 MPV 内核');
+  }
+  // 字幕轨/多音轨：重封装不带（只输出一条音轨、无字幕），
+  // 记下条数，播放页起播前自动切 MPV 内核直放原文件，
+  // 在 MPV 里列出全部音轨/字幕轨切换。
+  final badgeAudio = info.audio ??
+      (audios.isEmpty
+          ? null
+          : audios.firstWhere((t) => t.flagDefault,
+              orElse: () => audios.first));
+  if (badgeAudio != null) {
+    info.badgeAudioCodec = _friendlyAudioCodec(badgeAudio.codec);
+    info.badgeChannels = badgeAudio.channels;
+  }
+  info.audioTrackCount = audios.length;
+  info.subtitleTrackCount =
+      tracks.where((t) => t.type == 17 && t.flagEnabled).length;
+  if (info.subtitleTrackCount > 0 || info.audioTrackCount > 1) {
+    _log('多轨文件：音轨 ${info.audioTrackCount} 条、'
+        '字幕轨 ${info.subtitleTrackCount} 条，待播放页切 MPV 内核');
+  }
 }
 
 /// 用 Cues 建分段表；Cues 不可用返回 null（走 Cluster 扫描）。

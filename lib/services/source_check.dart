@@ -10,6 +10,7 @@ import 'jar_hint.dart';
 import 'rex_spider.dart';
 import 'jar_spider.dart';
 import 'py_spider.dart';
+import 'catvod_js_spider.dart';
 import 'plugin_guard.dart';
 import 'source_router.dart';
 import 'tvbox.dart';
@@ -90,6 +91,7 @@ class SourceChecker {
         if (spider is RexSpider) spider.freshProbe = true;
         if (spider is PySpider) spider.freshProbe = true;
         if (spider is JarSpider) spider.freshProbe = true;
+        if (spider is CatvodJsSpider) spider.freshProbe = true;
         Future<List<Vod>> catOf(Category c) => spider != null
             ? spider.category(c.id, 1)
             : TvBox.category(site, c.id, 1);

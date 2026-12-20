@@ -475,7 +475,7 @@ class TvBox {
           api: origin,
           ext: LocalFiles.isLocalRef(origin) ? t : null);
     }
-    // 加密只认文件头/.webox.enc，种类与提示一一对应；
+    // 加密只认文件头/.webox.enc/.sjs，种类与提示一一对应；
     // 文件名带 enc 的明文不拦，走下面正常识别。
     final encMsg = EncryptedSource.messageOf(t, name: origin);
     if (encMsg != null) throw Exception(encMsg);
@@ -500,6 +500,29 @@ class TvBox {
           key: idM?.group(1) ?? 'webox',
           name: nameM?.group(1) ?? 'WeBox源',
           type: 6,
+          api: origin,
+          ext: t);
+    }
+    // CatVod/FongMi JS 爬虫（export default __spider，方法
+    // init/home/homeVod/category/detail/play/search，混淆后
+    // 方法名仍是明文键，如 manko.js）：type=17，源码存 ext，
+    // 名字取文件名（不改名）。
+    final isCatvodJs = t.contains('__spider') ||
+        ((t.contains('homeVod') || t.contains('category')) &&
+            t.contains('detail') &&
+            t.contains('search') &&
+            (t.contains('export default') ||
+                t.contains('module.exports')));
+    if (isCatvodJs) {
+      var name = LocalFiles.isLocalRef(origin)
+          ? LocalFiles.fileNameOf(origin)
+          : (Uri.tryParse(origin)?.pathSegments.lastOrNull ?? 'JS源');
+      name = safeDecode(name)
+          .replaceAll(RegExp(r'\.js$', caseSensitive: false), '');
+      return Site(
+          key: 'catvod:$origin',
+          name: name.isEmpty ? 'JS源' : name,
+          type: 17,
           api: origin,
           ext: t);
     }
@@ -709,7 +732,7 @@ class TvBox {
       throw Exception('HTTP ${rawResp.statusCode}');
     }
     final rawText = utf8.decode(rawResp.bodyBytes).trim();
-    // siteFromText 内已按文件头/.webox.enc 判加密并抛对应提示
+    // siteFromText 内已按文件头/.webox.enc/.sjs 判加密并抛提示
     final textSite = siteFromText(subscriptionUrl, rawText);
     if (textSite != null) return [textSite];
     if (rawText.contains('WeBox.define')) {
