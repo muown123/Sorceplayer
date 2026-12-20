@@ -288,9 +288,12 @@ class Vod {
     for (var i = 0; i < groups.length; i++) {
       final eps = <(String, String)>[];
       for (final part in groups[i].split('#')) {
-        final seg = part.split(r'$');
-        if (seg.length >= 2 && seg[1].trim().isNotEmpty) {
-          eps.add((seg[0].trim(), seg[1].trim()));
+        // 只按第一个 $ 切集名：签名直链 query 里带 $ 时
+        // split 全切会把地址截碎（播放 Could not connect）
+        final idx = part.indexOf(r'$');
+        if (idx > 0 && part.substring(idx + 1).trim().isNotEmpty) {
+          eps.add(
+              (part.substring(0, idx).trim(), part.substring(idx + 1).trim()));
         }
       }
       if (eps.isNotEmpty) {
@@ -299,7 +302,59 @@ class Vod {
     }
     // 插件/CMS 返回的广告线路与广告集过滤（开关默认开，
     // 过滤后为空时 AdBlock 内部原样返回，不删空正片）
-    return AdBlock.filterLines(result);
+    final lines = AdBlock.filterLines(result);
+    // 集名归一化：不少源把集名写成「立即播放/播放/点击播放」
+    // 这类占位词（如第 1 集叫立即播放、第 2 集叫第2集），
+    // 按所在线路的序号显示为第 N 集，详情选集/播放页/历史一致。
+    // 有实际含义的集名（第2集、预告、番外、日期等）原样保留。
+    const generic = {
+      '',
+      '立即播放',
+      '点击播放',
+      '开始播放',
+      '在线播放',
+      '播放视频',
+      '视频播放',
+      '播放地址',
+      '播放',
+      '立即观看',
+      '点击观看',
+      '观看',
+      'play',
+    };
+    // 多集时才算占位的词：单集电影叫「正片/全集」有含义，不动。
+    const genericMulti = {'正片', '全集', '完整版'};
+    String normalize(String name, int index, int total) {
+      var core = name.trim();
+      // 去掉首尾装饰符号/emoji 与尾部括号备注再判定，
+      // 如「🦋立即播放」「立即播放（高清）」。
+      core = core
+          .replaceAll(RegExp(r'^[\s\p{P}\p{S}]+', unicode: true), '')
+          .replaceAll(RegExp(r'[（(][^）)]*[）)]\s*$'), '')
+          .replaceAll(RegExp(r'[\s\p{P}\p{S}]+$', unicode: true), '')
+          .trim()
+          .toLowerCase();
+      // 「播放1/立即播放2」这类带尾号的占位也归一化；
+      // 纯数字集名（日期/期号）不动，剥完为空的不算占位。
+      final stripped = core.replaceAll(RegExp(r'\d+$'), '').trim();
+      if (stripped.isNotEmpty) core = stripped;
+      if (generic.contains(core) ||
+          (total > 1 && genericMulti.contains(core))) {
+        return '第${index + 1}集';
+      }
+      return name.trim().isEmpty ? '第${index + 1}集' : name;
+    }
+
+    return [
+      for (final (line, eps) in lines)
+        (
+          line,
+          [
+            for (var i = 0; i < eps.length; i++)
+              (normalize(eps[i].$1, i, eps.length), eps[i].$2),
+          ],
+        ),
+    ];
   }
 }
 
