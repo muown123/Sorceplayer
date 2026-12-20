@@ -26,7 +26,7 @@ _GlassColors _glassColors(BuildContext context,
         Colors.white.withValues(alpha: 0.30),
         Colors.white.withValues(alpha: 0.14),
       ],
-      Colors.white.withValues(alpha: 0.26),
+      Colors.white.withValues(alpha: 0.40),
       Colors.white,
       Colors.black.withValues(alpha: 0.28),
     );
@@ -42,7 +42,7 @@ _GlassColors _glassColors(BuildContext context,
               Colors.white.withValues(alpha: 0.18),
               Colors.white.withValues(alpha: 0.09),
             ],
-      Colors.white.withValues(alpha: selected ? 0.30 : 0.20),
+      Colors.white.withValues(alpha: selected ? 0.50 : 0.38),
       Colors.white,
       Colors.black.withValues(alpha: 0.35),
     );
@@ -97,7 +97,7 @@ Widget _glassSurface(
                 colors: colors.gradient,
               ),
               borderRadius: radius,
-              border: Border.all(color: colors.border, width: 0.8),
+              border: Border.all(color: colors.border, width: 1.0),
             ),
             child: InkWell(
               borderRadius: radius,
@@ -271,8 +271,8 @@ class StickyGlassTopBar extends StatelessWidget {
                 alpha: cs.brightness == Brightness.dark ? 0.42 : 0.45),
             border: Border(
               bottom: BorderSide(
-                  color: cs.outlineVariant.withValues(alpha: 0.35),
-                  width: 0.6),
+                  color: cs.outlineVariant.withValues(alpha: 0.9),
+                  width: 0.8),
             ),
           ),
           child: child,

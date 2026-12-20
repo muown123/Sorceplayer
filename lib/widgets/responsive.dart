@@ -78,6 +78,41 @@ EdgeInsets centeredPadding(
   return EdgeInsets.fromLTRB(side, top, side, bottom);
 }
 
+/// 四个根分区（点播源/资源库/搜索/更多）紧凑总标题：
+/// 只吃一次状态栏安全区，标题紧贴其下（上留 2、下留 4），
+/// 不用 AppBar（状态栏填充 + 48 工具栏居中，标题上方一大截空白，
+/// 用户 2026-12-21 两次指出）。标题 22 粗体，右侧动作 40 高对齐。
+class CompactRootHeader extends StatelessWidget {
+  final String title;
+  final List<Widget> actions;
+  const CompactRootHeader({super.key, required this.title, this.actions = const []});
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 2, 12, 4),
+        child: SizedBox(
+          height: 40,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 22, fontWeight: FontWeight.w800, height: 1.1)),
+              ),
+              ...actions,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 阅读类（小说正文）限宽：宽屏居中 760，行长不至于太长。
 class ReadingWidth extends StatelessWidget {
   final Widget child;
