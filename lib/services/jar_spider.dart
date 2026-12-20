@@ -30,6 +30,10 @@ class JarSpider implements Spider {
   static const _channel = MethodChannel('sorce/jar_spider');
   bool _inited = false;
 
+  /// 检测模式：列表超时保持 45 秒（单站 20 秒封顶），
+  /// 日常打开首页/分类/搜索 20 秒封顶。
+  bool freshProbe = false;
+
   static bool get supported => Platform.isAndroid;
 
   String get _className => JarHint.className(api);
@@ -98,7 +102,11 @@ class JarSpider implements Spider {
             'className': _className,
             ...args,
           })
-          .timeout(const Duration(seconds: 45));
+          .timeout(Duration(
+              seconds: freshProbe ||
+                      !const ['home', 'category', 'search'].contains(method)
+                  ? 45
+                  : 20));
     } on PlatformException catch (e) {
       throw Exception('jar 爬虫「$name」执行失败：${e.message ?? e.code}');
     }

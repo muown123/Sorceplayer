@@ -108,6 +108,91 @@ class SourceConfig {
   }
 }
 
+/// 该源实际需要哪些配置项（源配置页据此显隐，不再一律全显示）。
+///
+/// 判定依据：引擎是否真的消费该项 + 源自身声明（ext/模块代码里
+/// 出现 cookie/账号等设置）。无需配置的源四项全 false，
+/// 配置页只显示说明，不显示 Cookie/账号登录等输入框。
+class SourceConfigNeeds {
+  final bool cookie;
+  final bool worker;
+  final bool account;
+  final bool debug;
+
+  /// 无需配置/特殊说明（配置页顶部展示，可空）。
+  final String note;
+
+  const SourceConfigNeeds({
+    this.cookie = false,
+    this.worker = false,
+    this.account = false,
+    this.debug = false,
+    this.note = '',
+  });
+
+  bool get none => !cookie && !worker && !account && !debug;
+
+  /// Emby/Jellyfin 服务器：账号登录 + 中转/调试，不需要手填 Cookie。
+  static const server = SourceConfigNeeds(
+      worker: true, account: true, debug: true);
+
+  /// 订阅/直播/媒体源入口本身：配置在单个源上，入口无需配置。
+  static const entry = SourceConfigNeeds(
+      note: '这是订阅/入口本身，无需在这里配置。'
+          '需要 Cookie 或账号的单个源，进该源后点右上角「源配置」设置。');
+
+  /// 按站点类型判定（type 见 source_router）：
+  /// 9 Emby、10 AList 要账号；8 Rex、11 RSS、14 哔哩、15 抖音
+  /// 用 Cookie（哔哩/抖音只用 Cookie）；5/6/7 插件保留 Cookie
+  /// （真人验证过不了时手填）；其余 CMS/drpy/py/SQLite/HTML/
+  /// 红果等引擎不消费这些配置，无需配置。
+  /// ext 里源自身声明了 cookie/账号/password 时，
+  /// 即使类型默认不需要也显示对应项（按源本来的设置）。
+  factory SourceConfigNeeds.forSite(int type, {String? ext}) {
+    var needs = switch (type) {
+      9 || 10 => server,
+      8 || 11 =>
+        const SourceConfigNeeds(cookie: true, worker: true, debug: true),
+      14 => const SourceConfigNeeds(
+          cookie: true,
+          note: '哔哩哔哩免登录可看（最高 720P）；'
+              '粘贴登录 Cookie（需含 SESSDATA）可请求 1080P。'),
+      15 => const SourceConfigNeeds(
+          cookie: true,
+          note: '抖音热搜免登录可看；搜索/详情/播放需粘贴 '
+              'douyin.com 登录 Cookie。'),
+      5 || 6 || 7 => const SourceConfigNeeds(
+          cookie: true,
+          note: '该插件平时无需配置；只有真人验证过不了时，'
+              '才需要手填浏览器里拿到的 Cookie。'),
+      16 => const SourceConfigNeeds(
+          note: '红果短剧需要 App 签名，不是账号登录，'
+              '填 Cookie/账号也解决不了，此源无需配置。'),
+      _ => const SourceConfigNeeds(note: '此源无需配置，可直接使用。'),
+    };
+    final e = (ext ?? '').toLowerCase();
+    if (e.isNotEmpty && e.length <= 200000) {
+      final declaresCookie =
+          e.contains('cookie') || e.contains('登录态');
+      final declaresAccount = e.contains('password') ||
+          e.contains('passwd') ||
+          e.contains('账号') ||
+          e.contains('username');
+      if ((declaresCookie && !needs.cookie) ||
+          (declaresAccount && !needs.account)) {
+        needs = SourceConfigNeeds(
+          cookie: needs.cookie || declaresCookie,
+          worker: needs.worker,
+          account: needs.account || declaresAccount,
+          debug: needs.debug,
+          note: needs.note,
+        );
+      }
+    }
+    return needs;
+  }
+}
+
 /// 源配置存储：一份 JSON map（键=源 URL），内存缓存一份。
 class SourceConfigs {
   static const _key = 'source_configs';

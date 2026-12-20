@@ -348,8 +348,18 @@ class SqliteSpider implements Spider {
   }
 
   static String _fixUrl(String u) {
-    var s = u.trim();
+    var s = _unescape(u)
+        .replaceAll('&amp;', '&')
+        .replaceAll(r'\u0026', '&')
+        .trim();
+    // 库里地址常带包裹引号/括号/尾随标点，AVPlayer 拿着会连不上
+    s = s.replaceAll(RegExp(r'''^[\s"'<(\[]+|[\s"'>)\],;]+$'''), '');
     if (s.startsWith('//')) s = 'https:$s';
+    if (s.startsWith('http://') || s.startsWith('https://')) {
+      // 空格/中文路径未编码时 Uri.parse/AVPlayer 直接连不上；
+      // encodeFull 保留已有 %XX 与 ?&= 等保留字符，不二次编码
+      s = Uri.encodeFull(s);
+    }
     return s;
   }
 
@@ -1086,14 +1096,49 @@ class SqliteSpider implements Spider {
       } catch (_) {}
       return null;
     }
+    // 整段就是一条直链、只是签名 query 里带 $：不是 TVBox 格式，
+    // 按集名$url 切会把地址切碎（播出 Could not connect）
+    if ((playUrl.startsWith('http://') ||
+            playUrl.startsWith('https://') ||
+            playUrl.startsWith('//')) &&
+        !playUrl.contains('#') &&
+        !playUrl.contains('\n')) {
+      return ('播放', '播放\$${_fixUrl(playUrl)}');
+    }
     if (playUrl.contains(r'$')) {
-      // 集名$url#集名$url，线路间 $$$（无线路名时给默认名）
+      // 集名$url#集名$url，线路间 $$$（无线路名时给默认名）。
+      // 每集地址逐个规范化（// 补 https、去引号、编码中文/空格），
+      // 地址内含 $ 时只按第一个 $ 切集名，其余原样保留。
       final groups = playUrl.split(r'$$$');
       final froms = [
         for (var i = 0; i < groups.length; i++)
           groups.length == 1 ? '播放' : '线路${i + 1}'
       ].join(r'$$$');
-      return (froms, playUrl);
+      final normGroups = <String>[];
+      for (final g in groups) {
+        final eps = <String>[];
+        for (final part in g.split('#')) {
+          final p = part.trim();
+          final idx = p.indexOf(r'$');
+          if (idx < 0) {
+            final u = _fixUrl(p);
+            if (u.startsWith('http')) eps.add('播放\$$u');
+            continue;
+          }
+          final epName = p.substring(0, idx).trim();
+          final u = _fixUrl(p.substring(idx + 1));
+          if (u.startsWith('http') ||
+              u.startsWith('magnet:') ||
+              u.startsWith('ed2k://') ||
+              u.startsWith('thunder://')) {
+            eps.add('${epName.isEmpty ? '播放' : epName}\$$u');
+          }
+        }
+        normGroups.add(eps.join('#'));
+      }
+      final joined = normGroups.where((g) => g.isNotEmpty).join(r'$$$');
+      if (joined.isEmpty) return null;
+      return (froms, joined);
     }
     // 多集裸链接：# 或换行分隔（磁力/ed2k 也收，播放时给明确提示）
     final parts = playUrl
@@ -1257,7 +1302,10 @@ class SqliteSpider implements Spider {
         // 单集时用子表集名列覆盖默认名
         final parts = found.$2.split('#');
         if (parts.length == 1) {
-          final url = parts.first.split(r'$').last;
+          // 只按第一个 $ 切集名：地址签名里带 $ 时取 last 会取碎
+          final seg = parts.first;
+          final idx = seg.indexOf(r'$');
+          final url = idx >= 0 ? seg.substring(idx + 1) : seg;
           eps.add('$epName\$$url');
         } else {
           eps.addAll(parts);
@@ -1269,6 +1317,12 @@ class SqliteSpider implements Spider {
   }
 
   /// 集 id 即播放直链（vod_play_url 解析出的 url）。
+  /// 库里存的是静态地址：常是 http（iOS ATS/源站只开 https 时
+  /// AVPlayer 报 Could not connect）、带未编码中文/空格、或
+  /// CDN 拦 AppleCoreMedia UA。这里规范化 + 带浏览器 UA，
+  /// 并快速探测连通性：原 scheme 连不上时试另一 scheme，
+  /// 哪个通给哪个；都探不通仍给原地址（播放器报错为准，
+  /// 探测走 Dart socket 与 AVPlayer 路径不完全一致）。
   @override
   Future<({String url, bool parse, Map<String, String> headers})> play(
       String flag, String id) async {
@@ -1281,7 +1335,49 @@ class SqliteSpider implements Spider {
     if (!url.startsWith('http')) {
       throw Exception('该集没有可播放直链');
     }
-    return (url: url, parse: false, headers: const <String, String>{});
+    const headers = <String, String>{
+      'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+              'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+              'Version/17.0 Mobile/15E148 Safari/604.1',
+      'Accept': '*/*',
+    };
+    final alt = url.startsWith('http://')
+        ? 'https://${url.substring(7)}'
+        : 'http://${url.substring(8)}';
+    if (await _reachable(url, headers)) {
+      return (url: url, parse: false, headers: headers);
+    }
+    if (await _reachable(alt, headers)) {
+      return (url: alt, parse: false, headers: headers);
+    }
+    return (url: url, parse: false, headers: headers);
+  }
+
+  /// 快速连通探测：GET 首字节（Range），6 秒封顶。
+  /// 2xx/3xx/206 通；403/405/416 说明服务器在、只是拦探测，
+  /// 也算通（不因探测被拦就换 scheme 把好地址换坏）；
+  /// 连不上/超时/5xx 算不通，触发另一 scheme 尝试。
+  static Future<bool> _reachable(
+      String url, Map<String, String> headers) async {
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 6);
+    try {
+      final req = await client
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 6));
+      headers.forEach(req.headers.set);
+      req.headers.set('Range', 'bytes=0-0');
+      final resp = await req.close().timeout(const Duration(seconds: 6));
+      // 立刻断开：服务器不认 Range 时 drain 会把整文件下完
+      await resp.listen((_) {}).cancel();
+      final code = resp.statusCode;
+      return code < 400 || code == 403 || code == 405 || code == 416;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
   }
 }
 

@@ -600,12 +600,14 @@ HtmlDocument.prototype.dispose = function() {};
       trailer.writeln(
           'try { __rexFns[${jsonEncode(n)}] = $n; } catch (e) {}');
     }
-    // 超时分级：meta 20 秒、详情/播放 25 秒、列表/搜索 30 秒。
+    // 超时分级：meta 10 秒、详情/播放 25 秒、列表/搜索
+    // 20 秒封顶（原 meta 20/列表 30，串起来等太久）。
+    // 检测模式仍 meta 20/列表 30，由单站 20 秒规矩封顶。
     final secs = method == 'meta'
-        ? 20
+        ? (freshProbe ? 20 : 10)
         : (method == 'loadDetail' || method == 'loadResource')
             ? 25
-            : 30;
+            : (freshProbe ? 30 : 20);
     final result = await _bridge
         .call(
           bootstrap: _bootstrap,

@@ -301,6 +301,7 @@ class MediaSources {
 
   static void invalidateCaches() {
     _expandCache.clear();
+    _expandInflight.clear();
     VeneraSpider.clearCodeCache();
     MusicFreeSpider.clearCodeCache();
     LxSpider.clearCodeCache();
@@ -529,17 +530,27 @@ class MediaSources {
   /// 存量迁移：旧版本误识别的 format（如 MusicFree 订阅被存成
   /// iDuanju 订阅）展开为空/报错时，用已拉到的原文重新识别，
   /// 修正 format 并回写保存后重试一次；链接源与本地文件源都覆盖。
-  static Future<List<MediaPlugin>> expand(MediaSourceEntry entry) async {
+  static final _expandInflight =
+      <String, Future<List<MediaPlugin>>>{};
+
+  static Future<List<MediaPlugin>> expand(MediaSourceEntry entry) {
     final cacheKey = '${entry.kind.name}|${entry.format}|${entry.origin}';
     final hit = _expandCache[cacheKey];
     if (hit != null &&
         DateTime.now().millisecondsSinceEpoch - hit.$2 < _expandTtlMs) {
-      return hit.$1;
+      return Future.value(hit.$1);
     }
-    final plugins = await _expandUncached(entry);
-    _expandCache[cacheKey] =
-        (plugins, DateTime.now().millisecondsSinceEpoch);
-    return plugins;
+    // 在途去重：优先展开与后台展开、重复进入共用一次拉取。
+    return _expandInflight.putIfAbsent(cacheKey, () async {
+      try {
+        final plugins = await _expandUncached(entry);
+        _expandCache[cacheKey] =
+            (plugins, DateTime.now().millisecondsSinceEpoch);
+        return plugins;
+      } finally {
+        _expandInflight.remove(cacheKey);
+      }
+    });
   }
 
   static Future<List<MediaPlugin>> _expandUncached(
@@ -791,6 +802,47 @@ class IdjMedia {
   static void clearResultCache() {
     _resultCache.clear();
     _inflight.clear();
+    _failureCache.clear();
+  }
+
+  /// 章节被拦（会员/登录/限流）失败短缓存：详情预览已测出 429，
+  /// 点开始阅读/进阅读器不再重新加载半天，90 秒内直接提示；
+  /// 点重试走 force 绕过。只缓存被拦类，网络抖动不缓存。
+  static final _failureCache = <String, (String, int)>{};
+  static const _failureTtlMs = 90 * 1000;
+
+  static String cleanError(Object e) =>
+      '$e'.replaceFirst(RegExp(r'^Exception:\s*'), '');
+
+  /// 是否会员/登录/付费/限流被拦（429 多为源站把会员章也回 429）。
+  static bool isBlockedError(String msg) =>
+      RegExp(r'\b(401|403|429)\b').hasMatch(msg) ||
+      msg.contains('会员') ||
+      msg.contains('VIP') ||
+      msg.contains('vip') ||
+      msg.contains('付费') ||
+      msg.contains('需要登录') ||
+      msg.contains('请先登录') ||
+      msg.contains('无权限') ||
+      msg.contains('限流');
+
+  /// 被拦错误的人话提示：保留源自己的说法（如「该章可能需要会员」），
+  /// 裸 429/401/403 补上可能原因，不让用户干等后只看到英文/状态码。
+  static String friendlyChapterError(String raw) {
+    final msg = cleanError(raw);
+    if (msg.contains('会员') || msg.contains('付费')) {
+      return '$msg，不用再等了，换一章或换个源';
+    }
+    if (msg.contains('429')) {
+      return '源站返回 429（请求被限流，该章也可能需要会员/登录），'
+          '不用再等了，稍后再试或换个源';
+    }
+    if (msg.contains('401') || msg.contains('403') ||
+        msg.contains('需要登录') || msg.contains('请先登录') ||
+        msg.contains('无权限')) {
+      return '该章可能需要登录/会员（源站拒绝访问），换一章或换个源';
+    }
+    return msg;
   }
 
   Future<dynamic> _cached(String method, Map<String, dynamic> args) {
@@ -908,14 +960,16 @@ class IdjMedia {
     return (cats, _items(r));
   }
 
+  // 分类/搜索同样走 5 分钟缓存+在途去重：切分类来回、重复搜索秒显，
+  // 不再每次完整重跑插件+网络。下拉刷新 clearResultCache 清掉。
   Future<List<MediaItem>> category(String id, int page) async {
-    final r = await _invoke(
+    final r = await _cached(
         'category', {'id': id, 'page': page, 'filters': {}});
     return _items(r);
   }
 
   Future<List<MediaItem>> search(String keyword, int page) async {
-    final r = await _invoke('search', {'keyword': keyword, 'page': page});
+    final r = await _cached('search', {'keyword': keyword, 'page': page});
     return _items(r);
   }
 
@@ -945,9 +999,35 @@ class IdjMedia {
 
   /// 漫画章节图片：[(url, headers)]，headers 防盗链透传。
   Future<List<({String url, Map<String, String> headers})>> pages(
-      String id, String chapterId) async {
-    final r =
-        await _cached('pages', {'id': id, 'chapterId': chapterId});
+      String id, String chapterId, {bool force = false}) async {
+    final failKey = '${plugin.manifestUrl}|pages|$id,$chapterId';
+    if (!force) {
+      final fail = _failureCache[failKey];
+      if (fail != null &&
+          DateTime.now().millisecondsSinceEpoch - fail.$2 <
+              _failureTtlMs) {
+        throw Exception(fail.$1);
+      }
+    }
+    final dynamic r;
+    try {
+      // 总封顶 20 秒：内层请求不取消，迟到成功仍回写缓存，
+      // 点重试多半直接命中，不用从零再等一轮。
+      r = await _cached('pages', {'id': id, 'chapterId': chapterId})
+          .timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      throw Exception('章节加载超时（20 秒），源站响应太慢，点重试再试或换个源');
+    } catch (e) {
+      final msg = cleanError(e);
+      if (isBlockedError(msg)) {
+        final friendly = friendlyChapterError(msg);
+        _failureCache[failKey] =
+            (friendly, DateTime.now().millisecondsSinceEpoch);
+        throw Exception(friendly);
+      }
+      rethrow;
+    }
+    _failureCache.remove(failKey);
     if (r is! Map) throw Exception('图片加载失败');
     final baseHeaders = <String, String>{};
     ((r['headers'] as Map?) ?? {})

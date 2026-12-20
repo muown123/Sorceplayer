@@ -375,10 +375,24 @@ class TvBox {
     }
   }
 
+  /// 订阅缓存年龄（内存时间戳，磁盘命中时已回填）；
+  /// 无缓存返回 null。
+  static Duration? cacheAge(String url) {
+    final hit = _sitesCache[url];
+    return hit == null ? null : DateTime.now().difference(hit.at);
+  }
+
   /// 后台刷新订阅并回写缓存（同链接去重，失败静默保留旧缓存）。
   /// onUpdated 收到新站点数，供 UI 更新计数；不打扰当前页面。
+  /// 节流：缓存未满 30 分钟不刷新——以前每次点进订阅都
+  /// 后台全量重拉一遍大 JSON，与点站加载抢带宽/连接，
+  /// 表现为进入慢；订阅内容半小时内极少变化，覆盖更新
+  /// 走 forceRefresh 不受此限。
   static void refreshInBackground(String url,
-      {void Function(int count)? onUpdated}) {
+      {void Function(int count)? onUpdated,
+      Duration minAge = const Duration(minutes: 30)}) {
+    final age = cacheAge(url);
+    if (age != null && age < minAge) return;
     if (!_refreshing.add(url)) return;
     unawaited(() async {
       try {
@@ -402,6 +416,8 @@ class TvBox {
   }
 
   /// 拉取订阅 JSON，返回站点列表。支持单仓 {sites:[]} 与多仓 {urls:[{name,url}]}。
+  static final _fetchFlights = <String, Future<List<Site>>>{};
+
   static Future<List<Site>> fetchSites(String subscriptionUrl,
       {int depth = 0, bool forceRefresh = false}) async {
     if (depth == 0 && !forceRefresh) {
@@ -412,8 +428,26 @@ class TvBox {
         return hit.sites;
       }
     }
-    final sites = await _fetchSitesRaw(subscriptionUrl, depth: depth);
-    if (depth == 0 && sites.isNotEmpty) {
+    // 在途去重：选源展开/分区解析/后台刷新并发拉同一
+    // 订阅时共用一个请求，不重复下载大 JSON。
+    if (depth == 0) {
+      final flight = _fetchFlights[subscriptionUrl];
+      if (flight != null) return flight;
+      late final Future<List<Site>> fut;
+      fut = _fetchAndCache(subscriptionUrl).whenComplete(() {
+        if (identical(_fetchFlights[subscriptionUrl], fut)) {
+          _fetchFlights.remove(subscriptionUrl);
+        }
+      });
+      _fetchFlights[subscriptionUrl] = fut;
+      return fut;
+    }
+    return _fetchSitesRaw(subscriptionUrl, depth: depth);
+  }
+
+  static Future<List<Site>> _fetchAndCache(String subscriptionUrl) async {
+    final sites = await _fetchSitesRaw(subscriptionUrl, depth: 0);
+    if (sites.isNotEmpty) {
       _sitesCache[subscriptionUrl] = (sites: sites, at: DateTime.now());
       unawaited(_writeDiskCache(subscriptionUrl, sites));
     }

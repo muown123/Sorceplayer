@@ -117,10 +117,13 @@ function __call(method, args){ return module.exports[method](args); }
 ''';
   }
 
-  // 超时分级：列表类 30 秒、详情/播放 25 秒快速失败切线路，
-  // 不再一律 45 秒干等（桥内单请求另有 30 秒下限兜底慢站）。
+  // 超时分级：列表类 20 秒封顶（原 30 秒等满还出不来）、
+  // 详情/播放 25 秒切线路。检测模式（freshProbe）列表仍
+  // 30 秒，由单站 20 秒规矩封顶，检测口径不变。
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) {
-    final secs = (method == 'detail' || method == 'playback') ? 25 : 30;
+    final secs = (method == 'detail' || method == 'playback')
+        ? 25
+        : (freshProbe ? 30 : 20);
     return _bridge
           .call(
               bootstrap: _bootstrap,

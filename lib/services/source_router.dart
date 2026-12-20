@@ -27,7 +27,33 @@ import 'webox_spider.dart';
 /// type=3 但 api 是 csp_ jar 爬虫：iOS 跑不了 Java jar，
 /// 抛明确异常由界面提示（不静默跳过、不闪退）。
 /// 其余类型返回 null（走 TvBox CMS）。
+/// 直连类 spider 实例复用：RSS  feed 缓存、Emby 登录态/
+/// 当前线路、AList/SQLite/平台直连的内部状态都挂在实例上，
+/// 以前每次点进都新建实例，这些缓存全部作废重拉。
+/// 插件类（5/6/7/8）已有静态缓存+runtime 复用且带
+/// freshProbe 检测标记，不进实例缓存，避免检测状态串扰。
+final _spiderInstances = <String, Spider>{};
+
 Spider? spiderFor(Site site) {
+  if (const [9, 10, 11, 12, 14, 15, 16].contains(site.type)) {
+    final ext = site.ext ?? '';
+    final key =
+        '${site.type}|${site.key}|${site.api}|${ext.length}|${ext.hashCode}';
+    final hit = _spiderInstances[key];
+    if (hit != null) return hit;
+    final made = _spiderForFresh(site);
+    if (made != null) {
+      if (_spiderInstances.length >= 32) {
+        _spiderInstances.remove(_spiderInstances.keys.first);
+      }
+      _spiderInstances[key] = made;
+    }
+    return made;
+  }
+  return _spiderForFresh(site);
+}
+
+Spider? _spiderForFresh(Site site) {
   switch (site.type) {
     case 5:
       return HgSpider.fromExt(site.ext ?? '{}');

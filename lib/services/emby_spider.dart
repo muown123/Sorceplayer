@@ -469,8 +469,11 @@ class EmbySpider implements Spider {
     final type = '${m['Type'] ?? ''}';
     final year = m['ProductionYear'];
     final rating = m['CommunityRating'];
+    // 集数同 _toItem：RecursiveItemCount 才是全部集数，
+    // ChildCount 是季数不能用；没给就只写「剧集」。
+    final epCount = (m['RecursiveItemCount'] as num?)?.toInt() ?? 0;
     final remarks = [
-      if (type == 'Series') '剧集',
+      if (type == 'Series') epCount > 0 ? '共$epCount集' : '剧集',
       if (year != null) '$year',
       if (rating is num && rating > 0) '★${rating.toStringAsFixed(1)}',
       if ('${m['OfficialRating'] ?? ''}'.isNotEmpty)
@@ -518,7 +521,10 @@ class EmbySpider implements Spider {
     List<Vod> latest = [];
     try {
       final data = await _get('/Users/${cfg.userId}/Items/Latest',
-          query: {'Limit': '30', 'Fields': 'Overview,ProductionYear'});
+          query: {
+            'Limit': '30',
+            'Fields': 'Overview,ProductionYear,RecursiveItemCount'
+          });
       latest = _items(data, cfg);
     } catch (_) {
       if (cats.isNotEmpty) latest = await category(cats.first.id, 1);
@@ -538,7 +544,7 @@ class EmbySpider implements Spider {
       'SortOrder': 'Descending',
       'StartIndex': '${(page - 1) * limit}',
       'Limit': '$limit',
-      'Fields': 'Overview,ProductionYear',
+      'Fields': 'Overview,ProductionYear,RecursiveItemCount',
     });
     return _items(data, cfg);
   }
@@ -551,7 +557,7 @@ class EmbySpider implements Spider {
       'Recursive': 'true',
       'IncludeItemTypes': 'Movie,Series,Video',
       'Limit': '60',
-      'Fields': 'Overview,ProductionYear',
+      'Fields': 'Overview,ProductionYear,RecursiveItemCount',
     });
     return _items(data, cfg);
   }
@@ -639,10 +645,12 @@ class EmbySpider implements Spider {
   static final Map<String, ({DateTime at, Map<String, dynamic> info})>
       _pbCache = {};
 
-  Future<Map<String, dynamic>> _playbackInfo(String id) async {
+  Future<Map<String, dynamic>> _playbackInfo(String id,
+      {bool forceFresh = false}) async {
     final key = '$server|$id';
     final hit = _pbCache[key];
-    if (hit != null &&
+    if (!forceFresh &&
+        hit != null &&
         DateTime.now().difference(hit.at) < const Duration(minutes: 2)) {
       return hit.info;
     }
@@ -879,7 +887,11 @@ class EmbySpider implements Spider {
         r'$1=***');
 
     try {
-      final map = await _playbackInfo(id);
+      // 播放必须新拉 PlaybackInfo：详情媒体信息缓存的
+      // PlaySessionId/TranscodingUrl 可能已被上次播放的
+      // Stopped+ActiveEncodings 清理回收，复用旧会话
+      // 拉 master 只会一直等不到分片。媒体信息展示仍走缓存。
+      final map = await _playbackInfo(id, forceFresh: true);
       await reloadCfg();
       final headers = makeHeaders();
       final playSessionId = '${map['PlaySessionId'] ?? ''}';
@@ -1424,10 +1436,21 @@ class EmbySpider implements Spider {
     final imageTags = (m['ImageTags'] as Map?) ?? const {};
     final primaryTag = '${imageTags['Primary'] ?? ''}';
     final backdropTags = (m['BackdropImageTags'] as List?) ?? const [];
+    final type = '${m['Type'] ?? ''}';
+    // 集数取 RecursiveItemCount（剧集全部集数，人家封面右上
+    // 蓝色数字就是它）；ChildCount 对 Series 是季数（多为 1，
+    // 偶尔 3），拿它当集数角标全显示 1。服务器没给
+    // RecursiveItemCount 时给 0 隐藏角标，不拿季数冒充集数。
+    // Season 的 ChildCount 本身就是该季集数，可作兜底。
+    final recursive = (m['RecursiveItemCount'] as num?)?.toInt() ?? 0;
+    final child = (m['ChildCount'] as num?)?.toInt() ?? 0;
+    final episodeCount = (type == 'Series' || type == 'Season')
+        ? (recursive > 0 ? recursive : (type == 'Season' ? child : 0))
+        : (child > 0 ? child : recursive);
     return EmbyItem(
       id: id,
       name: '${m['Name'] ?? ''}',
-      type: '${m['Type'] ?? ''}',
+      type: type,
       poster: _image(id, 'Primary', cfg, maxWidth: 640, tag: primaryTag),
       backdrop: backdropTags.isEmpty
           ? ''
@@ -1439,9 +1462,7 @@ class EmbySpider implements Spider {
       officialRating: '${m['OfficialRating'] ?? ''}',
       runtimeMin: ticks > 0 ? (ticks / 600000000).round() : 0,
       runtimeSec: ticks > 0 ? (ticks / 10000000).round() : 0,
-      childCount: (m['ChildCount'] as num?)?.toInt() ??
-          (m['RecursiveItemCount'] as num?)?.toInt() ??
-          0,
+      childCount: episodeCount,
       genres: [for (final g in (m['Genres'] as List?) ?? const []) '$g'],
       people: people.where((e) => e.name.isNotEmpty).toList(),
       providerIds: ((m['ProviderIds'] as Map?) ?? const {})
@@ -1469,12 +1490,15 @@ class EmbySpider implements Spider {
         .toList();
   }
 
+  // RecursiveItemCount 必须显式要：不带它服务器不回集数，
+  // 角标只能拿到 ChildCount（季数）显示成 1。
   static const _itemFields =
-      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,PremiereDate';
+      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,RecursiveItemCount,PremiereDate';
 
   /// 列表轻字段：不带 People/ProviderIds（每条几十个演员是进服慢的主因），
   /// 详情页再拉全量。
-  static const _listFields = 'Overview,ProductionYear,Genres,ChildCount';
+  static const _listFields =
+      'Overview,ProductionYear,Genres,ChildCount,RecursiveItemCount';
 
   // 首页缓存（按服务器）：重进秒开，后台静默刷新。
   static final Map<String, ({DateTime at, dynamic data})> _homeCache = {};
@@ -1945,7 +1969,9 @@ class EmbySkipInfo {
       });
       final resp = await http
           .get(u, headers: reqHeaders)
-          .timeout(const Duration(seconds: 3));
+          // 响应超时 3 秒放宽到 5 秒（用户 2026-12-20）：
+          // 慢服章节/跳过标记 3 秒常差一点，5 秒内回来都算。
+          .timeout(const Duration(seconds: 5));
       if (resp.statusCode != 200) return null;
       return jsonDecode(utf8.decode(resp.bodyBytes));
     }

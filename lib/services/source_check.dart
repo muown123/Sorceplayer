@@ -9,6 +9,7 @@ import 'idj_spider.dart';
 import 'jar_hint.dart';
 import 'rex_spider.dart';
 import 'jar_spider.dart';
+import 'py_spider.dart';
 import 'plugin_guard.dart';
 import 'source_router.dart';
 import 'tvbox.dart';
@@ -40,8 +41,9 @@ class SourceCheckResult {
       );
 }
 
-/// 订阅内源批量检测：复用打开路径（spiderForAsync/home→分类→详情
-/// 深查，绕结果缓存），只有分类/列表空/详情无资源都判失效。单站 20 秒（用户规矩，不缩短），
+/// 订阅内源批量检测：复用打开路径（spiderForAsync/home→分类→详情→
+/// 播放解析深查，绕结果缓存），只有分类/列表空/详情无资源/
+/// 播放无直链都判失效。单站 20 秒（用户规矩，不缩短），
 /// CMS/直连 6 并发、JS 插件 2 并发、py 串行。
 /// 检测走 PluginGuard 探针模式：不弹新域名/真人验证窗，
 /// 命中直接标黄「需验证/需授权」，免得批量检测连环弹窗。
@@ -69,6 +71,11 @@ class SourceChecker {
       return r(SourceCheckStatus.skipped, '网页源 · 打开浏览，不检测');
     }
     final sw = Stopwatch()..start();
+    // 响应速度口径（用户 2026-12-20）：5 秒内响应视为
+    // 可用（原 3 秒口径放宽到 5 秒）；超过 5 秒仍可用，
+    // 标「较慢」提示。单站 20 秒超时规矩不变。
+    String speedLabel() =>
+        sw.elapsedMilliseconds <= 5000 ? '可用' : '可用 · 较慢';
     // 阶段跟踪：首页已出内容、深查超时时标黄「点开确认」，
     // 不把慢源误判失效，也不给绿标掩盖无资源。
     var phase = 'home';
@@ -81,6 +88,8 @@ class SourceChecker {
         if (spider is HgSpider) spider.freshProbe = true;
         if (spider is IdjSpider) spider.freshProbe = true;
         if (spider is RexSpider) spider.freshProbe = true;
+        if (spider is PySpider) spider.freshProbe = true;
+        if (spider is JarSpider) spider.freshProbe = true;
         Future<List<Vod>> catOf(Category c) => spider != null
             ? spider.category(c.id, 1)
             : TvBox.category(site, c.id, 1);
@@ -122,13 +131,50 @@ class SourceChecker {
           }
           homeHadContent = true;
         }
-        // 详情抽查：列表有条目但点进去无选集/无播放资源同样
-        // 不算可用。RSS 文章型无播放资源，免详情抽查。
+        // 详情+播放抽查：列表有条目但点进去无选集、或选集
+        // 解析不出直链（短剧TV 暴风云/快鸟云「播放页无直链」
+        // 却曾标可用）同样不算可用。RSS 文章型免抽查。
         if (site.type != 11) {
           phase = 'detail';
           var tried = 0;
           var unverified = false;
+          var sawEpisodes = false;
           Object? lastErr;
+          String? playFail;
+          bool isDirect(String u) =>
+              u.contains('.m3u8') || u.contains('.mp4') || u.contains('.flv');
+          // 与详情页点播同一解析链路：爬虫源经 spider.play
+          // （db 直链也要规范化），CMS 只认直链；解析结果
+          // 非 http 或仍需网页嗅探 = 播不了，写明线路与原因。
+          Future<String?> probePlay(List<(String, List<(String, String)>)> eps) async {
+            final fails = <String>[];
+            for (final (line, list) in eps.take(3)) {
+              final real =
+                  list.where((e) => !e.$2.contains('1%230')).toList();
+              if (real.isEmpty) continue;
+              var url = real.first.$2.trim();
+              try {
+                if (spider != null && (!isDirect(url) || site.type == 12)) {
+                  final r = await spider.play(line, url);
+                  url = r.url.trim();
+                  if (r.parse && !isDirect(url)) {
+                    fails.add('「$line」需网页嗅探（暂不支持）');
+                    continue;
+                  }
+                }
+                if (url.startsWith('http://') || url.startsWith('https://')) {
+                  return line;
+                }
+                fails.add('「$line」播放页无直链');
+              } catch (e) {
+                if (_classify(e) == SourceCheckStatus.needAction) rethrow;
+                fails.add('「$line」${_short(e)}');
+              }
+            }
+            playFail = fails.isEmpty ? '无可抽查线路' : fails.join('；');
+            return null;
+          }
+
           for (final v in vods.where((v) => v.id.isNotEmpty).take(2)) {
             tried++;
             try {
@@ -141,15 +187,36 @@ class SourceChecker {
                   .expand((g) => g.$2)
                   .where((e) => !e.$2.contains('1%230'))
                   .length;
-              if (realEps > 0 || d.backdrops.isNotEmpty) {
-                return '可用 · ${sw.elapsedMilliseconds}ms · '
-                    '$from ${vods.length} 条 · 详情抽查通过';
+              if (realEps > 0) {
+                sawEpisodes = true;
+                // Emby 播放解析会起转码会话、红果需 App 签名
+                // 本就看说明，两者不做播放抽查，详情通过即可。
+                if (site.type == 9 || site.type == 16) {
+                  return '${speedLabel()} · ${sw.elapsedMilliseconds}ms · '
+                      '$from ${vods.length} 条 · 详情抽查通过';
+                }
+                phase = 'play';
+                final line = await probePlay(eps);
+                if (line != null) {
+                  return '${speedLabel()} · ${sw.elapsedMilliseconds}ms · '
+                      '$from ${vods.length} 条 · 详情+播放抽查通过（$line）';
+                }
+                phase = 'detail';
+                continue;
+              }
+              if (d.backdrops.isNotEmpty) {
+                return '${speedLabel()} · ${sw.elapsedMilliseconds}ms · '
+                    '$from ${vods.length} 条 · 详情抽查通过（图集）';
               }
               if (eps.isNotEmpty) unverified = true;
             } catch (e) {
               if (_classify(e) == SourceCheckStatus.needAction) rethrow;
               lastErr = e;
             }
+          }
+          if (sawEpisodes) {
+            throw _CheckFail('失效 · $from有 ${vods.length} 条、详情有选集，'
+                '但播放抽查失败：${playFail ?? '播放页无直链'}（点开也播不了）');
           }
           if (unverified) {
             throw const _CheckFail(
@@ -160,7 +227,7 @@ class SourceChecker {
               '但抽查 $tried 条详情均无播放资源（进去看不了）'
               '${lastErr == null ? '' : '，最近错误：${_short(lastErr)}'}');
         }
-        return '可用 · ${sw.elapsedMilliseconds}ms · $from ${vods.length} 条';
+        return '${speedLabel()} · ${sw.elapsedMilliseconds}ms · $from ${vods.length} 条';
       });
       String msg;
       try {
@@ -192,7 +259,7 @@ class SourceChecker {
           phase != 'home' &&
           homeHadContent) {
         return r(SourceCheckStatus.needAction,
-            '需处理 · 首页有内容，但${phase == 'category' ? '分类' : '详情'}抽查 20 秒内未完成（源站慢），点开确认');
+            '需处理 · 首页有内容，但${phase == 'category' ? '分类' : phase == 'play' ? '播放' : '详情'}抽查 20 秒内未完成（源站慢），点开确认');
       }
       return r(_classify(e), _describe(e));
     }

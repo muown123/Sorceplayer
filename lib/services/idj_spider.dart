@@ -96,7 +96,7 @@ class IdjSpider implements Spider {
                 'User-Agent':
                     'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36'
               })
-              .timeout(const Duration(seconds: 30));
+              .timeout(Duration(seconds: freshProbe ? 30 : 20));
           if (resp.statusCode != 200) {
             throw Exception('插件下载失败 HTTP ${resp.statusCode}');
           }
@@ -217,10 +217,15 @@ function __call(method, args) { return __idjPlugin[method](args); }
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     final code = await _code();
     final info = _guardInfo[manifestUrl];
-    // 超时分级：播放/详情 25 秒、列表/搜索 30 秒、媒体方法 45 秒。
+    // 超时分级：播放/详情 25 秒、列表/搜索 20 秒封顶
+    // （原 30 秒）、媒体方法 45 秒。检测模式列表仍 30 秒，
+    // 由单站 20 秒规矩封顶。
     final secs = switch (method) {
+      // 漫画章节图 20 秒封顶：会员/限流章快速失败提示，
+      // 不加载半天才说可能需要会员。
+      'pages' => 20,
       'play' || 'detail' => 25,
-      'home' || 'category' || 'search' => 30,
+      'home' || 'category' || 'search' => freshProbe ? 30 : 20,
       _ => 45,
     };
     return _bridge

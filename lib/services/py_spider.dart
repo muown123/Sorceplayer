@@ -39,6 +39,10 @@ class PySpider implements Spider {
   PySpider({required this.name, required this.apiUrl, String? ext})
       : _ext = ext;
 
+  /// 检测模式：首页/分类超时保持 30 秒（单站 20 秒封顶），
+  /// 日常打开 20 秒封顶。
+  bool freshProbe = false;
+
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
 
@@ -356,7 +360,9 @@ class PySpider implements Spider {
 
   @override
   Future<(List<Category>, List<Vod>)> home() async {
-    final data = await _call('/home', {}, what: 'py 源「$name」加载首页');
+    final data = await _call('/home', {},
+        what: 'py 源「$name」加载首页',
+        timeout: Duration(seconds: freshProbe ? 30 : 20));
     final cats = <Category>[];
     for (final c in (data['class'] as List?) ?? []) {
       if (c is Map) {
@@ -376,6 +382,7 @@ class PySpider implements Spider {
       '/category',
       {'tid': typeId, 'pg': page},
       what: 'py 源「$name」加载分类',
+      timeout: Duration(seconds: freshProbe ? 30 : 20),
     );
     return _vodList(data);
   }
@@ -428,17 +435,31 @@ class PySpider implements Spider {
     return false;
   }
 
+  /// 蜂蜜/FongMi 的 py 源把播放地址包成本地代理
+  /// http://127.0.0.1:9978/proxy?do=py&url=...，指望宿主在 9978
+  /// 转给源的 localProxy 解密 m3u8。Sorce 的 Python 宿主在 18765
+  /// 且已实现 /proxy 路由，这里把 9978 改写过去；不改写播放器
+  /// 直连无人监听的 9978 就是 Could not connect（草莓视频现场）。
+  static String _rewriteLocalProxy(String url) {
+    return url.replaceFirstMapped(
+      RegExp(r'^https?://(?:127\.0\.0\.1|localhost):9978(/proxy(?:\?|$))'),
+      (m) => 'http://127.0.0.1:18765${m.group(1)}',
+    );
+  }
+
   /// url 可能是字符串，或列表（[url] 或 [名称, url] 交替形式）。
   static String _playUrl(dynamic v) {
-    if (v is String) return v.trim();
+    if (v is String) return _rewriteLocalProxy(v.trim());
     if (v is List) {
       final strs = v.map((e) => '$e'.trim()).where((e) => e.isNotEmpty).toList();
       for (final s in strs) {
-        if (s.startsWith('http://') || s.startsWith('https://')) return s;
+        if (s.startsWith('http://') || s.startsWith('https://')) {
+          return _rewriteLocalProxy(s);
+        }
       }
-      return strs.isEmpty ? '' : strs.first;
+      return strs.isEmpty ? '' : _rewriteLocalProxy(strs.first);
     }
-    return v == null ? '' : '$v'.trim();
+    return v == null ? '' : _rewriteLocalProxy('$v'.trim());
   }
 
   /// header 可能是 Map、JSON 字符串，或 "K: V" 多行文本。

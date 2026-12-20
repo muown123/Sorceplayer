@@ -315,6 +315,11 @@ class HlsProxy {
   static final _prepareCache =
       <String, ({({String url, double strippedSeconds, List<(String, String)> qualities}) result, int expiryMs})>{};
 
+  /// prepare 在途去重：详情预热与点播同时 prepare 同一清单
+  /// 时共用一份拉取，不重复拉 master+variant 两遍。
+  static final _prepareInFlight = <String,
+      Future<({String url, double strippedSeconds, List<(String, String)> qualities})>>{};
+
   /// 分片缓存（仅去广告代理模式）：seek 回看命中缓存不重下。
   static final _segCache = <String, Uint8List>{};
   static int _segCacheBytes = 0;
@@ -393,8 +398,14 @@ class HlsProxy {
     if (n <= 0) return;
     _netBytesTotal += n;
     final now = DateTime.now().millisecondsSinceEpoch;
-    _netSamples.add((now, _netBytesTotal));
-    while (_netSamples.length > 2 && now - _netSamples.first.$1 > 4000) {
+    // 采样节流：100ms 内合并更新末点，防分片 chunk 把样本表撑爆、
+    // 窗口速率被密集末端样本带偏
+    if (_netSamples.isNotEmpty && now - _netSamples.last.$1 < 100) {
+      _netSamples[_netSamples.length - 1] = (now, _netBytesTotal);
+    } else {
+      _netSamples.add((now, _netBytesTotal));
+    }
+    while (_netSamples.length > 2 && now - _netSamples.first.$1 > 3000) {
       _netSamples.removeAt(0);
     }
   }
@@ -403,7 +414,7 @@ class HlsProxy {
   static double bytesPerSecond() {
     if (_netSamples.length < 2) return 0;
     final now = DateTime.now().millisecondsSinceEpoch;
-    while (_netSamples.length > 2 && now - _netSamples.first.$1 > 4000) {
+    while (_netSamples.length > 2 && now - _netSamples.first.$1 > 3000) {
       _netSamples.removeAt(0);
     }
     final first = _netSamples.first;
@@ -626,7 +637,24 @@ class HlsProxy {
         String url,
         double strippedSeconds,
         List<(String, String)> qualities
-      })> prepare(String url, Map<String, String> headers) async {
+      })> prepare(String url, Map<String, String> headers) {
+    final flying = _prepareInFlight[url];
+    if (flying != null) return flying;
+    final future = _prepareInner(url, headers);
+    _prepareInFlight[url] = future;
+    return future.whenComplete(() {
+      if (identical(_prepareInFlight[url], future)) {
+        _prepareInFlight.remove(url);
+      }
+    });
+  }
+
+  static Future<
+      ({
+        String url,
+        double strippedSeconds,
+        List<(String, String)> qualities
+      })> _prepareInner(String url, Map<String, String> headers) async {
     const empty = <(String, String)>[];
     if (!isHls(url)) return (url: url, strippedSeconds: 0.0, qualities: empty);
     // 广告屏蔽关也不删段（strip 内按开关判断），但仍要拉

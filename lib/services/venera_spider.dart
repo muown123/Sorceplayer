@@ -135,8 +135,10 @@ class VeneraSpider {
         .firstMatch(code);
     if (m == null) throw Exception('漫画源里找不到 ComicSource 子类');
     final pluginCode = '$code\nvar __veneraSource = new ${m.group(1)}();\n';
-    // 进入偶发失败自动重试：403/429/5xx/超时/断连多为上游 WAF 或
+    // 进入偶发失败自动重试：403/5xx/超时/断连多为上游 WAF 或
     // 代理缓存中毒，重试 2 次退避；域名授权/真人验证类不重试。
+    // 429（限流/会员章）与会员/付费类绝不重试：越重试越被限，
+    // 还让用户多等两轮才看到提示。
     Object? lastErr;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) {
@@ -152,14 +154,19 @@ class VeneraSpider {
       } catch (e) {
         lastErr = e;
         final msg = '$e';
-        final transient = msg.contains('403') ||
-            msg.contains('429') ||
+        final blocked = msg.contains('429') ||
+            msg.contains('会员') ||
+            msg.contains('付费') ||
+            msg.contains('需要登录') ||
+            msg.contains('请先登录');
+        final transient = !blocked &&
+            (msg.contains('403') ||
             msg.contains('502') ||
             msg.contains('503') ||
             msg.contains('504') ||
-            msg.contains('Timeout') ||
-            msg.contains('SocketException') ||
-            msg.contains('Connection closed');
+                msg.contains('Timeout') ||
+                msg.contains('SocketException') ||
+                msg.contains('Connection closed'));
         if (!transient || attempt == 2) rethrow;
       }
     }

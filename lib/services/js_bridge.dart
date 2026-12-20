@@ -96,6 +96,17 @@ class JsBridge {
   }
 
   static const _maxRounds = 160;
+  // 本地廉价宿主请求（htmlQuery/pdf/哈希/AES 小数据）单独计数并
+  // 放宽：DramasQ 类插件 parseCardList 每张卡调 6 次 htmlQuery，
+  // 分类页 30 张卡就是 180+ 次，与网络请求共用 160 上限必爆
+  // 「宿主请求过多」。这类请求不发网络、重放命中缓存只是 JS
+  // 循环，成本低；真正要防失控的是 fetch 类网络请求，仍 160。
+  static const _maxCheapRounds = 1500;
+  static const _cheapKinds = {
+    'htmlQuery', 'pdfh', 'pdfa', 'pd', 'md5', 'sha1', 'sha256',
+    'idjHash', 'idjRandomHex', 'rexLog', 'aesGcmEncrypt',
+    'aesGcmDecrypt', 'aesCbcEncrypt', 'aesCbcDecrypt', 'idjAes',
+  };
   static const _maxCacheBytes = 16 * 1024 * 1024;
   static const _maxPump = 100;
 
@@ -467,7 +478,8 @@ $pluginCode
             '__cacheList = []; __seq = 0; __pendingNeed = null;');
       }
 
-      for (var round = 0; round < maxRounds; round++) {
+      var expensiveRounds = 0;
+      for (var round = 0; round < maxRounds + _maxCheapRounds; round++) {
         // 轮间让一帧：evaluate 是主线程同步执行，连续重放不让帧
         // 会冻住 UI 甚至被 iOS watchdog 杀掉。
         if (round > 0) await Future<void>.delayed(Duration.zero);
@@ -554,6 +566,13 @@ try {
 
           if (data['need'] != null) {
             final need = data['need'] as Map<String, dynamic>;
+            if (!_cheapKinds.contains(need['kind'])) {
+              expensiveRounds++;
+              if (expensiveRounds > maxRounds) {
+                throw Exception(
+                    '插件网络/加密宿主请求过多（>$maxRounds 次），已中止');
+              }
+            }
             dynamic value;
             try {
               value =
@@ -614,7 +633,7 @@ try {
           return data['out'];
         }
       }
-      throw Exception('插件宿主请求过多（>$maxRounds）');
+      throw Exception('插件宿主请求过多（>${maxRounds + _maxCheapRounds} 次），已中止');
     } finally {
       // fresh 模式 runtime 常驻复用，永不 dispose（见 _keptRuntime）。
       // reuse 模式成功才保留；失败销毁防状态污染下一次 call。
@@ -1308,8 +1327,17 @@ try {
     return fromPkcs1(Uint8List.sublistView(inner, p));
   }
 
+  // 同一 html 片段连续多次查询（每张卡 6 个选择器）复用解析结果，
+  // 免得每查一次重解析一遍片段。
+  String? _lastQueryHtml;
+  dom.Document? _lastQueryDoc;
+
   List<Map<String, dynamic>> _htmlQuery(String html, String selector) {
-    final doc = html_parser.parse(html);
+    if (_lastQueryHtml != html || _lastQueryDoc == null) {
+      _lastQueryHtml = html;
+      _lastQueryDoc = html_parser.parse(html);
+    }
+    final doc = _lastQueryDoc!;
     return doc.querySelectorAll(selector).map((el) => {
           'text': el.text,
           'html': el.innerHtml,

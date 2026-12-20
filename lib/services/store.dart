@@ -346,6 +346,26 @@ class Store {
     await prefs.remove(_searchKey);
   }
 
+  // ---- 聚合搜索范围：custom=false 搜全部已启用可搜索源；
+  // custom=true 只搜 sites 里的站点（键 = sitePrefKey）。
+  // 新加的源在自定义模式下默认不进搜索，勾上才搜。----
+  static const _searchScopeCustomKey = 'search_scope_custom';
+  static const _searchScopeSitesKey = 'search_scope_sites';
+
+  static Future<({bool custom, Set<String> sites})> loadSearchScope() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (
+      custom: prefs.getBool(_searchScopeCustomKey) ?? false,
+      sites: (prefs.getStringList(_searchScopeSitesKey) ?? []).toSet(),
+    );
+  }
+
+  static Future<void> saveSearchScope(bool custom, Set<String> sites) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_searchScopeCustomKey, custom);
+    await prefs.setStringList(_searchScopeSitesKey, sites.toList());
+  }
+
   // ---- 设置：主题（system/light/dark）、默认倍速 ----
   static Future<String> loadThemeMode() async {
     final prefs = await SharedPreferences.getInstance();
