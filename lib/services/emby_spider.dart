@@ -773,6 +773,8 @@ class EmbySpider implements Spider {
 
     Map<String, String> makeHeaders() => <String, String>{
           'X-Emby-Token': cfg.token,
+          'X-MediaBrowser-Token': cfg.token,
+          'Authorization': '$_authHeader, Token="${cfg.token}"',
           if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
         };
 
@@ -834,7 +836,13 @@ class EmbySpider implements Spider {
     /// 补/刷新 api_key：缺失时追加；已有但与当前 token 不同
     /// （401 重登换了 token、或 PlaybackInfo 命中旧缓存）时
     /// 只替换该值，避免拿旧 token 播放必 401。
-    String withKey(String u) => setQueryParam(abs(u), 'api_key', cfg.token);
+    // 双拼写都带：Emby 认 api_key，Jellyfin 12+ 在 /Videos/
+    // 下只认 ApiKey（api_key 静默 401，清单拉不到就像播不了）；
+    // 多带一个参数两边都忽略。AVPlayer 分片请求不带自定义
+    // header，query 里的 token 是分片唯一的鉴权。
+    String withKey(String u) =>
+        setQueryParam(setQueryParam(abs(u), 'api_key', cfg.token),
+            'ApiKey', cfg.token);
 
     String transcodeUrl(String msId, String playSessionId) {
       var u = abs('/Videos/$id/master.m3u8');
@@ -1049,35 +1057,59 @@ class EmbySpider implements Spider {
       final transcodingUrl = '${picked['TranscodingUrl'] ?? ''}';
       final directUrl = '${picked['DirectStreamUrl'] ?? ''}';
       String staticDirect() {
-        var u = setQueryParam(abs('/Videos/$id/stream'), 'static', 'true');
+        // 带容器扩展名：无扩展名的 /stream AVPlayer 靠
+        // Content-Type 猜类型，部分反代回 octet-stream 时
+        // 直接判无法打开；stream.mp4 形态与服务器
+        // DirectStreamUrl 一致。
+        final ext = best.container
+            .split(',')
+            .map((c) => c.trim())
+            .firstWhere(
+                (c) => const {'mp4', 'mov', 'm4v', 'mkv', 'ts', 'm2ts'}
+                    .contains(c),
+                orElse: () => '');
+        var u = setQueryParam(
+            abs('/Videos/$id/stream${ext.isEmpty ? '' : '.$ext'}'),
+            'static',
+            'true');
         if (msId.isNotEmpty) u = setQueryParam(u, 'MediaSourceId', msId);
         return withKey(u);
       }
 
       final direct =
           directUrl.isNotEmpty ? withKey(directUrl) : staticDirect();
-      String ensureTranscodeParams(String u) {
-        // 服务器 TranscodingUrl 偶缺 DeviceId/PlaySessionId，
-        // 缺了分片请求会被判 400；已有参数一律不改动。
-        final q = Uri.tryParse(u)?.queryParameters ?? const {};
-        var out = u;
-        if ((q['DeviceId'] ?? '').isEmpty) {
-          out = setQueryParam(out, 'DeviceId', 'sorce-player');
+      // 候选2 用服务器 TranscodingUrl 原样（只补全域名、
+      // 刷新已有 token 拼写的值）：旧版往里加 ApiKey 双拼写、
+      // Tag=ETag、DeviceId 等改写，参数与服务器会话记录
+      // 对不上时 master.m3u8 直接 HTTP 400，候选2/3 同源
+      // 改写同死。原样地址是服务器自己生成的，校验必过。
+      String pristineTranscode(String u) {
+        var out = abs(u);
+        final q = Uri.tryParse(out)?.queryParameters ?? const {};
+        bool hasKey(String k) => q.keys
+            .any((e) => e.toLowerCase() == k.toLowerCase());
+        if (hasKey('api_key')) {
+          out = setQueryParam(out, 'api_key', cfg.token);
         }
-        if ((q['PlaySessionId'] ?? '').isEmpty) {
-          out = setQueryParam(out, 'PlaySessionId',
-              playSessionId.isNotEmpty ? playSessionId : freshSession());
+        if (hasKey('ApiKey')) {
+          out = setQueryParam(out, 'ApiKey', cfg.token);
         }
-        if ((q['MediaSourceId'] ?? '').isEmpty && msId.isNotEmpty) {
-          out = setQueryParam(out, 'MediaSourceId', msId);
+        if (!hasKey('api_key') && !hasKey('ApiKey')) {
+          out = withKey(out);
         }
         return out;
       }
 
       final transcode = transcodingUrl.isNotEmpty
-          ? ensureTranscodeParams(withKey(transcodingUrl))
+          ? pristineTranscode(transcodingUrl)
           : transcodeUrl(msId, playSessionId);
-      final low = lowTranscode(transcode);
+      // 候选3 不再改写候选2（改码率/换会话仍可能与服务器
+      // 记录冲突同回 400），改自拼标准 master.m3u8：新会话、
+      // h264/aac/ts 低码率，与候选2 是两条独立链路。
+      var low = transcodeUrl(msId, freshSession());
+      low = setQueryParam(low, 'VideoBitrate', '8000000');
+      low = setQueryParam(low, 'AudioBitrate', '128000');
+      low = setQueryParam(low, 'MaxWidth', '1920');
       final List<({String url, String kind})> ordered;
       if (best.cls == 0) {
         ordered = [
@@ -1849,9 +1881,22 @@ class EmbySpider implements Spider {
   /// 失败返回空列表，界面显示未知，不抛错挡详情页。
   Future<List<EmbyMediaInfo>> mediaInfo(String id) async {
     try {
-      // 与播放共用 PlaybackInfo 缓存：详情先拉，点播秒开
-      final info = await _playbackInfo(id);
-      final sources = info['MediaSources'] as List?;
+      // 媒体信息走 Items 详情的 MediaSources，不再调
+      // PlaybackInfo：详情页先开一个播放会话、点播再开一个，
+      // 限 1 路并发的公益服第二个会话转码会被拒/排队，
+      // 表面就是一直连接/播放失败。Items 没给 MediaSources
+      // 才退回 PlaybackInfo。
+      List? sources;
+      try {
+        final cfg = await _config();
+        final item = await _get('/Users/${cfg.userId}/Items/$id',
+            query: {'Fields': 'MediaSources,Path,Container'});
+        if (item is Map) sources = item['MediaSources'] as List?;
+      } catch (_) {}
+      if (sources == null || sources.isEmpty) {
+        final info = await _playbackInfo(id);
+        sources = info['MediaSources'] as List?;
+      }
       if (sources == null) return const [];
       int asInt(Object? v) => (v as num?)?.toInt() ?? 0;
       double asDouble(Object? v) => (v as num?)?.toDouble() ?? 0;

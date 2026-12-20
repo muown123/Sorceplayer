@@ -24,7 +24,8 @@ import 'spider.dart';
 ///   短剧请走已有的 iDuanju/HG 红果插件源。
 ///
 /// 配置键 = Site.api（bilibili:// / douyin:// / hongguo://），
-/// 站点页右上角「源配置」粘贴 Cookie，只存本机。
+/// 站点页「登录」进登录页（扫码/验证码/密码/网页，见
+/// platform_login.dart），也可手动粘贴 Cookie，只存本机。
 
 const _desktopUa =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
@@ -134,8 +135,18 @@ class BilibiliSpider implements Spider {
     var pic = '${v['pic'] ?? ''}';
     if (pic.startsWith('http://')) pic = 'https://${pic.substring(7)}';
     if (pic.startsWith('//')) pic = 'https:$pic';
-    if (pic.isNotEmpty && !pic.contains('@')) {
-      pic = '$pic@672w_378h_1c.jpg';
+    // 封面清晰度同步原站：旧版要 672x378，竖卡裁切后
+    // 有效宽只剩约 252px，明显模糊。改要 1280x720 webp
+    // （实测同图 92KB，原图 jpg 293KB），裁切后约 480px，
+    // 够三列竖卡 3 倍屏；已带 @尺寸 的把尺寸抬到同档。
+    if (pic.isNotEmpty) {
+      if (pic.contains('@')) {
+        pic = pic.replaceAll(
+            RegExp(r'@\d+w_\d+h(_\d+[a-z])?(\.[A-Za-z0-9]+)?$'),
+            '@1280w_720h_1c.webp');
+      } else {
+        pic = '$pic@1280w_720h_1c.webp';
+      }
     }
     final owner = _asMap(v['owner']);
     final stat = _asMap(v['stat']);
@@ -290,9 +301,8 @@ class DouyinSpider implements Spider {
 
   static const configKey = 'douyin://';
   static const _loginHint =
-      '抖音搜索/播放需登录：点右上角「源配置」，粘贴浏览器里 '
-      'douyin.com 登录后的整串 Cookie 再试（只存本机）。'
-      '热搜榜免登录可浏览。';
+      '抖音搜索/播放需登录：点右上角「登录」，扫码或网页登录'
+      '（也可手动粘贴 Cookie，只存本机）。热搜榜免登录可浏览。';
 
   Future<Map<String, String>> _headers() async {
     final cfg = await SourceConfigs.load(configKey);
@@ -356,16 +366,38 @@ class DouyinSpider implements Spider {
     return bare?[0];
   }
 
+  /// 抖音封面取高清档：origin_cover 是原图档，cover 常是
+  /// 缩略档；三档里按声明宽高取像素最大的一档（同档多
+  /// host 取第一个），同步原站清晰度，不拿小图放大。
+  String _bestCover(Map<String, dynamic> video) {
+    var best = '';
+    var bestArea = -1;
+    for (final key in ['origin_cover', 'cover', 'dynamic_cover']) {
+      final c = _asMap(video[key]);
+      final urls = _asList(c['url_list']);
+      if (urls.isEmpty) continue;
+      final w = (c['width'] as num?)?.toInt() ?? 0;
+      final h = (c['height'] as num?)?.toInt() ?? 0;
+      // 无尺寸声明时 origin_cover 优先（排在前面且面积同为
+      // 0 时不被后面的 cover 顶掉）。
+      final area = w * h;
+      if (best.isEmpty || area > bestArea) {
+        best = '${urls.first}';
+        bestArea = area;
+      }
+    }
+    return best;
+  }
+
   Vod _awemeToVod(Map<String, dynamic> a) {
     final video = _asMap(a['video']);
-    final cover = _asList(_asMap(video['cover'])['url_list']);
     final author = _asMap(a['author']);
     return Vod(
       id: '${a['aweme_id'] ?? ''}',
       name: '${a['desc'] ?? ''}'.trim().isEmpty
           ? '抖音视频'
           : '${a['desc']}',
-      pic: cover.isEmpty ? '' : '${cover.first}',
+      pic: _bestCover(video),
       picHeaders: const {'Referer': 'https://www.douyin.com/'},
       remarks: '${author['nickname'] ?? ''}',
       actor: '${author['nickname'] ?? ''}',
@@ -443,7 +475,7 @@ class DouyinSpider implements Spider {
       return Vod(
         id: awemeId,
         name: '抖音视频 $awemeId',
-        remarks: '需登录 Cookie',
+        remarks: '需登录',
         content: _loginHint,
       );
     }
@@ -501,10 +533,11 @@ class HongguoSpider implements Spider {
 
   static const configKey = 'hongguo://';
   static const _hint =
-      '红果短剧的搜索/详情/播放要红果 App 的设备签名'
-      '（x-gorgon/x-medusa）并解密播放地址，不是账号登录问题，'
-      '粘贴 Cookie 也解决不了。Sorce 内请用已有的 iDuanju/HG '
-      '红果插件源看短剧；这里保留入口，接口放开免签名时会直接可用。';
+      '红果可点右上角「登录」扫码保存登录态；但短剧的搜索/详情/'
+      '播放还要红果 App 的设备签名（x-gorgon/x-medusa）并解密'
+      '播放地址，登录本身解不了播放。Sorce 内请用已有的 '
+      'iDuanju/HG 红果插件源看短剧；这里保留入口，接口放开'
+      '免签名时会直接可用。';
 
   static const _ua =
       'com.phoenix.read/73932 (Linux; Android 13; zh_CN) '
@@ -517,6 +550,21 @@ class HongguoSpider implements Spider {
 
   @override
   Future<void> init(String? ext) async {}
+
+  /// 红果封面升档：novel-pic 缩略指令抬到 1080 宽
+  /// （tplv-shrink:1080:0），.heic Flutter 解不了换
+  /// .image 由 CDN 转码；其余原样（带签名不乱改）。
+  static String _hdCover(String raw) {
+    var pic = raw.trim();
+    if (pic.startsWith('//')) pic = 'https:$pic';
+    final m = RegExp(r'novel-pic/([A-Za-z0-9_-]+)').firstMatch(pic);
+    if (m != null) {
+      return 'https://p3-novel.byteimg.com/novel-pic/${m[1]}'
+          '~tplv-shrink:1080:0.image';
+    }
+    if (pic.contains('.heic')) pic = pic.replaceAll('.heic', '.image');
+    return pic;
+  }
 
   /// 递归收集响应里带 series_id 的短剧卡片（无签名接口若
   /// 返回短剧数据即可直接展示；目前实测只回小说发现页）。
@@ -533,7 +581,8 @@ class HongguoSpider implements Spider {
             out.add(Vod(
               id: sid,
               name: title,
-              pic: '${m['series_cover'] ?? m['cover'] ?? ''}',
+              pic: _hdCover(
+                  '${m['series_cover'] ?? m['series_cover_url'] ?? m['cover'] ?? m['cover_url'] ?? m['thumb_url'] ?? ''}'),
               remarks: '${m['episode_cnt'] ?? ''}'.isEmpty
                   ? ''
                   : '共${m['episode_cnt']}集',
@@ -557,8 +606,10 @@ class HongguoSpider implements Spider {
 
   Future<List<Vod>> _tryUnsigned(String url) async {
     try {
+      final cfg = await SourceConfigs.load(configKey);
       final resp = await http.get(Uri.parse(url), headers: {
         'User-Agent': _ua,
+        if (cfg.cookie.trim().isNotEmpty) 'Cookie': cfg.cookie.trim(),
       }).timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) return [];
       return _collectSeries(

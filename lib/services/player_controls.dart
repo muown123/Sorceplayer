@@ -79,6 +79,29 @@ class PlayerControls {
   String osdTextSize; // small/standard/large
   bool osdOnlyLandscape;
 
+  // ---- 播放设置面板（仿参考播放器，全部真接线）----
+  String videoFit; // contain 适应/cover 填满/stretch 拉伸
+  String videoAspectMode; // original/16:9/4:3
+  bool smartFrame; // MPV interpolation 补帧（其他内核不生效）
+  bool showVideoInfo; // 精简信息+徽标总显隐
+  double subtitleScale;
+  double subtitleOpacity;
+  String subtitlePosition; // bottom/lower/top
+  bool subtitleTranslate; // 在线翻译（免语言包，批量预取缓存）
+  String subtitleTargetLang;
+  bool subtitleBilingual;
+
+  // ---- 媒体徽标（控制栏右下：1080 FullHD/AVC/AAC/2.0…）----
+  bool badgeEnabled; // 总开关
+  bool badgeResolution;
+  bool badgeVideoCodec;
+  bool badgeAudioCodec;
+  bool badgeChannels;
+  bool badgeHdr; // 杜比视界/HDR10/HLG
+  bool badgeFps;
+  bool badgeBitrate;
+  bool badgeSampleRate;
+
   /// 自定义播放器按钮：顺序即显示顺序，hidden 里的不显示。
   /// 可选键：next/seekBack/seekForward/screenshot/cast/pip/fullscreen/episodes/skipMark
   List<String> buttonOrder;
@@ -145,6 +168,25 @@ class PlayerControls {
     this.osdTextBackground = true,
     this.osdTextSize = 'standard',
     this.osdOnlyLandscape = false,
+    this.videoFit = 'contain',
+    this.videoAspectMode = 'original',
+    this.smartFrame = false,
+    this.showVideoInfo = true,
+    this.subtitleScale = 1.0,
+    this.subtitleOpacity = 1.0,
+    this.subtitlePosition = 'bottom',
+    this.subtitleTranslate = false,
+    this.subtitleTargetLang = 'zh-CN',
+    this.subtitleBilingual = true,
+    this.badgeEnabled = true,
+    this.badgeResolution = true,
+    this.badgeVideoCodec = true,
+    this.badgeAudioCodec = true,
+    this.badgeChannels = true,
+    this.badgeHdr = true,
+    this.badgeFps = false,
+    this.badgeBitrate = false,
+    this.badgeSampleRate = false,
     List<String>? buttonOrder,
     List<String>? hiddenButtons,
   })  : buttonOrder = buttonOrder ?? List.of(defaultButtonOrder),
@@ -254,6 +296,25 @@ class PlayerControls {
         'osdTextBackground': osdTextBackground,
         'osdTextSize': osdTextSize,
         'osdOnlyLandscape': osdOnlyLandscape,
+        'videoFit': videoFit,
+        'videoAspectMode': videoAspectMode,
+        'smartFrame': smartFrame,
+        'showVideoInfo': showVideoInfo,
+        'subtitleScale': subtitleScale,
+        'subtitleOpacity': subtitleOpacity,
+        'subtitlePosition': subtitlePosition,
+        'subtitleTranslate': subtitleTranslate,
+        'subtitleTargetLang': subtitleTargetLang,
+        'subtitleBilingual': subtitleBilingual,
+        'badgeEnabled': badgeEnabled,
+        'badgeResolution': badgeResolution,
+        'badgeVideoCodec': badgeVideoCodec,
+        'badgeAudioCodec': badgeAudioCodec,
+        'badgeChannels': badgeChannels,
+        'badgeHdr': badgeHdr,
+        'badgeFps': badgeFps,
+        'badgeBitrate': badgeBitrate,
+        'badgeSampleRate': badgeSampleRate,
         'buttonOrder': buttonOrder,
         'hiddenButtons': hiddenButtons,
       };
@@ -367,6 +428,32 @@ class PlayerControls {
     c.osdTextSize = pick('osdTextSize', c.osdTextSize,
         const ['small', 'standard', 'large']);
     c.osdOnlyLandscape = b('osdOnlyLandscape', c.osdOnlyLandscape);
+    c.videoFit = pick('videoFit', c.videoFit,
+        const ['contain', 'cover', 'stretch']);
+    c.videoAspectMode = pick('videoAspectMode', c.videoAspectMode,
+        const ['original', '16:9', '4:3']);
+    c.smartFrame = b('smartFrame', c.smartFrame);
+    c.showVideoInfo = b('showVideoInfo', c.showVideoInfo);
+    c.subtitleScale =
+        ((j['subtitleScale'] as num?)?.toDouble() ?? 1.0).clamp(0.6, 2.0);
+    c.subtitleOpacity =
+        ((j['subtitleOpacity'] as num?)?.toDouble() ?? 1.0).clamp(0.3, 1.0);
+    c.subtitlePosition = pick('subtitlePosition', c.subtitlePosition,
+        const ['bottom', 'lower', 'top']);
+    c.subtitleTranslate = b('subtitleTranslate', c.subtitleTranslate);
+    c.subtitleTargetLang =
+        pick('subtitleTargetLang', c.subtitleTargetLang,
+            const ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']);
+    c.subtitleBilingual = b('subtitleBilingual', c.subtitleBilingual);
+    c.badgeEnabled = b('badgeEnabled', c.badgeEnabled);
+    c.badgeResolution = b('badgeResolution', c.badgeResolution);
+    c.badgeVideoCodec = b('badgeVideoCodec', c.badgeVideoCodec);
+    c.badgeAudioCodec = b('badgeAudioCodec', c.badgeAudioCodec);
+    c.badgeChannels = b('badgeChannels', c.badgeChannels);
+    c.badgeHdr = b('badgeHdr', c.badgeHdr);
+    c.badgeFps = b('badgeFps', c.badgeFps);
+    c.badgeBitrate = b('badgeBitrate', c.badgeBitrate);
+    c.badgeSampleRate = b('badgeSampleRate', c.badgeSampleRate);
     final order = (j['buttonOrder'] as List?)?.map((e) => '$e').toList();
     if (order != null && order.isNotEmpty) {
       // 新版本新增的按钮补到末尾，老顺序保留

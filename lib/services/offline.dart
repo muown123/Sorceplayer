@@ -26,6 +26,9 @@ class OfflineEntry {
   // 漫画图片像素尺寸（单图=该图，章节=最小一张；0=未知，旧数据）。
   final int imageWidth;
   final int imageHeight;
+  // 漫画单张离线合并条目：已离线的原章节张号（1 起，升序）。
+  // 空 = 整章（或非漫画）；非空 = 只离线了这几张，同章自动合并成一条。
+  final List<int> pages;
 
   const OfflineEntry({
     required this.id,
@@ -39,7 +42,50 @@ class OfflineEntry {
     required this.sizeBytes,
     this.imageWidth = 0,
     this.imageHeight = 0,
+    this.pages = const [],
   });
+
+  /// 张号压缩展示：第3、5-7、10张；无张号返回空串。
+  static String pagesLabelFor(List<int> pages) {
+    if (pages.isEmpty) return '';
+    final sorted = [...pages]..sort();
+    final parts = <String>[];
+    var start = sorted.first;
+    var prev = sorted.first;
+    void flush() =>
+        parts.add(start == prev ? '$start' : '$start-$prev');
+    for (final n in sorted.skip(1)) {
+      if (n == prev + 1) {
+        prev = n;
+      } else {
+        flush();
+        start = prev = n;
+      }
+    }
+    flush();
+    return '第${parts.join('、')}张';
+  }
+
+  String get pagesLabel => pagesLabelFor(pages);
+
+  /// 列表展示名：整章只章节名，单张合并条目带张号。
+  String get displayEpisode =>
+      pages.isEmpty ? episode : '$episode · $pagesLabel';
+
+  OfflineEntry copyWith({int? imageWidth, int? imageHeight}) => OfflineEntry(
+        id: id,
+        title: title,
+        kind: kind,
+        cover: cover,
+        episode: episode,
+        sourceName: sourceName,
+        localPath: localPath,
+        createdAtMs: createdAtMs,
+        sizeBytes: sizeBytes,
+        imageWidth: imageWidth ?? this.imageWidth,
+        imageHeight: imageHeight ?? this.imageHeight,
+        pages: pages,
+      );
 
   String get kindLabel => switch (kind) {
         'video' => '视频',
@@ -61,6 +107,7 @@ class OfflineEntry {
         'sizeBytes': sizeBytes,
         'imageWidth': imageWidth,
         'imageHeight': imageHeight,
+        'pages': pages,
       };
 
   factory OfflineEntry.fromJson(Map<String, dynamic> j) => OfflineEntry(
@@ -75,6 +122,11 @@ class OfflineEntry {
         sizeBytes: (j['sizeBytes'] as num?)?.toInt() ?? 0,
         imageWidth: (j['imageWidth'] as num?)?.toInt() ?? 0,
         imageHeight: (j['imageHeight'] as num?)?.toInt() ?? 0,
+        pages: ((j['pages'] as List?) ?? [])
+            .map((e) => (e as num).toInt())
+            .where((e) => e > 0)
+            .toList()
+          ..sort(),
       );
 }
 
@@ -105,7 +157,7 @@ class Offline {
   static String makeId(String kind, String title, String episode, String salt) =>
       md5.convert(utf8.encode('$kind|$title|$episode|$salt')).toString();
 
-  static Future<List<OfflineEntry>> load() async {
+  static Future<List<OfflineEntry>> _loadRaw() async {
     final list = (await Store.loadJsonList(_key))
         .map(OfflineEntry.fromJson)
         .toList();
@@ -113,11 +165,154 @@ class Offline {
     return list;
   }
 
+  /// 读取离线列表，并把旧版「章节 · 第N张」单张条目
+  /// 自动合并成同章一条（保留原张号）；整章已下载的单张直接吸收。
+  static Future<List<OfflineEntry>> load() async {
+    final list = await _mergeLegacyComicImages(await _loadRaw());
+    list.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+    return list;
+  }
+
+  static ({String chapter, int page})? _legacySingle(OfflineEntry e) {
+    if (e.kind != 'comic' || e.pages.isNotEmpty) return null;
+    final m = RegExp(r'^(.*) · 第(\d+)张$').firstMatch(e.episode);
+    if (m == null) return null;
+    final page = int.tryParse(m.group(2)!) ?? 0;
+    if (page < 1) return null;
+    return (chapter: m.group(1)!, page: page);
+  }
+
+  static Future<List<OfflineEntry>> _mergeLegacyComicImages(
+      List<OfflineEntry> list) async {
+    final groups =
+        <String, List<({OfflineEntry entry, String chapter, int page, File file})>>{};
+    for (final e in list) {
+      final single = _legacySingle(e);
+      if (single == null) continue;
+      final images = await comicImages(e);
+      // 旧单张条目目录里只有 1 张图；多图的是真章节名带「第N张」，不动。
+      if (images.length != 1) continue;
+      groups
+          .putIfAbsent('${e.title}|${single.chapter}|${e.sourceName}',
+              () => [])
+          .add((entry: e, chapter: single.chapter, page: single.page, file: images.first));
+    }
+    // 整章与同章单张合并条目并存（旧版本/中断残留）：整章吸收单张条目。
+    final wholeKeys = {
+      for (final e in list)
+        if (e.kind == 'comic' && e.pages.isEmpty)
+          '${e.title}|${e.episode}|${e.sourceName}'
+    };
+    final absorbed = [
+      for (final e in list)
+        if (e.kind == 'comic' &&
+            e.pages.isNotEmpty &&
+            wholeKeys.contains('${e.title}|${e.episode}|${e.sourceName}'))
+          e
+    ];
+    if (absorbed.isNotEmpty) {
+      for (final e in absorbed) {
+        final d = Directory(e.localPath);
+        if (await d.exists()) await d.delete(recursive: true);
+      }
+      list = [
+        for (final e in list)
+          if (!absorbed.contains(e)) e
+      ];
+      await Store.saveJsonList(_key, list.map((e) => e.toJson()).toList());
+    }
+    if (groups.isEmpty) return list;
+
+    final removeIds = <String>{};
+    final replacements = <String, OfflineEntry>{};
+    for (final group in groups.values) {
+      final first = group.first.entry;
+      final chapter = group.first.chapter;
+      try {
+        // 整章已离线：单张已被整章包含，吸收删除，不再重复占一条。
+        final wholeId = comicId(first.title, chapter, first.sourceName);
+        if (list.any((e) => e.id == wholeId)) {
+          for (final g in group) {
+            removeIds.add(g.entry.id);
+            final d = Directory(g.entry.localPath);
+            if (await d.exists()) await d.delete(recursive: true);
+          }
+          continue;
+        }
+        final pagesId = comicPagesId(first.title, chapter, first.sourceName);
+        OfflineEntry? existing;
+        for (final e in list) {
+          if (e.id == pagesId) existing = e;
+        }
+        final dir = await _entryDir(pagesId, reuse: true);
+        final pages = <int>{...?existing?.pages};
+        var cover = existing?.cover ?? '';
+        if (cover.isNotEmpty && !await File(cover).exists()) cover = '';
+        var created = existing?.createdAtMs ?? 0;
+        var minW = existing?.imageWidth ?? 0;
+        var minH = existing?.imageHeight ?? 0;
+        group.sort((a, b) => a.page.compareTo(b.page));
+        // 先全部拷贝成功，再删旧条目目录，失败可下次重试合并。
+        for (final g in group) {
+          created =
+              created > g.entry.createdAtMs ? created : g.entry.createdAtMs;
+          if (g.entry.imageWidth > 0 &&
+              (minW == 0 ||
+                  g.entry.imageWidth * g.entry.imageHeight < minW * minH)) {
+            minW = g.entry.imageWidth;
+            minH = g.entry.imageHeight;
+          }
+          if (cover.isEmpty &&
+              g.entry.cover.isNotEmpty &&
+              await File(g.entry.cover).exists()) {
+            cover = '${dir.path}/cover.jpg';
+            await File(g.entry.cover).copy(cover);
+          }
+          if (pages.contains(g.page)) continue; // 同张重复，保留已有
+          final stem = 'img${(g.page - 1).toString().padLeft(4, '0')}';
+          final ext = _extOf(g.file.path, 'jpg');
+          await g.file.copy('${dir.path}/$stem.$ext');
+          pages.add(g.page);
+        }
+        for (final g in group) {
+          removeIds.add(g.entry.id);
+          final d = Directory(g.entry.localPath);
+          if (await d.exists()) await d.delete(recursive: true);
+        }
+        replacements[pagesId] = OfflineEntry(
+          id: pagesId,
+          title: first.title,
+          kind: 'comic',
+          cover: cover,
+          episode: chapter,
+          sourceName: first.sourceName,
+          localPath: dir.path,
+          createdAtMs: created,
+          sizeBytes: await _dirSize(dir),
+          imageWidth: minW,
+          imageHeight: minH,
+          pages: pages.toList()..sort(),
+        );
+      } catch (_) {
+        // 合并失败保留旧单张条目，下次读取再试，不挡离线页打开。
+        continue;
+      }
+    }
+    if (removeIds.isEmpty && replacements.isEmpty) return list;
+    final merged = [
+      for (final e in list)
+        if (!removeIds.contains(e.id) && !replacements.containsKey(e.id)) e,
+      ...replacements.values,
+    ];
+    await Store.saveJsonList(_key, merged.map((e) => e.toJson()).toList());
+    return merged;
+  }
+
   static Future<bool> exists(String id) async =>
       (await load()).any((e) => e.id == id);
 
   static Future<void> _add(OfflineEntry entry) async {
-    final list = await load()
+    final list = await _loadRaw()
       ..removeWhere((e) => e.id == entry.id)
       ..insert(0, entry);
     await Store.saveJsonList(_key, list.map((e) => e.toJson()).toList());
@@ -127,7 +322,7 @@ class Offline {
     final dir = Directory(
         '${(await _root()).path}/${entry.id}');
     if (await dir.exists()) await dir.delete(recursive: true);
-    final list = await load()
+    final list = await _loadRaw()
       ..removeWhere((e) => e.id == entry.id);
     await Store.saveJsonList(_key, list.map((e) => e.toJson()).toList());
   }
@@ -150,13 +345,21 @@ class Offline {
   static String comicId(String title, String episode, String sourceName) =>
       makeId('comic', title, episode, sourceName);
 
+  /// 同章单张合并条目 id（与整章 id 区分，免得误标整章已下载）。
+  static String comicPagesId(
+          String title, String episode, String sourceName) =>
+      makeId('comic', title, episode, '$sourceName|pages');
+
   /// 某部漫画已下载章节的 entry id 集合（章节标记/跳过重复下载）。
   static Future<Set<String>> downloadedComicIds(
       String title, String sourceName) async {
     final list = await load();
     return {
       for (final e in list)
-        if (e.kind == 'comic' && e.title == title && e.sourceName == sourceName)
+        if (e.kind == 'comic' &&
+            e.pages.isEmpty &&
+            e.title == title &&
+            e.sourceName == sourceName)
           e.id
     };
   }
@@ -258,7 +461,7 @@ class Offline {
     try {
       final cover = await _saveCover(dir, coverUrl, headers);
       final String localPath;
-      if (HlsProxy.isHls(url)) {
+      if (await HlsProxy.probeIsHls(url, headers)) {
         localPath = await _downloadHls(url, headers, dir, onProgress);
       } else {
         final ext = _extOf(url, kind == 'music' ? 'mp3' : 'mp4');
@@ -490,11 +693,19 @@ class Offline {
       imageHeight: minH,
     );
     await _add(entry);
+    // 整章下完后，同章单张合并条目已被整章包含，自动吸收删除。
+    final pagesId = comicPagesId(title, episode, sourceName);
+    for (final e in await _loadRaw()) {
+      if (e.id == pagesId) await delete(e);
+    }
     return entry;
   }
 
-  /// 单张漫画图片下载到离线（长按单图）：存成 1 图的漫画条目，
-  /// episode 带页码，不会误标整章已下载。本地 file:// 直接拷贝。
+  /// 单张漫画图片下载到离线（长按单图）：同章单张自动合并成一条，
+  /// 按原张号存 img<张号-1>，条目 pages 记录已离线哪几张；
+  /// 不会误标整章已下载。本地 file:// 直接拷贝。
+  /// 返回条目的 imageWidth/Height 为本次这张的尺寸（供提示），
+  /// 落盘条目存的是已合并图片中的最小尺寸。
   static Future<OfflineEntry> downloadComicImage({
     required String title,
     required String episode,
@@ -503,44 +714,74 @@ class Offline {
     String sourceName = '',
     required ({String url, Map<String, String> headers}) image,
   }) async {
-    final label = '$episode · 第${pageIndex + 1}张';
-    if (!image.url.startsWith('file://')) {
-      return downloadComicChapter(
-        title: title,
-        episode: label,
-        coverUrl: coverUrl,
-        sourceName: sourceName,
-        images: [image],
-      );
+    final page = pageIndex + 1;
+    // 先迁移旧版单张条目，再判重/合并。
+    final list = await load();
+    if (list.any((e) => e.id == comicId(title, episode, sourceName))) {
+      throw Exception('本章已整章离线，第$page张已在离线缓存中');
     }
-    final id = comicId(title, label, sourceName);
-    if (await exists(id)) throw Exception('已在离线缓存中，不重复下载');
-    final src = File(Uri.parse(image.url).toFilePath());
-    if (!await src.exists()) throw Exception('本地图片不存在');
+    final id = comicPagesId(title, episode, sourceName);
+    OfflineEntry? existing;
+    for (final e in list) {
+      if (e.id == id) existing = e;
+    }
+    if (existing != null && existing.pages.contains(page)) {
+      throw Exception(
+          '第$page张已在离线缓存中（本章已离线${existing.pagesLabel}）');
+    }
     final dir = await _entryDir(id, reuse: true);
-    final ext = _extOf(src.path, 'jpg');
-    await src.copy('${dir.path}/img0000.$ext');
-    var dims = (width: 0, height: 0);
-    try {
-      final raf = await src.open();
-      dims = HdImage.dimensions(await raf.read(65536));
-      await raf.close();
-    } catch (_) {}
+    final stem = 'img${pageIndex.toString().padLeft(4, '0')}';
+    final int width;
+    final int height;
+    if (image.url.startsWith('file://')) {
+      final src = File(Uri.parse(image.url).toFilePath());
+      if (!await src.exists()) throw Exception('本地图片不存在');
+      final dest = File('${dir.path}/$stem.${_extOf(src.path, 'jpg')}');
+      if (src.path != dest.path) await src.copy(dest.path);
+      var dims = (width: 0, height: 0);
+      try {
+        final raf = await src.open();
+        dims = HdImage.dimensions(await raf.read(65536));
+        await raf.close();
+      } catch (_) {}
+      width = dims.width;
+      height = dims.height;
+    } else {
+      // 高清原图：推导去缩略图参数并与原图比大小取最大，不压缩。
+      final hd = await HdImage.fetchOriginal(image.url, image.headers,
+          compareOriginal: true);
+      final ext = HdImage.extOfBytes(hd.bytes, _extOf(image.url, 'jpg'));
+      await File('${dir.path}/$stem.$ext')
+          .writeAsBytes(hd.bytes, flush: true);
+      width = hd.width;
+      height = hd.height;
+    }
+    var cover = existing?.cover ?? '';
+    if (cover.isEmpty || !await File(cover).exists()) {
+      cover = await _saveCover(dir, coverUrl, image.headers);
+    }
+    var minW = existing?.imageWidth ?? 0;
+    var minH = existing?.imageHeight ?? 0;
+    if (width > 0 && (minW == 0 || width * height < minW * minH)) {
+      minW = width;
+      minH = height;
+    }
     final entry = OfflineEntry(
       id: id,
       title: title,
       kind: 'comic',
-      cover: await _saveCover(dir, coverUrl, image.headers),
-      episode: label,
+      cover: cover,
+      episode: episode,
       sourceName: sourceName,
       localPath: dir.path,
       createdAtMs: DateTime.now().millisecondsSinceEpoch,
       sizeBytes: await _dirSize(dir),
-      imageWidth: dims.width,
-      imageHeight: dims.height,
+      imageWidth: minW,
+      imageHeight: minH,
+      pages: [...?existing?.pages, page]..sort(),
     );
     await _add(entry);
-    return entry;
+    return entry.copyWith(imageWidth: width, imageHeight: height);
   }
 
   /// 批量下载漫画章节：逐章进行（章内 4 并发），已下载跳过，
@@ -646,16 +887,26 @@ class Offline {
     }
   }
 
-  /// 漫画离线图片文件（按名排序，排除封面）。
+  /// 漫画离线图片文件（按原张号 img<张号-1> 数值排序，排除封面）。
   static Future<List<File>> comicImages(OfflineEntry entry) async {
     final dir = Directory(entry.localPath);
     if (!await dir.exists()) return [];
     final files = await dir
         .list()
-        .where((f) => f is File && !f.path.endsWith('cover.jpg'))
+        .where((f) =>
+            f is File && f.uri.pathSegments.last.startsWith('img'))
         .cast<File>()
         .toList();
-    files.sort((a, b) => a.path.compareTo(b.path));
+    int numOf(File f) =>
+        int.tryParse(RegExp(r'img(\d+)')
+                .firstMatch(f.uri.pathSegments.last)
+                ?.group(1) ??
+            '') ??
+        0;
+    files.sort((a, b) {
+      final c = numOf(a).compareTo(numOf(b));
+      return c != 0 ? c : a.path.compareTo(b.path);
+    });
     return files;
   }
 

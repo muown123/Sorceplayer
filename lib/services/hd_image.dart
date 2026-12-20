@@ -117,6 +117,14 @@ class HdImage {
     // .jpg@672w_378h、.jpg_800x600 —— 去掉后缀才是原图。
     // 旧正则只认扩展名前的 !800x600.jpg，FoamGirl 这种漏掉，
     // 下载下来就是 320x440 小图。
+    // B站形态 .jpg@1280w_720h_1c.webp：尺寸段后还带转码
+    // 扩展名，去掉整段才是原图 .jpg（旧正则漏掉这一形态，
+    // 另一条规则只去 @尺寸 会留下 .jpg.webp 双扩展名 404，
+    // 高清升级一直失败、封面停在缩略档）。
+    path = path.replaceAllMapped(
+        RegExp(
+            r'(\.[A-Za-z0-9]{2,5})@\d+w(?:_\d+h)?(?:_\d+[a-z])?\.[A-Za-z0-9]{2,5}$'),
+        (m) => m.group(1)!);
     path = path.replaceAllMapped(
         RegExp(r'(\.[A-Za-z0-9]{2,5})(?:![^/]*|@\d+w(?:_\d+h)?(?:_\d+[a-z])?|_\d{2,4}x\d{2,4})$'),
         (m) => m.group(1)!);

@@ -3,7 +3,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 自定义底栏：五栏（首页/点播源/资源库/搜索/更多）的显示、隐藏与排序。
+/// 自定义底栏：五栏（首页/点播源/资源库/搜索/更多）的显示、隐藏、排序，
+/// 以及进入 App 时默认打开哪一栏。
 ///
 /// 规矩：
 /// - 「更多」是设置入口，锁定显示、不可隐藏，免得藏掉后进不了设置改回来。
@@ -17,7 +18,11 @@ class BottomBarConfig {
   /// 被隐藏的 id 集合（不含 more，more 永远显示）。
   final Set<String> hidden;
 
-  const BottomBarConfig({required this.order, required this.hidden});
+  /// 进入 App 时默认打开的栏 id（必须是显示中的栏，见 fromJson 容错）。
+  final String defaultTab;
+
+  const BottomBarConfig(
+      {required this.order, required this.hidden, this.defaultTab = 'home'});
 
   static const defaultOrder = ['home', 'sources', 'library', 'search', 'more'];
   static const lockedId = 'more';
@@ -44,15 +49,18 @@ class BottomBarConfig {
   bool canHide(String id) =>
       id != lockedId && visible.length > minVisible;
 
-  BottomBarConfig copyWith({List<String>? order, Set<String>? hidden}) =>
+  BottomBarConfig copyWith(
+          {List<String>? order, Set<String>? hidden, String? defaultTab}) =>
       BottomBarConfig(
         order: order ?? this.order,
         hidden: hidden ?? this.hidden,
+        defaultTab: defaultTab ?? this.defaultTab,
       );
 
   Map<String, dynamic> toJson() => {
         'order': order,
         'hidden': hidden.toList(),
+        'defaultTab': defaultTab,
       };
 
   /// 解析存档：容错——未知 id 丢弃、缺失 id 按默认顺序补到末尾、
@@ -85,7 +93,14 @@ class BottomBarConfig {
       if (visibleCount >= minVisible) break;
       if (hidden.remove(id)) visibleCount++;
     }
-    return BottomBarConfig(order: order, hidden: hidden);
+    // 默认启动页：存档缺失/未知/已被隐藏时，落到第一个显示的栏，
+    // 不让 App 开在一个底栏里没有入口的页面。
+    var defaultTab = '${raw['defaultTab'] ?? ''}';
+    if (!defaultOrder.contains(defaultTab) || hidden.contains(defaultTab)) {
+      defaultTab = order.firstWhere((id) => !hidden.contains(id));
+    }
+    return BottomBarConfig(
+        order: order, hidden: hidden, defaultTab: defaultTab);
   }
 }
 

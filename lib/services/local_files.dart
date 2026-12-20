@@ -197,8 +197,8 @@ class LocalFiles {
   }
 
   /// 文件缺失提示：只说缺失这一真实原因。文件名带 enc
-  /// 不构成加密证据，不附带猜测；仅 `.webox.enc` 扩展名
-  /// 本身是 WeBox 加密格式声明，附带说明找回也解不了。
+  /// 不构成加密证据，不附带猜测；仅 `.webox.enc` / `.sjs`
+  /// 扩展名本身是加密格式声明，附带说明找回也解不了。
   static String missingMessage(String ref) {
     final base = '本地源文件「${fileNameOf(ref)}」已不存在'
         '（重装/换签后 App 文件可能已丢失），请重新导入该文件';

@@ -42,9 +42,9 @@ class JarHint {
           '填服务器地址添加，效果相同';
     }
     if (has(['115', 'quark', 'uc', 'baidu', 'tianyi', 'guangya',
-        'aliyun', 'xunlei', '123pan', 'pansou', 'pan'])) {
+        'aliyun', 'xunlei', '123pan', 'pikpak', 'pansou', 'pan'])) {
       return '这是网盘类源：到「点播源 → 网盘」登录对应网盘'
-          '（光鸭/115/夸克/UC/百度/天翼）直接浏览播放';
+          '（光鸭/115/夸克/UC/百度/天翼/PikPak/阿里/123）直接浏览播放';
     }
     if (has(['local', 'file'])) {
       return '这是本地文件源：到「点播源 → 本地文件」添加'

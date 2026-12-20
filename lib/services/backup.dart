@@ -79,6 +79,7 @@ class BackupService {
       'setting_skip_intro_sec',
       'setting_skip_outro_sec',
       'setting_pip_enabled',
+      'setting_player_kernel',
       'setting_bottom_bar_v1',
       'search_scope_custom',
       'search_scope_sites',
@@ -102,6 +103,8 @@ class BackupService {
       key == 'danmaku_apis_v1' ||
       key == 'plugin_verify_cookies' ||
       key == 'danmaku_search_records' ||
+      key.startsWith('danmaku_keyword_') ||
+      key.startsWith('danmaku_manual_') ||
       key.startsWith('tmdb_cache_') ||
       key.startsWith('js_bridge_storage:');
 

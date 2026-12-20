@@ -79,6 +79,11 @@ bool mergeApis; // 合并查询：启用的 API 并发查询合并；关=按顺�
 String convertMode; // 简繁转换：none/simplified/traditional
 bool fixedToScroll; // 固定弹幕（顶/底）转浮动（滚动）
 bool skipShortVideo; // 短视频（<10 分钟）不自动加载弹幕
+double delaySec; // 延迟显示（秒，正=晚出，负=提前）
+double strokeWidth; // 描边大小 0~3
+double spacing; // 间距大小（行距倍率 0.5~2）
+String fontFamily; // 弹幕字体：default/monospace/serif
+String colorMode; // 弹幕颜色：auto=原色，其余强制单色
 
 DanmakuSettings({
 this.enabled = true,
@@ -102,6 +107,11 @@ this.mergeApis = true,
 this.convertMode = 'simplified',
 this.fixedToScroll = false,
 this.skipShortVideo = false,
+this.delaySec = 0,
+this.strokeWidth = 1.5,
+this.spacing = 1.0,
+this.fontFamily = 'default',
+this.colorMode = 'auto',
 }) : apis = apis ?? [];
 
 static const _prefix = 'danmaku_';
@@ -151,6 +161,11 @@ mergeApis: prefs.getBool('${_prefix}mergeApis')?? true,
 convertMode: prefs.getString('${_prefix}convertMode')?? 'simplified',
 fixedToScroll: prefs.getBool('${_prefix}fixedToScroll')?? false,
 skipShortVideo: prefs.getBool('${_prefix}skipShortVideo')?? false,
+delaySec: prefs.getDouble('${_prefix}delaySec')?? 0,
+strokeWidth: prefs.getDouble('${_prefix}strokeWidth')?? 1.5,
+spacing: prefs.getDouble('${_prefix}spacing')?? 1.0,
+fontFamily: prefs.getString('${_prefix}fontFamily')?? 'default',
+colorMode: prefs.getString('${_prefix}colorMode')?? 'auto',
 );
 if (s.apiBase.trim().isEmpty) s.apiBase = 'https://api.dandanplay.net';
 // 多条 API 清单；没有时把旧单条（apiBase/apiKey）迁入一条，
@@ -229,6 +244,11 @@ apis.map((a) => jsonEncode(a.toJson())).toList()),
 prefs.setString('${_prefix}convertMode', convertMode),
 prefs.setBool('${_prefix}fixedToScroll', fixedToScroll),
 prefs.setBool('${_prefix}skipShortVideo', skipShortVideo),
+prefs.setDouble('${_prefix}delaySec', delaySec),
+prefs.setDouble('${_prefix}strokeWidth', strokeWidth),
+prefs.setDouble('${_prefix}spacing', spacing),
+prefs.setString('${_prefix}fontFamily', fontFamily),
+prefs.setString('${_prefix}colorMode', colorMode),
 ]);
 } catch (_) {
 // 存失败不打扰播放，下次改动再存
@@ -243,6 +263,7 @@ final prefs = await SharedPreferences.getInstance();
 for (final k in prefs.getKeys().where(
 (k) => k.startsWith(_prefix) &&
 !k.startsWith('danmaku_manual_') &&
+!k.startsWith('danmaku_keyword_') &&
 k != 'danmaku_search_records').toList()) {
 await prefs.remove(k);
 }
@@ -284,9 +305,18 @@ class DanmakuCandidate {
     this.apiId = '', this.apiName = ''});
 }
 
+/// 单条弹幕源（API）本次匹配状态，播放页弹幕面板逐条展示。
+class DanmakuApiStatus {
+  final String apiId;
+  final String apiName;
+  final String status;
+  const DanmakuApiStatus(this.apiId, this.apiName, this.status);
+}
+
 typedef _FetchResult = ({List<DanmakuItem> items, String matchedTitle,
     double confidence, List<DanmakuCandidate> candidates,
-    bool needsManual, String reason});
+    bool needsManual, String reason,
+    List<DanmakuApiStatus> apiStatuses});
 
 /// 弹弹play 兼容接口拉弹幕：搜番 → 选集 → 拉评论。
 /// 任何失败/无匹配都返回空列表，不抛错、不打扰播放。
@@ -578,8 +608,37 @@ return decoded is Map<String, dynamic>? decoded: null;
 
   static const _emptyResult = (
     items: <DanmakuItem>[], matchedTitle: '', confidence: 0.0,
-    candidates: <DanmakuCandidate>[], needsManual: false, reason: ''
+    candidates: <DanmakuCandidate>[], needsManual: false, reason: '',
+    apiStatuses: <DanmakuApiStatus>[]
   );
+
+  static DanmakuApiStatus _status(DanmakuApi api, String status) =>
+      DanmakuApiStatus(api.id, api.name, status);
+
+  /// 每部片单独配置的弹幕搜索词（播放页弹幕面板里改，记住）。
+  static String _keywordKey(String title) =>
+      'danmaku_keyword_${_norm(title)}_s${_seasonOf(title) ?? 0}';
+
+  static Future<String> loadKeyword(String title) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(_keywordKey(title)) ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<void> saveKeyword(String title, String keyword) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final kw = keyword.trim();
+      if (kw.isEmpty || kw == cleanTitle(title)) {
+        await prefs.remove(_keywordKey(title));
+      } else {
+        await prefs.setString(_keywordKey(title), kw);
+      }
+    } catch (_) {}
+  }
 
   /// 按 id 找 API（手动映射/候选回原 API 用）；找不到返回 null。
   static DanmakuApi? _apiById(DanmakuSettings settings, String id) {
@@ -615,6 +674,11 @@ return decoded is Map<String, dynamic>? decoded: null;
       candidates: [candidate],
       needsManual: false,
       reason: r.reason,
+      apiStatuses: [
+        _status(api, r.items.isEmpty
+            ? '弹幕匹配失败${r.reason.isEmpty ? '' : '：${r.reason}'}'
+            : '已匹配 ${r.items.length} 条 · ${candidate.title}'),
+      ],
     );
   }
 
@@ -634,11 +698,13 @@ return decoded is Map<String, dynamic>? decoded: null;
         keyword.replaceAll(RegExp(r'(19|20)[0-9]{2}'), '').trim(),
       }.where((v) => v.isNotEmpty).toList();
       var candidates = <DanmakuCandidate>[];
+      var searchOk = false;
       for (final kw in variants) {
         final search = await _cached(api,
             '/api/v2/search/anime?keyword=${Uri.encodeQueryComponent(kw)}');
         final animes = search?['animes'];
         if (animes is! List) continue;
+        searchOk = true;
         final list = <DanmakuCandidate>[];
         for (final a in animes) {
           if (a is! Map) continue;
@@ -669,7 +735,17 @@ return decoded is Map<String, dynamic>? decoded: null;
       }
       candidates =
           candidates.where((c) => c.score >= 0.25).take(5).toList();
-      if (candidates.isEmpty) return _emptyResult;
+      if (candidates.isEmpty) {
+        return (
+          items: const <DanmakuItem>[], matchedTitle: '',
+          confidence: 0.0, candidates: const <DanmakuCandidate>[],
+          needsManual: false,
+          reason: searchOk ? '' : '弹幕匹配失败',
+          apiStatuses: [
+            _status(api, searchOk ? '未匹配到弹幕' : '弹幕匹配失败')
+          ],
+        );
+      }
       final best = candidates.first;
       final margin = candidates.length > 1
           ? best.score - candidates[1].score
@@ -682,7 +758,8 @@ return decoded is Map<String, dynamic>? decoded: null;
         return (
           items: const <DanmakuItem>[], matchedTitle: '',
           confidence: best.score, candidates: candidates,
-          needsManual: true, reason: '匹配不确定，请手动选择'
+          needsManual: true, reason: '匹配不确定，请手动选择',
+          apiStatuses: [_status(api, '匹配不确定，请手动选择')],
         );
       }
       final r = await _fromAnime(api, best.animeId, epNum, durationSec);
@@ -690,16 +767,27 @@ return decoded is Map<String, dynamic>? decoded: null;
         return (
           items: const <DanmakuItem>[], matchedTitle: '',
           confidence: best.score, candidates: candidates,
-          needsManual: true, reason: r.reason
+          needsManual: true, reason: r.reason,
+          apiStatuses: [
+            _status(api, '弹幕匹配失败${r.reason.isEmpty ? '' : '：${r.reason}'}')
+          ],
         );
       }
       return (
         items: r.items, matchedTitle: best.title,
         confidence: best.score, candidates: candidates,
-        needsManual: false, reason: ''
+        needsManual: false, reason: '',
+        apiStatuses: [
+          _status(api, '已匹配 ${r.items.length} 条 · ${best.title}')
+        ],
       );
     } catch (_) {
-      return _emptyResult;
+      return (
+        items: const <DanmakuItem>[], matchedTitle: '',
+        confidence: 0.0, candidates: const <DanmakuCandidate>[],
+        needsManual: false, reason: '弹幕匹配失败',
+        apiStatuses: [_status(api, '弹幕匹配失败')],
+      );
     }
   }
 
@@ -711,13 +799,19 @@ return decoded is Map<String, dynamic>? decoded: null;
     required String title,
     String episode = '',
     double durationSec = 0,
+    String keywordOverride = '',
   }) async {
     try {
       final settings = await DanmakuSettings.load();
-      var keyword = cleanTitle(title);
+      // 面板里配置的搜索词优先；没配再用记住的/自动清洗标题
+      var keyword = keywordOverride.trim();
+      if (keyword.isEmpty) keyword = await loadKeyword(title);
+      final customKeyword = keyword.isNotEmpty;
+      if (keyword.isEmpty) keyword = cleanTitle(title);
       if (keyword.isEmpty) return _emptyResult;
       // 匹配携带年份：搜索词带上标题里的年份，同名片靠年份区分
-      if (settings.matchWithYear) {
+      // （用户自配搜索词时原样用，不再添年份）
+      if (!customKeyword && settings.matchWithYear) {
         final y = _yearOf(title);
         if (y != null && !keyword.contains('$y')) keyword = '$keyword $y';
       }
@@ -729,7 +823,8 @@ return decoded is Map<String, dynamic>? decoded: null;
       // 时逐条 API 试，拉到为止）
       try {
         final prefs = await SharedPreferences.getInstance();
-        final saved = prefs.getString(_manualKey(title));
+        final saved =
+            customKeyword ? null : prefs.getString(_manualKey(title));
         if (saved != null && saved.isNotEmpty) {
           final sep = saved.indexOf('|');
           final savedApiId = sep > 0 ? saved.substring(0, sep) : '';
@@ -746,7 +841,12 @@ return decoded is Map<String, dynamic>? decoded: null;
               return (
                 items: r.items, matchedTitle: keyword, confidence: 1.0,
                 candidates: const <DanmakuCandidate>[],
-                needsManual: false, reason: ''
+                needsManual: false, reason: '',
+                apiStatuses: [
+                  _status(api, '已匹配 ${r.items.length} 条（手动选择）'),
+                  for (final a in apis)
+                    if (a.id != api.id) _status(a, '未尝试'),
+                ],
               );
             }
             // 指定了来源 API 就只认它，不拿别的 API 的同 id 凑
@@ -758,20 +858,38 @@ return decoded is Map<String, dynamic>? decoded: null;
       if (!settings.mergeApis || apis.length == 1) {
         // 顺序尝试（切换模式）：第一条有弹幕就用它
         _FetchResult? fallback;
+        final statuses = <DanmakuApiStatus>[];
         for (final api in apis) {
           final r = await _fetchFromApi(api,
               title: title, keyword: keyword,
               epNum: epNum, durationSec: durationSec);
+          statuses.addAll(r.apiStatuses);
           if (r.items.isNotEmpty) {
             await recordSearch(title, episode, r.matchedTitle);
-            return r;
+            return (
+              items: r.items, matchedTitle: r.matchedTitle,
+              confidence: r.confidence, candidates: r.candidates,
+              needsManual: r.needsManual, reason: r.reason,
+              apiStatuses: [
+                ...statuses,
+                for (final a in apis.skip(statuses.length))
+                  _status(a, '未尝试（顺序模式）'),
+              ],
+            );
           }
           if (fallback == null ||
               r.candidates.length > fallback.candidates.length) {
             fallback = r;
           }
         }
-        return fallback ?? _emptyResult;
+        final fb = fallback;
+        if (fb == null) return _emptyResult;
+        return (
+          items: fb.items, matchedTitle: fb.matchedTitle,
+          confidence: fb.confidence, candidates: fb.candidates,
+          needsManual: fb.needsManual, reason: fb.reason,
+          apiStatuses: statuses,
+        );
       }
 
       // 合并查询：并发查所有启用的 API
@@ -803,6 +921,7 @@ return decoded is Map<String, dynamic>? decoded: null;
           candidates: candidates.take(8).toList(),
           needsManual: needsManual && candidates.isNotEmpty,
           reason: reasons.join('；'),
+          apiStatuses: [for (final r in results) ...r.apiStatuses],
         );
       }
       // 只合并匹配到同一部作品的 API 结果：以置信最高者为准，
@@ -835,6 +954,7 @@ return decoded is Map<String, dynamic>? decoded: null;
         candidates: candidates.take(8).toList(),
         needsManual: false,
         reason: '',
+        apiStatuses: [for (final r in results) ...r.apiStatuses],
       );
     } catch (_) {
       return _emptyResult;

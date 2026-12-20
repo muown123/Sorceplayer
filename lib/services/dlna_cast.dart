@@ -344,7 +344,13 @@ class CastRelay {
   static Future<String> urlForTv(
       String url, Map<String, String> headers) async {
     final isFile = url.startsWith('file://') || url.startsWith('/');
-    if (!isFile && headers.isEmpty) return url;
+    // HLS 即使无 headers 也走中继：直连电视时清单里的前置/
+    // 中插广告段没人删，投屏广告照播。
+    if (!isFile &&
+        headers.isEmpty &&
+        !await HlsProxy.probeIsHls(url, headers)) {
+      return url;
+    }
     await _ensure();
     final ip = await _lanIp();
     final base = 'http://$ip:${_server!.port}/cast/$_token';
@@ -356,8 +362,8 @@ class CastRelay {
       final ext = path.contains('.') ? path.split('.').last : 'mp4';
       return '$base/file.$ext?$q';
     }
-    // HLS 也走中继：清单改写后分片带 headers 拉
-    if (HlsProxy.isHls(url)) {
+    // HLS 也走中继：清单改写去广告后分片带 headers 拉
+    if (await HlsProxy.probeIsHls(url, headers)) {
       final q = Uri(queryParameters: {
         'u': url,
         if (headers.isNotEmpty)
@@ -467,8 +473,8 @@ class CastRelay {
     final u = req.uri.queryParameters['u'] ?? '';
     final headers = _headersOf(req);
     final resp = await _client
-        .get(Uri.parse(u), headers: headers)
-        .timeout(const Duration(seconds: 10));
+        .get(Uri.parse(u), headers: HlsProxy.withBrowserUa(headers))
+        .timeout(const Duration(seconds: 12));
     if (resp.statusCode != 200) {
       req.response.statusCode = 502;
       await req.response.close();
@@ -477,7 +483,7 @@ class CastRelay {
     final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
     final ip = await _lanIp();
     final base = 'http://$ip:${_server!.port}/cast/$_token';
-    String wrap(String abs) => HlsProxy.isHls(abs)
+    String wrap(String abs) => HlsProxy.mightBeHls(abs)
         ? '$base/hls.m3u8?${Uri(queryParameters: {
               'u': abs,
               if (headers.isNotEmpty)

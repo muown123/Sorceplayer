@@ -50,6 +50,19 @@ String _pathHead(String url) {
   return seg.isEmpty ? '' : seg.first;
 }
 
+/// 分片所在目录（host + 去掉文件名的路径）。CMS 资源站把
+/// 广告拼进正片清单时，广告分片通常来自另一个视频目录
+/// （同 host、路径首段甚至相同，如 /a2/<广告id>/... 对
+/// /a2/<正片id>/...），只比 host/首段会漏判，目录是
+/// 这类拼接最稳的信号。
+String _dirKey(String url) {
+  final uri = Uri.tryParse(url);
+  if (uri == null) return url;
+  final seg = uri.pathSegments;
+  final dir = seg.length <= 1 ? '' : seg.sublist(0, seg.length - 1).join('/');
+  return '${uri.host}/$dir';
+}
+
 /// 改写 playlist：去前置广告 + segment/密钥/子清单 URL 绝对化。
 /// [variantWrapper] 非空时 master 的 variant URL 经它包装（走代理递归）。
 HlsStripResult stripPreRollAds(String playlist, String baseUrl,
@@ -163,6 +176,36 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
   final mainSegs = segs.sublist(mainGroup.$1, mainGroup.$2);
   final mainHosts = mainSegs.map((x) => _hostOf(x.uri)).toSet();
   final mainHeads = mainSegs.map((x) => _pathHead(x.uri)).toSet();
+  // 主目录 = 按时长占比最大的分片目录。discontinuity 把正片
+  // 切成许多小碎组时（实测有清单 230 个组），「最长组」只是
+  // 正片一小段，拿它当主体会把前后正片误判位置；主目录
+  // 占比才是正片的真实范围，前/中/后都以它为准。
+  final dirDur = <String, double>{};
+  for (final s in segs) {
+    dirDur.update(_dirKey(s.uri), (v) => v + s.duration,
+        ifAbsent: () => s.duration);
+  }
+  var dominantDir = '';
+  var dominantDur = 0.0;
+  dirDur.forEach((k, v) {
+    if (v > dominantDur) {
+      dominantDir = k;
+      dominantDur = v;
+    }
+  });
+  final dominantShare = totalDur > 0 ? dominantDur / totalDur : 0.0;
+  var firstMainIdx = segs.length;
+  var lastMainIdx = -1;
+  for (var i = 0; i < segs.length; i++) {
+    if (_dirKey(segs[i].uri) == dominantDir) {
+      if (i < firstMainIdx) firstMainIdx = i;
+      lastMainIdx = i;
+    }
+  }
+  // 直播滑动窗口（无 ENDLIST 且窗口不长）：窗口开头的异目录
+  // 分片可能只是较早的正片，目录信号单独不够，只认强信号。
+  final isLiveLike =
+      !footer.any((l) => l.startsWith('#EXT-X-ENDLIST')) && totalDur < 600;
 
   final removedIdx = <int>{};
   var strippedSec = 0.0;
@@ -176,28 +219,54 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
       final adPathCount =
           gSegs.where((x) => AdBlock.urlPathLooksAd(x.uri)).length;
       final cueCount = gSegs.where((x) => x.cueAd).length;
+      // 重复组信号：同一广告组在前贴+中插原样再出现一次
+      // （分片文件名序列与另一非主体组完全相同，lsp_videos
+      // 实测前贴/中插同为 9 片 25.76 秒同名分片）。正片组
+      // 不会与另一组逐片同名，这是强广告信号。
+      String segName(String u) =>
+          Uri.tryParse(u)?.pathSegments.lastOrNull ?? u;
+      final gNames = gSegs.map((x) => segName(x.uri)).join('|');
+      final repeated = groups.any((o) =>
+          o != g &&
+          o != mainGroup &&
+          segs
+                  .sublist(o.$1, o.$2)
+                  .map((x) => segName(x.uri))
+                  .join('|') ==
+              gNames);
       final strong = adUrlCount * 2 >= gSegs.length ||
           cueCount * 2 >= gSegs.length ||
-          adPathCount * 2 >= gSegs.length;
+          adPathCount * 2 >= gSegs.length ||
+          repeated;
       final gHosts = gSegs.map((x) => _hostOf(x.uri)).toSet();
       final gHeads = gSegs.map((x) => _pathHead(x.uri)).toSet();
       final hostDiff = gHosts.intersection(mainHosts).isEmpty;
       final pathDiff = gHeads.intersection(mainHeads).isEmpty &&
           gHeads.every((h) => h.isNotEmpty) &&
           mainHeads.every((h) => h.isNotEmpty);
-      final isPre = g.$2 <= mainGroup.$1;
-      final isPost = g.$1 >= mainGroup.$2;
+      // 目录信号：整组不在主目录、且主目录占全片过半。
+      // CMS 广告与正片同 host 同首段、仅视频目录不同时，
+      // hostDiff/pathDiff 都漏，目录不同是唯一信号。
+      final dirDiff = dominantShare >= 0.5 &&
+          !isLiveLike &&
+          gSegs.every((x) => _dirKey(x.uri) != dominantDir);
+      final isPre = g.$2 <= firstMainIdx;
+      final isPost = g.$1 > lastMainIdx;
       final bool isAd;
       if (strong) {
         isAd = true;
       } else if (isPre) {
-        // 前贴沿用旧规则：累计 ≤90 秒 + host/路径不同
-        isAd = (hostDiff || pathDiff) && strippedSec + dur <= 90;
+        // 前贴：累计 ≤120 秒 + host/路径/目录不同
+        isAd = (hostDiff || pathDiff || dirDiff) &&
+            strippedSec + dur <= 120;
       } else if (isPost) {
-        isAd = hostDiff || pathDiff;
+        isAd = hostDiff || pathDiff || dirDiff;
       } else {
-        // 中插：仅 host 不同且 ≤60 秒才删，防正片 CDN 切换误杀
-        isAd = hostDiff && dur <= 60;
+        // 中插：host/路径首段/目录不同且 ≤90 秒才删。lsp
+        // 实测广告与正片同 host、仅日期目录不同，只认
+        // hostDiff 时中插漏删；正片被中插切开的两半目录
+        // 相同，不会误杀。
+        isAd = (hostDiff || pathDiff || dirDiff) && dur <= 90;
       }
       if (!isAd) continue;
       // 总量护栏：删掉的不超过全片 35%，保留主体完整
@@ -207,8 +276,49 @@ HlsStripResult stripPreRollAds(String playlist, String baseUrl,
         removedIdx.add(i);
       }
     }
+    // 无 discontinuity 拼接（CMS 常见：广告分片直接排在正片
+    // 前/中/后，整表一个组，上面按组判定整组跳过）：按目录
+    // 连段再判一遍。主目录占全片 ≥55% 时，不在主目录的短
+    // 连段（≤120 秒）位于正片前/后、或被主目录段夹住，
+    // 即拼接广告；分片目录轮换的清单主目录占比低，不触发。
+    if (dominantShare >= 0.55 && totalDur >= 45) {
+      var runStart = 0;
+      for (var i = 1; i <= segs.length; i++) {
+        final boundary = i == segs.length ||
+            _dirKey(segs[i].uri) != _dirKey(segs[runStart].uri) ||
+            segs[i].cueAd != segs[runStart].cueAd;
+        if (!boundary) continue;
+        final a = runStart;
+        final b = i;
+        runStart = i;
+        if (_dirKey(segs[a].uri) == dominantDir) continue;
+        if (List.generate(b - a, (j) => a + j)
+            .any(removedIdx.contains)) {
+          continue;
+        }
+        final runSegs = segs.sublist(a, b);
+        final dur = runSegs.fold(0.0, (x, s) => x + s.duration);
+        if (dur <= 0 || dur > 120) continue;
+        final strongRun =
+            runSegs.where((x) => AdBlock.isAdUrl(x.uri) || x.cueAd).length *
+                    2 >=
+                runSegs.length;
+        if (isLiveLike && !strongRun) continue;
+        final isPre = b <= firstMainIdx;
+        final isPost = a > lastMainIdx;
+        final sandwiched = a > firstMainIdx && b <= lastMainIdx;
+        if (!isPre && !isPost && !sandwiched) continue;
+        if (isPost && dur > 90 && !strongRun) continue;
+        if (sandwiched && dur > 90 && !strongRun) continue;
+        if (strippedSec + dur > totalDur * 0.35) continue;
+        strippedSec += dur;
+        for (var j = a; j < b; j++) {
+          removedIdx.add(j);
+        }
+      }
+    }
     // 无 discontinuity 分组时，单独命中广告域名的分片（占比小才删）
-    if (groups.length == 1) {
+    if (groups.length == 1 && removedIdx.isEmpty) {
       final adSegs = [
         for (var i = 0; i < segs.length; i++)
           if (AdBlock.isAdUrl(segs[i].uri) || segs[i].cueAd) i
@@ -454,12 +564,42 @@ class HlsProxy {
       final res = RegExp(r'RESOLUTION=(\d+)x(\d+)').firstMatch(line);
       final fps =
           RegExp(r'FRAME-RATE=([\d.]+)').firstMatch(line)?.group(1);
+      // 音频编码（CODECS 里的 mp4a/ac-3/ec-3…）与声道
+      // （EXT-X-MEDIA 的 CHANNELS），供播放页媒体徽标用；
+      // 清单没声明就不写，不编造。
+      final audioCodec = codecs.contains('mp4a')
+          ? 'AAC'
+          : codecs.contains('ec-3')
+              ? 'EAC3'
+              : codecs.contains('ac-3')
+                  ? 'AC3'
+                  : codecs.contains('opus')
+                      ? 'OPUS'
+                      : codecs.contains('mp3') || codecs.contains('.mp3')
+                          ? 'MP3'
+                          : '';
+      var channels = '';
+      for (final raw2 in masterText.split('\n')) {
+        final l2 = raw2.trim();
+        if (!l2.startsWith('#EXT-X-MEDIA') ||
+            !l2.contains('TYPE=AUDIO')) {
+          continue;
+        }
+        final ch =
+            RegExp(r'CHANNELS="([\d.]+)').firstMatch(l2)?.group(1);
+        if (ch != null) {
+          channels = '${ch}CH';
+          break;
+        }
+      }
       final parts = <String>[
         'HW',
         if (codec.isNotEmpty) codec,
         if (res != null) '${res.group(2)}P',
         if (fps != null) '${double.tryParse(fps)?.round() ?? fps}FPS',
         if (bw > 0) '${(bw / 1000).round()}kbps',
+        if (audioCodec.isNotEmpty) audioCodec,
+        if (channels.isNotEmpty) channels,
       ];
       if (parts.length > 1) {
         bestBw = bw;
@@ -475,6 +615,73 @@ class HlsProxy {
   static bool isHls(String url) =>
       url.toLowerCase().split('?').first.endsWith('.m3u8') ||
       url.toLowerCase().contains('.m3u8');
+
+  /// 无扩展名/未知扩展名的 http 地址也可能是 HLS（插件/py/
+  /// drpy/Rex/CatVod 等解析出的直链常不带 .m3u8），此前
+  /// 只认 .m3u8 时这类源整条绕过去广告。已知媒体扩展名
+  /// 明确不是 HLS，其余交给 probeIsHls 探内容。
+  static bool mightBeHls(String url) {
+    if (isHls(url)) return true;
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return false;
+    }
+    final last = uri.pathSegments.isEmpty ? '' : uri.pathSegments.last;
+    final dot = last.lastIndexOf('.');
+    if (dot < 0) return true;
+    final ext = last.substring(dot + 1).toLowerCase();
+    return !const {
+      'mp4', 'mov', 'm4v', 'mkv', 'avi', 'flv', 'wmv', 'rmvb',
+      'webm', 'ts', 'm2ts', 'mpd', 'mp3', 'm4a', 'aac', 'flac',
+      'wav', 'ogg', 'opus', 'jpg', 'jpeg', 'png', 'gif', 'webp',
+      'pdf', 'zip', 'rar', '7z',
+    }.contains(ext);
+  }
+
+  /// 源站没给 UA 时补浏览器 UA：CMS/CDN 常按 Dart 默认 UA
+  /// 回 403，prepare 拉不到清单就回退直连、广告原样播出，
+  /// 而播放器直连（系统 UA）却能播——表面就是去广告失效。
+  static Map<String, String> withBrowserUa(Map<String, String> headers) {
+    if (headers.keys.any((k) => k.toLowerCase() == 'user-agent')) {
+      return headers;
+    }
+    return {
+      ...headers,
+      'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+              'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+              'Version/17.0 Mobile/15E148 Safari/604.1',
+    };
+  }
+
+  /// 探无后缀地址是不是 HLS：Range 只取头部、流式读到
+  /// #EXTM3U 即断，不整文件下载。探不到按非 HLS 处理。
+  static Future<bool> probeIsHls(
+      String url, Map<String, String> headers) async {
+    if (isHls(url)) return true;
+    if (!mightBeHls(url)) return false;
+    try {
+      final request = http.Request('GET', Uri.parse(url))
+        ..headers.addAll(withBrowserUa(headers))
+        ..headers['Range'] = 'bytes=0-8191';
+      final resp =
+          await _client.send(request).timeout(const Duration(seconds: 7));
+      if (resp.statusCode != 200 && resp.statusCode != 206) {
+        await resp.stream.drain<void>().catchError((_) {});
+        return false;
+      }
+      final buf = StringBuffer();
+      await for (final chunk in resp.stream
+          .timeout(const Duration(seconds: 7))) {
+        buf.write(utf8.decode(chunk, allowMalformed: true));
+        if (buf.length > 8192) break;
+      }
+      return buf.toString().contains('#EXTM3U');
+    } catch (_) {
+      return false;
+    }
+  }
 
   static Future<void> _ensureStarted() async {
     if (_server != null) return;
@@ -656,7 +863,9 @@ class HlsProxy {
         List<(String, String)> qualities
       })> _prepareInner(String url, Map<String, String> headers) async {
     const empty = <(String, String)>[];
-    if (!isHls(url)) return (url: url, strippedSeconds: 0.0, qualities: empty);
+    if (!isHls(url) && !await probeIsHls(url, headers)) {
+      return (url: url, strippedSeconds: 0.0, qualities: empty);
+    }
     // 广告屏蔽关也不删段（strip 内按开关判断），但仍要拉
     // master 选最高画质 variant，不能把 master 交给播放器
     // ABR 从低档起播。拉取失败下方 catch 回退原地址。
@@ -669,6 +878,7 @@ class HlsProxy {
       final result = await _fetchAndStrip(url, headers);
       var stripped = result.strippedSeconds;
       var probeFailed = false;
+      var dvWrapMaster = false;
       var qualities = empty;
       String? topVariant;
       if (result.text.contains('#EXT-X-STREAM-INF')) {
@@ -685,13 +895,35 @@ class HlsProxy {
             : qualities.isNotEmpty
                 ? qualities.first.$2
                 : _topVariant(result.text);
+        if (isDolbyVision) {
+          // DV 不剥 variant，但 variant 里的广告段仍要去：
+          // 探最高档，有广告就整 master 走代理（variant 已
+          // 被改写经代理递归去广告，DV 信令保留在 master）。
+          final candidate = qualities.isNotEmpty
+              ? qualities.first.$2
+              : _topVariant(result.text);
+          if (candidate != null) {
+            try {
+              final sub = await _fetchAndStrip(candidate, headers);
+              if (sub.strippedSeconds > 0) {
+                stripped = sub.strippedSeconds;
+                dvWrapMaster = true;
+              }
+            } catch (_) {
+              probeFailed = true;
+            }
+          }
+        }
         if (topVariant != null) {
           try {
             final sub = await _fetchAndStrip(topVariant, headers);
             stripped = sub.strippedSeconds;
           } catch (_) {
-            // 最高档清单拉不到：回退 master 让播放器 ABR 选能播的，
-            // 结果不进缓存，下次重试选最高档。
+            // 最高档清单预拉不到（超时等）：不要直连 master，
+            // 那样 variant 不经代理、广告段原样播出（lsp 前置
+            // 广告没过滤的一种成因）。改走代理 master，播放器
+            // 请求 variant 时由 _handle 现拉现去广告；结果不进
+            // 缓存，下次重试选最高档。
             probeFailed = true;
             topVariant = null;
             stripped = 0;
@@ -703,9 +935,13 @@ class HlsProxy {
       // 会被 ATS 拦，没必要冒这个险）；去掉广告才经代理播
       // 改写后的最高档 variant 清单。
       final playTarget = topVariant ?? url;
-      final out = stripped <= 0
-          ? (url: playTarget, strippedSeconds: 0.0, qualities: qualities)
-          : (url: _wrap(playTarget, headers), strippedSeconds: stripped, qualities: qualities);
+      final out = stripped > 0
+          ? (url: _wrap(dvWrapMaster ? url : playTarget, headers), strippedSeconds: stripped, qualities: qualities)
+          : probeFailed
+              // 预拉 variant 失败：代理 master 兜底去广告，
+              // strippedSeconds 未知记 0（不冒充已删秒数）
+              ? (url: _wrap(url, headers), strippedSeconds: 0.0, qualities: qualities)
+              : (url: playTarget, strippedSeconds: 0.0, qualities: qualities);
       if (!probeFailed) {
         if (_prepareCache.length >= 20) {
           _prepareCache.remove(_prepareCache.keys.first);
@@ -806,9 +1042,25 @@ class HlsProxy {
   static Future<HlsStripResult> _fetchAndStrip(
       String url, Map<String, String> headers,
       {bool meter = true}) async {
-    final resp = await _client
-        .get(Uri.parse(url), headers: headers)
-        .timeout(const Duration(seconds: 7));
+    // 12 秒：lsp 类 variant 清单 400KB+（2500 分片逐片 KEY），
+    // 慢网 7 秒拉不完会误判探测失败、广告漏删。
+    // 无 UA 时补浏览器 UA（CMS/CDN 按 Dart UA 回 403 是
+    // 去广告整条失效的常见成因）；仍失败再带同源 Referer
+    // 重试一次，防盗链清单只认 Referer 时也能拉到。
+    Future<http.Response> fetch(Map<String, String> h) => _client
+        .get(Uri.parse(url), headers: h)
+        .timeout(const Duration(seconds: 12));
+    var resp = await fetch(withBrowserUa(headers));
+    if (resp.statusCode != 200 &&
+        !headers.keys.any((k) => k.toLowerCase() == 'referer')) {
+      final uri = Uri.tryParse(url);
+      if (uri != null && uri.host.isNotEmpty) {
+        resp = await fetch({
+          ...withBrowserUa(headers),
+          'Referer': '${uri.scheme}://${uri.host}/',
+        });
+      }
+    }
     if (resp.statusCode != 200) throw Exception('playlist ${resp.statusCode}');
     if (meter) _recordBytes(resp.bodyBytes.length);
     if (resp.body.contains('#EXT-X-STREAM-INF')) {
@@ -913,7 +1165,7 @@ class HlsProxy {
       // 转码分片现生成可能等数十秒（云盘拉取+ffmpeg），
       // 20 秒超时会把慢但能播的分片判死，给 45 秒。
       final resp = await _client
-          .get(Uri.parse(url), headers: headers)
+          .get(Uri.parse(url), headers: withBrowserUa(headers))
           .timeout(const Duration(seconds: 45));
       if (resp.statusCode != 200) throw Exception('seg ${resp.statusCode}');
       final bytes = resp.bodyBytes;
@@ -1159,7 +1411,7 @@ class HlsProxy {
       }));
       try {
         final request = http.Request('GET', Uri.parse(u))
-          ..headers.addAll(headers);
+          ..headers.addAll(withBrowserUa(headers));
         final resp = await _client.send(request)
             .timeout(const Duration(seconds: 45));
         if (resp.statusCode != 200) {
