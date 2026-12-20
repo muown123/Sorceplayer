@@ -56,18 +56,18 @@ class SorceApp extends StatelessWidget {
           dark ? const Color(0xFF2C2C2E) : const Color(0xFFDEDEE4),
       surfaceContainerHighest:
           dark ? const Color(0xFF3A3A3C) : const Color(0xFFD1D1D8),
-      outline: dark ? const Color(0xFF48484A) : const Color(0xFFB9B9C0),
+      outline: dark ? const Color(0xFF636366) : const Color(0xFFB9B9C0),
       outlineVariant:
-          dark ? const Color(0xFF2C2C2E) : const Color(0xFFE3E3E8),
+          dark ? const Color(0xFF48484A) : const Color(0xFFE3E3E8),
     );
     // 按钮统一毛玻璃感：半透明底 + 细亮边 + 无硬阴影。
     // 成排出现的胶囊/按钮只用半透明（不逐个 blur，保性能），
     // 真 blur 只在播放圆钮等小面积组件（widgets/glass.dart）。
     final glassSide = BorderSide(
       color: dark
-          ? Colors.white.withValues(alpha: 0.20)
+          ? Colors.white.withValues(alpha: 0.38)
           : Colors.white.withValues(alpha: 0.85),
-      width: 0.8,
+      width: 1.0,
     );
     final pillShape = RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(999),
@@ -124,8 +124,8 @@ class SorceApp extends StatelessWidget {
                   : Colors.white.withValues(alpha: 0.50),
             ),
             side: WidgetStateProperty.all(BorderSide(
-              color: scheme.outline.withValues(alpha: 0.45),
-              width: 0.8,
+              color: scheme.outline.withValues(alpha: dark ? 0.9 : 0.45),
+              width: 1.0,
             )),
             elevation: WidgetStateProperty.all(0),
             shape: WidgetStateProperty.all(
@@ -142,7 +142,7 @@ class SorceApp extends StatelessWidget {
         hoverColor: Colors.transparent,
         dividerTheme: DividerThemeData(
           color: scheme.outlineVariant,
-          thickness: 0.6,
+          thickness: 0.8,
           space: 1,
         ),
         iconTheme: IconThemeData(color: scheme.onSurface, size: 22),
@@ -202,7 +202,7 @@ class SorceApp extends StatelessWidget {
           surfaceTintColor: Colors.transparent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(18),
-            side: BorderSide(color: scheme.outlineVariant, width: 0.6),
+            side: BorderSide(color: scheme.outlineVariant, width: 0.9),
           ),
           clipBehavior: Clip.antiAlias,
         ),
@@ -230,7 +230,9 @@ class SorceApp extends StatelessWidget {
           ),
           enabledBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(14),
-            borderSide: BorderSide.none,
+            borderSide: dark
+                ? BorderSide(color: scheme.outlineVariant, width: 0.8)
+                : BorderSide.none,
           ),
           focusedBorder: OutlineInputBorder(
             borderRadius: BorderRadius.circular(14),
@@ -241,7 +243,8 @@ class SorceApp extends StatelessWidget {
           backgroundColor: scheme.surfaceContainerLow,
           surfaceTintColor: Colors.transparent,
           shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(24)),
+              borderRadius: BorderRadius.circular(24),
+              side: BorderSide(color: scheme.outlineVariant, width: 0.8)),
           titleTextStyle: TextStyle(
               fontSize: 18,
               fontWeight: FontWeight.w700,
@@ -254,8 +257,9 @@ class SorceApp extends StatelessWidget {
           surfaceTintColor: Colors.transparent,
           showDragHandle: true,
           dragHandleColor: scheme.outline,
-          shape: const RoundedRectangleBorder(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          shape: RoundedRectangleBorder(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+            side: BorderSide(color: scheme.outlineVariant, width: 0.8),
           ),
         ),
         popupMenuTheme: PopupMenuThemeData(
@@ -263,7 +267,8 @@ class SorceApp extends StatelessWidget {
           surfaceTintColor: Colors.transparent,
           elevation: 8,
           shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(16)),
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: scheme.outlineVariant, width: 0.8)),
           textStyle: TextStyle(fontSize: 15, color: scheme.onSurface),
         ),
         snackBarTheme: SnackBarThemeData(
@@ -274,7 +279,8 @@ class SorceApp extends StatelessWidget {
           contentTextStyle:
               const TextStyle(fontSize: 14, color: Colors.white),
           shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14)),
+              borderRadius: BorderRadius.circular(14),
+              side: BorderSide(color: scheme.outlineVariant, width: 0.8)),
           elevation: 6,
         ),
         switchTheme: SwitchThemeData(
@@ -305,7 +311,7 @@ class SorceApp extends StatelessWidget {
                     : scheme.surfaceContainer),
             foregroundColor: WidgetStateProperty.all(scheme.onSurface),
             side: WidgetStateProperty.all(
-                BorderSide(color: scheme.outlineVariant, width: 0.6)),
+                BorderSide(color: scheme.outlineVariant, width: 0.9)),
             shape: WidgetStateProperty.all(RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(12))),
           ),
@@ -338,6 +344,7 @@ class SorceApp extends StatelessWidget {
           scrolledUnderElevation: 0,
           // Rex/iOS 式左对齐标题，不再居中。
           centerTitle: false,
+          toolbarHeight: 48,
           titleSpacing: 16,
           titleTextStyle: TextStyle(
             fontSize: 17,
@@ -373,7 +380,16 @@ class SorceApp extends StatelessWidget {
             // 同根域名后续请求走它同源 fetch，不再反复弹窗。
             child: Stack(
               children: [
-                child ?? const SizedBox.shrink(),
+                // 全局点空白收键盘：粘贴 Cookie 等输入页点空白处
+                // 键盘不回收。translucent 让子级手势（按钮/播放器
+                // 点按/列表滚动）优先胜出，只有没被子级消费的
+                // 点按才落到这里收键盘，不影响页内交互。
+                GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onTap: () =>
+                      FocusManager.instance.primaryFocus?.unfocus(),
+                  child: child ?? const SizedBox.shrink(),
+                ),
                 PluginGuard.hiddenWebViews(),
               ],
             ),
