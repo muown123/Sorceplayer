@@ -13,6 +13,13 @@ home/category/detail/search/play，与现有 tvbox.dart 的数据结构对齐。
   /search   {key, pg}                -> {list:[...]}
   /play     {flag, id}               -> {parse, url, header}
   /health   GET                      -> {ok:true, loaded:bool}
+  /proxy?do=py&...  GET              -> spider.localProxy(param) 原样返回
+    蜂蜜/FongMi 的 py 源靠本地代理解密 m3u8（playerContent 返回
+    http://127.0.0.1:9978/proxy?do=py&url=...，宿主在 9978 上把请求
+    转给 localProxy）。Sorce 之前没有这条路由，播放器直连 9978
+    无人监听 -> Could not connect to the server（草莓视频现场）。
+    Dart 侧把 9978 改写到本宿主 18765，这里按蜂蜜四元组
+    [status, mime, body, headers] 返回。
 """
 import builtins
 import importlib.util
@@ -308,6 +315,38 @@ def _merge_home():
     return home
 
 
+def _local_proxy(query):
+    """GET /proxy?do=py&... -> 当前源 localProxy(param)。
+
+    param 按蜂蜜约定是扁平 dict（同名参数取第一个）。返回
+    (status, mime, body_bytes, headers_dict)。源没实现/返回
+    空/异常一律 404 纯文本，播放器侧能看到明确失败而不是挂死。"""
+    import urllib.parse
+    if _spider is None:
+        return 404, "text/plain; charset=utf-8", "py 源未加载".encode(), {}
+    param = {k: v[0] for k, v in urllib.parse.parse_qs(query).items() if v}
+    fn = getattr(_spider, "localProxy", None)
+    if fn is None:
+        return 404, "text/plain; charset=utf-8", "源未实现 localProxy".encode(), {}
+    with _lock:
+        out = fn(param)
+    if not out:
+        return 404, "text/plain; charset=utf-8", b"localProxy empty", {}
+    status, mime, body, headers = (list(out) + [None] * 4)[:4]
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    elif body is None:
+        body = b""
+    hdrs = {}
+    if isinstance(headers, dict):
+        hdrs = {str(k): str(v) for k, v in headers.items()}
+    elif isinstance(headers, (list, tuple)):
+        for item in headers:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                hdrs[str(item[0])] = str(item[1])
+    return int(status or 200), str(mime or "application/octet-stream"), body, hdrs
+
+
 def _handle_conn(conn):
     try:
         conn.settimeout(120)
@@ -331,11 +370,23 @@ def _handle_conn(conn):
             if not chunk:
                 break
             body += chunk
+        route, _, query = path.partition("?")
         try:
-            if method == "GET" and path == "/health":
+            if method == "GET" and route in ("/proxy", "/proxy.m3u8"):
+                status, mime, payload, hdrs = _local_proxy(query)
+                extra = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items()
+                                if k.lower() not in ("content-length",
+                                                     "content-type",
+                                                     "connection"))
+                conn.sendall(
+                    f"HTTP/1.1 {status} OK\r\nContent-Type: {mime}\r\n"
+                    f"Content-Length: {len(payload)}\r\n{extra}"
+                    "Connection: close\r\n\r\n".encode() + payload)
+                return
+            if method == "GET" and route == "/health":
                 obj, status = {"ok": True, "loaded": _spider is not None}, 200
-            elif method == "POST" and path in ROUTES:
-                obj, status = ROUTES[path](json.loads(body or b"{}")), 200
+            elif method == "POST" and route in ROUTES:
+                obj, status = ROUTES[route](json.loads(body or b"{}")), 200
             else:
                 obj, status = {"error": "not found"}, 404
         except Exception as e:
