@@ -205,10 +205,49 @@ def _ensure_base_spider():
             print("[spider]", msg, flush=True)
 
         def fetch(self, url, headers=None, timeout=15):
+            # FongMi 规范 fetch 返回带 .text/.status_code 的响应对象；
+            # timeout 有的源传毫秒（15000），>1000 按毫秒换算，
+            # 否则 urllib 会等 15000 秒。
             import urllib.request
+            t = timeout / 1000.0 if timeout and timeout > 1000 else (timeout or 15)
             req = urllib.request.Request(url, headers=headers or {})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", "ignore")
+            with urllib.request.urlopen(req, timeout=t) as resp:
+                body = resp.read().decode("utf-8", "ignore")
+                status = getattr(resp, "status", 200)
+
+            class _Resp:
+                text = body
+                content = body
+                status_code = status
+                code = status
+
+                def __str__(self):
+                    return body
+
+            return _Resp()
+
+        @property
+        def net(self):
+            # 新版 FongMi 规范 self.net.req(url, {headers, timeout})
+            # 返回 {code, headers, content, error}（POMO4K 等源用）。
+            outer = self
+
+            class _Net:
+                def req(self, url, opts=None):
+                    opts = opts or {}
+                    try:
+                        r = outer.fetch(
+                            url,
+                            headers=opts.get("headers"),
+                            timeout=opts.get("timeout", 15),
+                        )
+                        return {"code": r.status_code, "headers": {},
+                                "content": r.text, "error": ""}
+                    except Exception as e:
+                        return {"code": 0, "headers": {}, "content": "",
+                                "error": str(e)}
+
+            return _Net()
 
     base_mod = types.ModuleType("base")
     base_mod.__path__ = []
