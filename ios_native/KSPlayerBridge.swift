@@ -102,7 +102,14 @@ private class KSPlayerHostView: NSObject, FlutterPlatformView, KSPlayerLayerDele
     func open(url: String, headers: [String: String], isFile: Bool) {
         shutdown()
         let options = KSOptions()
-        if !headers.isEmpty { options.appendHeader(headers) }
+        // 默认 iPhone UA（云盘 CDN 对陌生 UA 不友好），
+        // 调用方 headers 覆盖同名项
+        var merged = ["User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+            + "Version/17.0 Mobile/15E148 Safari/604.1"]
+        for (k, v) in headers { merged[k] = v }
+        options.appendHeader(merged)
         // AVPlayer 解不了的格式自动落 FFmpeg（KSMEPlayer）
         KSOptions.secondPlayerType = KSMEPlayer.self
         let target: URL? = isFile
