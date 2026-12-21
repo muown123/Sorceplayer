@@ -2100,6 +2100,40 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     await _applyServerUpdate(s.server, (e) => e.copyWith(icon: picked));
     _toast('图标已更新');
   }
+  /// PIN 哈希：盐含服务器地址，不同服同 PIN 哈希不同；只存哈希不存明文。
+  String _pinHash(EmbyServer s, String pin) =>
+      sha256.convert(utf8.encode('sorce-emby-lock|${s.server}|$pin')).toString();
+
+  /// 弹 PIN 输入框（数字键盘、遮罩）；取消/关闭返回 null。
+  Future<String?> _askPin(String title, {required String hint}) async {
+    final ctl = TextEditingController();
+    final pin = await showDialog<String>(
+      context: Navigator.of(context, rootNavigator: true).context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctl,
+          autofocus: true,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          maxLength: 6,
+          decoration: InputDecoration(hintText: hint, counterText: ''),
+          onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text.trim()),
+              child: const Text('确定')),
+        ],
+      ),
+    );
+    ctl.dispose();
+    if (pin == null || pin.isEmpty) return null;
+    return pin;
+  }
+
   Future<void> _toggleLock(EmbyServer s) async {
     if (s.locked) {
       final pin = await _askPin('取消加密', hint: '输入当前 PIN');
