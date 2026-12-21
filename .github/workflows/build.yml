@@ -215,12 +215,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: 安装 Android SDK platform 36
+      - name: 安装 Android SDK platform 35
         run: |
           SDKMANAGER="$(command -v sdkmanager || true)"
           if [ -z "$SDKMANAGER" ]; then SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"; fi
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
           ls "$ANDROID_SDK_ROOT/platforms"
       - uses: subosito/flutter-action@v2
         with:
@@ -380,9 +380,9 @@ jobs:
               print('tts queries exist')
           print('sorce intent + CAMERA injected')
           PY
-      - name: 安卓 compileSdk 提到 36
+      - name: 安卓 compileSdk 提到 35
         run: |
-          python3 -c "import re,pathlib; [print(p) for p in []]; import glob; [pathlib.Path(f).write_text(re.sub(r'compileSdk\s*=?\s*[^ \n]+', 'compileSdk = 36', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle.kts')]; [pathlib.Path(f).write_text(re.sub(r'compileSdkVersion\s+\S+', 'compileSdkVersion 36', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle')]"
+          python3 -c "import re,pathlib; [print(p) for p in []]; import glob; [pathlib.Path(f).write_text(re.sub(r'compileSdk\s*=?\s*[^ \n]+', 'compileSdk = 35', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle.kts')]; [pathlib.Path(f).write_text(re.sub(r'compileSdkVersion\s+\S+', 'compileSdkVersion 35', pathlib.Path(f).read_text())) for f in glob.glob('android/app/build.gradle')]"
       - name: 固定 Android applicationId 为 com.muown.muown_player（覆盖旧版安装）
         run: |
           for f in android/app/build.gradle.kts android/app/build.gradle; do
@@ -428,7 +428,7 @@ jobs:
               t = p.read_text()
               t = re.sub(r"JavaVersion\.VERSION_(?:1_8|11)", "JavaVersion.VERSION_17", t); t = re.sub(r"JVM_(?:1_8|11)", "JVM_17", t)
               t = re.sub(r"(jvmTarget\s*=\s*)[\"'](?:1\.8|11)[\"']", r"\g<1>\"17\"", t)
-              t = re.sub(r"(jvmTarget\s+)[\"'](?:1\.8|11)[\"']", r"\g<1>'17'", t); t = re.sub(r"compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdk = 36", t); t = re.sub(r"compileSdkVersion\s*=?\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdkVersion 36", t)
+              t = re.sub(r"(jvmTarget\s+)[\"'](?:1\.8|11)[\"']", r"\g<1>'17'", t); t = re.sub(r"compileSdk\s*=\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdk = 35", t); t = re.sub(r"compileSdkVersion\s*=?\s*(?:flutter\.compileSdkVersion|\d+)", "compileSdkVersion 35", t)
               p.write_text(t)
               print("patched", name); print(t)
             # Build #2: AGP 9.0 默认 android.newDsl=true, 模板 android {} 及追加的 kotlinOptions {} 均报 deprecated 脚本编译错误; 模板已是 17, 不再追加, 改关闭 newDsl。
@@ -442,11 +442,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: 插件子工程 compileSdk 统一 36
+      - name: 插件子工程 compileSdk 统一 35
         run: |
           python3 - <<'PY'
           import glob, pathlib, re
-          # 1) root build.gradle.kts 追加 subprojects 统一 compileSdk 36（反射调用，避免类路径问题）
+          # 1) root build.gradle.kts 追加 subprojects 统一 compileSdk 35（反射调用，避免类路径问题）
           root = pathlib.Path('android/build.gradle.kts')
           if root.exists():
               block = '''
@@ -456,10 +456,10 @@ jobs:
                   val androidExt = p.extensions.findByName("android")
                   if (androidExt != null) {
                       try {
-                          androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36)
+                          androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 35)
                       } catch (e: Exception) {}
                       try {
-                          androidExt.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36)
+                          androidExt.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 35)
                       } catch (e: Exception) {}
                   }
               }
@@ -469,11 +469,11 @@ jobs:
               text = root.read_text()
               if 'setCompileSdkVersion' not in text:
                   root.write_text(text + block)
-          # 2) pub cache 里插件的 build.gradle 写死的 compileSdk 34 改 36
+          # 2) pub cache 里插件的 build.gradle 写死的 compileSdk 34 改 35
           for f in glob.glob(str(pathlib.Path.home() / '.pub-cache/hosted/pub.dev/*/android/build.gradle*')):
               p = pathlib.Path(f)
               t = p.read_text(errors='ignore')
-              nt = re.sub(r'(compileSdk(?:Version)?\s*=?\s*)34\b', r'\g<1>36', t)
+              nt = re.sub(r'(compileSdk(?:Version)?\s*=?\s*)34\b', r'\g<1>35', t)
               if nt != t:
                   p.write_text(nt)
                   print('patched', f)
