@@ -268,9 +268,9 @@ class Vod {
 
   factory Vod.fromJson(Map<String, dynamic> j) => Vod(
         id: '${j['vod_id'] ?? ''}',
-        name: (j['vod_name'] ?? '') as String,
+        name: '${j['vod_name'] ?? ''}',
         pic: '${j['vod_pic'] ?? j['vod_pic_thumb'] ?? j['pic'] ?? ''}'.trim(),
-        remarks: (j['vod_remarks'] ?? '') as String,
+        remarks: '${j['vod_remarks'] ?? ''}',
         year: j['vod_year']?.toString(),
         area: j['vod_area']?.toString(),
         director: j['vod_director']?.toString(),
