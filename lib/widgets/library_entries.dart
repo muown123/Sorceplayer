@@ -1,15 +1,19 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../models/models.dart';
 import '../screens/cloud_drive_page.dart';
 import '../screens/live_page.dart';
 import '../screens/guangya_page.dart';
+import '../screens/icon_library_page.dart';
+import '../services/cover_image.dart';
 import '../screens/local_media_page.dart';
 import '../screens/site_page.dart';
 import '../services/cloud_drives.dart';
+import '../services/guangya.dart';
 import '../services/store.dart';
 import 'cloud_icons.dart';
 import 'option_sheet.dart';
@@ -44,6 +48,12 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
   List<String> _order = [];
   bool _loaded = false;
 
+  /// 正在拖动的卡 id；拖动中其余卡片 AnimatedPositioned 让位。
+  String? _draggingId;
+
+  /// 起拖前的顺序快照：原地长按松手（弹菜单）时回滚预览排序。
+  List<String>? _orderBeforeDrag;
+
   @override
   void initState() {
     super.initState();
@@ -75,17 +85,46 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
     return out;
   }
 
-  Future<void> _move(String draggedId, String targetId) async {
-    if (draggedId == targetId) return;
+  /// 拖动中实时预览排序（不落盘）：指针进入某卡范围，
+  /// 被拖卡占其位、其余卡动画让位，换位给一次轻震动。
+  void _previewMove(String draggedId, String targetId) {
+    if (draggedId == targetId || _draggingId != draggedId) return;
     final ids = [for (final e in _sorted) e.id];
     final from = ids.indexOf(draggedId);
     final to = ids.indexOf(targetId);
-    if (from < 0 || to < 0) return;
+    if (from < 0 || to < 0 || from == to) return;
     ids.removeAt(from);
     ids.insert(to, draggedId);
     setState(() => _order = ids);
+    HapticFeedback.selectionClick();
+  }
+
+  void _dragStarted(String id) {
+    _orderBeforeDrag = [for (final e in _sorted) e.id];
+    setState(() => _draggingId = id);
+    HapticFeedback.mediumImpact();
+  }
+
+  /// 松手：真拖动过（位移≥14）保留预览顺序并落盘；
+  /// 原地长按回滚到起拖前顺序（随后弹编辑菜单）。
+  Future<void> _dragEnded(String id, double moved) async {
+    final before = _orderBeforeDrag;
+    _orderBeforeDrag = null;
+    if (moved < 14) {
+      setState(() {
+        _draggingId = null;
+        if (before != null) _order = before;
+      });
+      return;
+    }
+    final ids = [for (final e in _sorted) e.id];
+    setState(() {
+      _draggingId = null;
+      _order = ids;
+    });
+    HapticFeedback.lightImpact();
     await Store.saveJsonList(_orderKey, [
-      for (final id in ids) {'id': id}
+      for (final e in ids) {'id': e}
     ]);
   }
 
@@ -94,50 +133,66 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
     final items = _loaded ? _sorted : widget.items;
     return LayoutBuilder(builder: (context, box) {
       const spacing = 12.0;
-      const extent = 126.0;
+      const extent = 138.0;
       final cellW =
           (box.maxWidth - spacing * (widget.columns - 1)) / widget.columns;
-      return GridView.builder(
-        shrinkWrap: true,
-        physics: const NeverScrollableScrollPhysics(),
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: widget.columns,
-          mainAxisSpacing: 10,
-          crossAxisSpacing: spacing,
-          mainAxisExtent: extent,
-        ),
-        itemCount: items.length,
-        itemBuilder: (_, i) {
-          final item = items[i];
-          return DragTarget<String>(
-            key: ValueKey(item.id),
-            onWillAcceptWithDetails: (d) => d.data != item.id,
-            onAcceptWithDetails: (d) => _move(d.data, item.id),
-            builder: (context, candidate, _) => _DraggableCard(
-              item: item,
-              cellW: cellW,
-              extent: extent,
-              candidate: candidate.isNotEmpty,
+      final rows =
+          items.isEmpty ? 0 : (items.length + widget.columns - 1) ~/ widget.columns;
+      // 不用 GridView：每卡 AnimatedPositioned 按预览顺序定位，
+      // 拖动换位时其余卡平滑让位（GridView 换位是瞬移）。
+      return SizedBox(
+        width: box.maxWidth,
+        height: rows == 0 ? 0 : rows * extent + (rows - 1) * 10,
+        child: Stack(children: [
+          for (var i = 0; i < items.length; i++)
+            AnimatedPositioned(
+              key: ValueKey(items[i].id),
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              left: (i % widget.columns) * (cellW + spacing),
+              top: (i ~/ widget.columns) * (extent + 10),
+              width: cellW,
+              height: extent,
+              child: DragTarget<String>(
+                onWillAcceptWithDetails: (d) => d.data != items[i].id,
+                onMove: (d) => _previewMove(d.data, items[i].id),
+                onAcceptWithDetails: (d) => _previewMove(d.data, items[i].id),
+                builder: (context, candidate, _) => _DraggableCard(
+                  item: items[i],
+                  cellW: cellW,
+                  extent: extent,
+                  dimmed: _draggingId != null && _draggingId != items[i].id,
+                  onDragStarted: () => _dragStarted(items[i].id),
+                  onDragEnded: (moved) => _dragEnded(items[i].id, moved),
+                ),
+              ),
             ),
-          );
-        },
+        ]),
       );
     });
   }
 }
 
 
-/// 长按拖动排序；长按后原地松手（位移<14）弹编辑菜单。
+/// 长按拖动排序（照参考图效果）：拖起卡半透明放大+大阴影+
+/// 品牌色罩层，原位留虚线感占位框，其余卡动画让位，
+/// 起拖/换位/落位震动；长按后原地松手（位移<14）弹编辑菜单。
 class _DraggableCard extends StatefulWidget {
   final LibraryGridItem item;
   final double cellW;
   final double extent;
-  final bool candidate;
+
+  /// 别卡拖动中：本卡略缩小，突出被拖卡。
+  final bool dimmed;
+  final VoidCallback onDragStarted;
+  final ValueChanged<double> onDragEnded;
   const _DraggableCard(
       {required this.item,
       required this.cellW,
       required this.extent,
-      required this.candidate});
+      required this.dimmed,
+      required this.onDragStarted,
+      required this.onDragEnded});
   @override
   State<_DraggableCard> createState() => _DraggableCardState();
 }
@@ -148,11 +203,14 @@ class _DraggableCardState extends State<_DraggableCard> {
   @override
   Widget build(BuildContext context) {
     final item = widget.item;
+    final primary = Theme.of(context).colorScheme.primary;
     return LongPressDraggable<String>(
       data: item.id,
+      delay: const Duration(milliseconds: 350),
       onDragStarted: () {
         _start = null;
         _moved = 0;
+        widget.onDragStarted();
       },
       onDragUpdate: (d) {
         _start ??= d.globalPosition;
@@ -160,29 +218,78 @@ class _DraggableCardState extends State<_DraggableCard> {
         if (m > _moved) _moved = m;
       },
       onDragEnd: (_) {
+        widget.onDragEnded(_moved);
         if (_moved < 14 && item.onMenu != null) {
           WidgetsBinding.instance
               .addPostFrameCallback((_) => item.onMenu!());
         }
       },
-      feedback: Material(
-        color: Colors.transparent,
-        elevation: 12,
-        borderRadius: BorderRadius.circular(24),
-        child: SizedBox(
-            width: widget.cellW, height: widget.extent, child: item.child),
-      ),
-      childWhenDragging: Opacity(opacity: 0.35, child: item.child),
-      child: !widget.candidate
-          ? item.child
-          : DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(24),
-                border: Border.all(
-                    color: Theme.of(context).colorScheme.primary, width: 2),
-              ),
-              child: item.child,
+      // 拖起形态：180ms 内放大到 1.06、透明到 0.88，
+      // 大软阴影 + 半透明品牌色罩层（参考图蓝色半透明卡）。
+      feedback: TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: 1),
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOutCubic,
+        builder: (context, t, child) => Transform.scale(
+          scale: 1 + 0.06 * t,
+          child: Opacity(opacity: 1 - 0.12 * t, child: child),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          child: Container(
+            width: widget.cellW,
+            height: widget.extent,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(26),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.38),
+                  blurRadius: 34,
+                  spreadRadius: 2,
+                  offset: const Offset(0, 16),
+                ),
+              ],
             ),
+            child: Stack(children: [
+              Positioned.fill(child: item.child),
+              Positioned.fill(
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(26),
+                      color: primary.withValues(alpha: 0.20),
+                      border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.28),
+                          width: 1),
+                    ),
+                  ),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ),
+      // 占位：空框 + 淡填充 + 主题色描边，不放卡本体
+      //（卡带 GlobalKey，与 feedback 同挂会重复 key）。
+      childWhenDragging: TweenAnimationBuilder<double>(
+        tween: Tween(begin: 0, end: 1),
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+        builder: (context, t, _) => Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(26),
+            color: primary.withValues(alpha: 0.07 * t),
+            border: Border.all(
+                color: primary.withValues(alpha: 0.38 * t), width: 1.5),
+          ),
+        ),
+      ),
+      child: AnimatedScale(
+        scale: widget.dimmed ? 0.97 : 1,
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOutCubic,
+        child: item.child,
+      ),
     );
   }
 }
@@ -191,39 +298,42 @@ class _DraggableCardState extends State<_DraggableCard> {
 List<LibraryGridItem> libraryTopItems(BuildContext context,
     {required VoidCallback onMediaLibrary}) {
   return [
-    _item('top:local', Icons.folder, Colors.amber, '本地文件', '本机 / 文件夹 / 播放文件', () => _localSheet(context), titleSize: 18),
-    _item('top:photos', Icons.photo_library, Colors.blue, '相册视频', '从照片播放', () => playFromPhotos(context), titleSize: 18),
-    _item('top:link', Icons.link, Colors.teal, '网络链接', 'm3u8 / mp4 直链', () => playFromLink(context), titleSize: 18),
-    _item('top:media', Icons.video_library, Colors.greenAccent, '媒体库', 'Emby / Jellyfin / AList', onMediaLibrary, titleSize: 18),
+    _item('top:local', Icons.folder, Colors.amber, '本地文件', '本机 / 文件夹 / 播放文件', () => _localSheet(context), footerLeft: '本地'),
+    _item('top:photos', Icons.photo_library, Colors.blue, '相册视频', '从照片播放', () => playFromPhotos(context), footerLeft: '相册'),
+    _item('top:link', Icons.link, Colors.teal, '网络链接', 'm3u8 / mp4 直链', () => playFromLink(context), footerLeft: '直链'),
+    _item('top:media', Icons.video_library, Colors.greenAccent, '媒体库', 'Emby / Jellyfin / AList', onMediaLibrary, footerLeft: '媒体库'),
   ];
 }
 
 /// 网盘卡片（内置，默认序在上方 4 卡之后、服务器之前）。
+/// 照参考图：名称+绿/红点、右品牌图标、已用/总容量、
+/// 类型+最近打开相对时间。已登录不显示扫码/Cookie 等
+/// 登录方式；容量取不到显示「已登录」，不编造。
 List<LibraryGridItem> libraryCloudItems(BuildContext context) {
   void push(Widget page) =>
       Navigator.push(context, MaterialPageRoute(builder: (_) => page));
   return [
-    for (final (kind, icon, color, sub, key) in [
-      (CloudKind.quark, Icons.cloud, Colors.lightBlue, '扫码/Cookie', 'quark'),
-      (CloudKind.uc, Icons.cloud, Colors.orange, 'Cookie', 'uc'),
-      (CloudKind.pan115, Icons.storage, Colors.teal, '扫码/Cookie', 'pan115'),
-      (CloudKind.tianyi, Icons.cloud, Colors.redAccent, 'Cookie', 'tianyi'),
-      (CloudKind.baidu, Icons.cloud, Colors.indigoAccent, 'Cookie', 'baidu'),
-      (CloudKind.pikpak, Icons.cloud, Colors.blueAccent, '账号密码/token',
-          'pikpak'),
-      (CloudKind.ali, Icons.cloud, Colors.deepPurpleAccent, 'refresh_token',
-          'ali'),
-      (CloudKind.pan123, Icons.storage, Colors.green, '账号密码/token',
-          'pan123'),
-      (CloudKind.xunlei, Icons.bolt, Colors.blueAccent, '短信验证码', 'xunlei'),
-      (CloudKind.yidong, Icons.cloud, Colors.blue, '网页短信登录', 'yidong'),
+    for (final (kind, icon, color, key) in [
+      (CloudKind.quark, Icons.cloud, Colors.lightBlue, 'quark'),
+      (CloudKind.uc, Icons.cloud, Colors.orange, 'uc'),
+      (CloudKind.pan115, Icons.storage, Colors.teal, 'pan115'),
+      (CloudKind.tianyi, Icons.cloud, Colors.redAccent, 'tianyi'),
+      (CloudKind.baidu, Icons.cloud, Colors.indigoAccent, 'baidu'),
+      (CloudKind.pikpak, Icons.cloud, Colors.blueAccent, 'pikpak'),
+      (CloudKind.ali, Icons.cloud, Colors.deepPurpleAccent, 'ali'),
+      (CloudKind.pan123, Icons.storage, Colors.green, 'pan123'),
+      (CloudKind.xunlei, Icons.bolt, Colors.blueAccent, 'xunlei'),
+      (CloudKind.yidong, Icons.cloud, Colors.blue, 'yidong'),
     ])
-      _item('cloud:$key', icon, color, kind.label, sub,
-          () => push(CloudDrivePage(kind: kind)),
-          iconKey: key),
-    _item('cloud:guangya', Icons.wb_sunny, Colors.amber, '光鸭云盘',
-        '短信/扫码登录', () => push(const GuangyaPage()),
-        iconKey: 'guangya'),
+      _item('cloud:$key', icon, color, kind.label, '',
+          () {
+            CloudDrives.markOpened(kind);
+            push(CloudDrivePage(kind: kind));
+          },
+          iconKey: key, cloudKind: kind, footerLeft: kind.label),
+    _item('cloud:guangya', Icons.wb_sunny, Colors.amber, '光鸭云盘', '',
+        () => push(const GuangyaPage()),
+        iconKey: 'guangya', guangya: true, footerLeft: '光鸭云盘'),
   ];
 }
 
@@ -237,9 +347,10 @@ List<LibraryGridItem> librarySiteItems(
           Icons.storage,
           Colors.teal,
           site.name,
-          site.type == 10 ? 'AList' : '服务器',
+          '',
           () => Navigator.push(context,
-              MaterialPageRoute(builder: (_) => SitePage(site: site)))),
+              MaterialPageRoute(builder: (_) => SitePage(site: site))),
+          footerLeft: site.type == 10 ? 'AList' : '服务器'),
   ];
 }
 
@@ -250,10 +361,10 @@ List<LibraryGridItem> libraryExtraItems(BuildContext context) {
   return [
     _item('extra:private', Icons.lock, Colors.indigoAccent, '本地私密',
         'PIN 锁定空间', () => openLocalPrivate(context),
-        titleSize: 18),
+        footerLeft: '本地'),
     _item('extra:iptv', Icons.live_tv, Colors.redAccent, 'IPTV', '直播列表',
         () => _iptv(context),
-        titleSize: 18),
+        footerLeft: '直播'),
     _item(
         'account:bilibili',
         Icons.live_tv,
@@ -266,16 +377,16 @@ List<LibraryGridItem> libraryExtraItems(BuildContext context) {
                 name: '哔哩哔哩',
                 type: 14,
                 api: 'bilibili://'))),
-        iconKey: 'bilibili'),
+        iconKey: 'bilibili', footerLeft: '视频'),
     _item(
         'account:douyin',
         Icons.music_note,
         Theme.of(context).colorScheme.onSurfaceVariant,
         '抖音',
-        '热搜榜 · 点登录填Cookie',
+        '热搜榜',
         () => push(const SitePage(
             site: Site(key: 'douyin', name: '抖音', type: 15, api: 'douyin://'))),
-        iconKey: 'douyin'),
+        iconKey: 'douyin', footerLeft: '视频'),
     _item(
         'account:hongguo',
         Icons.person,
@@ -288,24 +399,36 @@ List<LibraryGridItem> libraryExtraItems(BuildContext context) {
                 name: '红果短剧',
                 type: 16,
                 api: 'hongguo://'))),
-        iconKey: 'hongguo'),
+        iconKey: 'hongguo', footerLeft: '短剧'),
   ];
 }
 
 
-/// 统一卡片：左上名称、右上图标（36 固定盒，上下列冲齐）、
-/// 左下副信息、右下 ⋯。长按原地松手或点 ⋯ 弹编辑菜单：
-/// 编辑名称 / 修改图标（相册选图）/ 恢复默认，落盘本机
-/// （library_card_custom_v1，按卡片 id 存名称与图标 base64）。
+/// 统一卡片（照参考图）：深色染色渐变大圆角胶囊卡，
+/// 左上名称 17 + 绿/红状态点、右上头像/品牌图标 44、
+/// 中下容量或副信息 14、底行类型 13 + 相对时间 + ⋯。
+/// 浅色主题同结构换浅染色。长按原地松手或点 ⋯ 弹编辑
+/// 菜单：编辑名称 / 修改图标（相册选图）/ 恢复默认，
+/// 落盘本机（library_card_custom_v1）。
 class _LibraryCard extends StatefulWidget {
   final String id;
   final IconData icon;
   final Color color;
   final String title;
+
+  /// 中下行：非网盘卡的副信息；网盘卡传空，由容量/登录态生成。
   final String subtitle;
   final VoidCallback onTap;
   final String? iconKey;
-  final double titleSize;
+
+  /// 底行左侧类型（如 115 网盘 / AList / 本地）。
+  final String footerLeft;
+
+  /// 网盘卡：登录态/容量/最近打开从 CloudDrives 读。
+  final CloudKind? cloudKind;
+
+  /// 光鸭卡：登录态从 Guangya 读（无容量接口，不编造）。
+  final bool guangya;
   const _LibraryCard(
       {super.key,
       required this.id,
@@ -315,7 +438,9 @@ class _LibraryCard extends StatefulWidget {
       required this.subtitle,
       required this.onTap,
       this.iconKey,
-      this.titleSize = 16});
+      this.footerLeft = '',
+      this.cloudKind,
+      this.guangya = false});
   @override
   State<_LibraryCard> createState() => _LibraryCardState();
 }
@@ -324,11 +449,30 @@ class _LibraryCardState extends State<_LibraryCard> {
   static const _customKey = 'library_card_custom_v1';
   String _name = '';
   String _iconB64 = '';
+  bool _cloudReady = false;
 
   @override
   void initState() {
     super.initState();
     _load();
+    if (widget.cloudKind != null || widget.guangya) _loadCloud();
+  }
+
+  Future<void> _loadCloud() async {
+    if (widget.cloudKind != null) {
+      await CloudDrives.load();
+      if (!mounted) return;
+      setState(() => _cloudReady = true);
+      // 后台刷容量（10 分钟缓存），回来再刷新卡面。
+      final k = widget.cloudKind!;
+      if (CloudDrives.loggedIn(k)) {
+        await CloudDrives.quota(k);
+        if (mounted) setState(() {});
+      }
+    } else {
+      await Guangya.load();
+      if (mounted) setState(() => _cloudReady = true);
+    }
   }
 
   Future<void> _load() async {
@@ -343,22 +487,45 @@ class _LibraryCardState extends State<_LibraryCard> {
     }
   }
 
-  Future<void> _save() async {
+  /// 按给定值落盘（不依赖 State 是否还活着：菜单打开期间
+  /// 父页刷新重建卡片，旧 State 被销毁也不能把动作吞掉）。
+  Future<void> _saveValues(String name, String iconB64) async {
     final list = await Store.loadJsonList(_customKey);
     final out = [
       for (final e in list)
         if ('${e['id']}' != widget.id) e,
-      if (_name.isNotEmpty || _iconB64.isNotEmpty)
-        {'id': widget.id, 'name': _name, 'icon': _iconB64},
+      if (name.isNotEmpty || iconB64.isNotEmpty)
+        {'id': widget.id, 'name': name, 'icon': iconB64},
     ];
     await Store.saveJsonList(_customKey, out);
   }
 
+  void _apply(String name, String iconB64) {
+    _name = name;
+    _iconB64 = iconB64;
+    if (mounted) setState(() {});
+  }
+
   Future<void> showMenu() async {
+    HapticFeedback.mediumImpact();
+    // 关键：先抓住根 Navigator。旧写法全程用卡片自己的 context +
+    // mounted 把关，菜单开着时父页一刷新（在线探测/容量回来都会
+    // setState 重建网格、新建 GlobalKey），卡片 State 就被销毁，
+    // 点「编辑名称/修改图标」后 action 被 mounted 检查静默丢弃，
+    // 表现为点了没反应。后续弹窗一律走根 Navigator，不受影响。
+    final nav = Navigator.of(context, rootNavigator: true);
+    final messenger = ScaffoldMessenger.of(context);
+    final defaultTitle = widget.title;
+    var name = _name;
+    var iconB64 = _iconB64;
+    void toast(String text) => messenger.showSnackBar(SnackBar(
+        content: Text(text), duration: const Duration(seconds: 2)));
+
     final action = await showModalBottomSheet<String>(
-      context: context,
+      context: nav.context,
+      showDragHandle: true,
       builder: (ctx) => OptionSheetBody(
-          title: _name.isEmpty ? widget.title : _name,
+          title: name.isEmpty ? defaultTitle : name,
           children: [
             OptionTile(
                 icon: Icons.edit_outlined,
@@ -367,28 +534,48 @@ class _LibraryCardState extends State<_LibraryCard> {
             OptionTile(
                 icon: Icons.account_circle_outlined,
                 title: '修改图标',
-                subtitle: '从相册选择图片',
                 onTap: () => Navigator.pop(ctx, 'icon')),
-            if (_name.isNotEmpty || _iconB64.isNotEmpty)
+            OptionTile(
+                icon: Icons.photo_library_outlined,
+                title: '从相册选择',
+                onTap: () => Navigator.pop(ctx, 'album')),
+            if (iconB64.isNotEmpty)
+              OptionTile(
+                  icon: Icons.image_not_supported_outlined,
+                  title: '恢复默认图标',
+                  onTap: () => Navigator.pop(ctx, 'resetIcon')),
+            if (name.isNotEmpty || iconB64.isNotEmpty)
               OptionTile(
                   icon: Icons.restart_alt,
                   title: '恢复默认',
-                  subtitle: '名称与图标都恢复',
                   onTap: () => Navigator.pop(ctx, 'reset')),
           ]),
     );
-    if (action == null || !mounted) return;
+    if (action == null) return;
+    // 菜单关闭动画走完再开下一层，避免两个路由叠着抢焦点。
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+
     if (action == 'rename') {
       final ctl =
-          TextEditingController(text: _name.isEmpty ? widget.title : _name);
+          TextEditingController(text: name.isEmpty ? defaultTitle : name);
       final ok = await showDialog<bool>(
-        context: context,
+        context: nav.context,
         builder: (ctx) => AlertDialog(
           title: const Text('编辑名称'),
           content: TextField(
               controller: ctl,
               autofocus: true,
-              decoration: const InputDecoration(labelText: '卡片名称')),
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => Navigator.pop(ctx, true),
+              decoration: InputDecoration(
+                labelText: '卡片名称',
+                hintText: defaultTitle,
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.clear),
+                  tooltip: '清空（恢复默认名）',
+                  onPressed: ctl.clear,
+                ),
+              )),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -399,91 +586,255 @@ class _LibraryCardState extends State<_LibraryCard> {
           ],
         ),
       );
-      if (ok == true && mounted) {
-        setState(() {
-          final v = ctl.text.trim();
-          _name = (v.isEmpty || v == widget.title) ? '' : v;
-        });
-        await _save();
-      }
+      if (ok != true) return;
+      final v = ctl.text.trim();
+      name = (v.isEmpty || v == defaultTitle) ? '' : v;
+      _apply(name, iconB64);
+      await _saveValues(name, iconB64);
+      HapticFeedback.lightImpact();
+      toast(name.isEmpty ? '已恢复默认名称' : '名称已改为「$name」');
     } else if (action == 'icon') {
-      final picked = await ImagePicker().pickImage(
-          source: ImageSource.gallery, maxWidth: 256, maxHeight: 256, imageQuality: 85);
-      if (picked == null || !mounted) return;
-      final bytes = await picked.readAsBytes();
-      if (!mounted) return;
-      setState(() => _iconB64 = base64Encode(bytes));
-      await _save();
+      final picked = await nav.push<String>(
+          MaterialPageRoute(builder: (_) => const IconLibraryPage()));
+      if (picked == null || picked.isEmpty) return;
+      iconB64 = picked;
+      _apply(name, iconB64);
+      await _saveValues(name, iconB64);
+      HapticFeedback.lightImpact();
+      toast('图标已更新');
+    } else if (action == 'album') {
+      try {
+        final picked = await ImagePicker().pickImage(
+            source: ImageSource.gallery,
+            maxWidth: 256,
+            maxHeight: 256,
+            imageQuality: 85);
+        if (picked == null) return;
+        final bytes = await picked.readAsBytes();
+        if (bytes.isEmpty) {
+          toast('没读到这张图片，换一张试试');
+          return;
+        }
+        iconB64 = base64Encode(bytes);
+        _apply(name, iconB64);
+        await _saveValues(name, iconB64);
+        HapticFeedback.lightImpact();
+        toast('图标已更新');
+      } catch (_) {
+        // 相册权限被拒/选图失败不能装没事，明示原因。
+        toast('打开相册失败，请在系统设置里允许访问照片后重试');
+      }
+    } else if (action == 'resetIcon') {
+      iconB64 = '';
+      _apply(name, iconB64);
+      await _saveValues(name, iconB64);
+      toast('已恢复默认图标');
     } else if (action == 'reset') {
-      setState(() {
-        _name = '';
-        _iconB64 = '';
-      });
-      await _save();
+      name = '';
+      iconB64 = '';
+      _apply(name, iconB64);
+      await _saveValues(name, iconB64);
+      toast('已恢复默认');
     }
   }
 
   Widget _iconWidget() {
+    if (_iconB64.startsWith('http')) {
+      return ClipOval(
+        child: CoverImage(
+            url: _iconB64,
+            width: 44,
+            height: 44,
+            fit: BoxFit.cover,
+            hdUpgrade: false,
+            cacheWidth: 240,
+            cacheDirName: 'icon_cache',
+            placeholder: Icon(widget.icon, color: widget.color, size: 36)),
+      );
+    }
     if (_iconB64.isNotEmpty) {
       try {
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(9),
+        return ClipOval(
           child: Image.memory(base64Decode(_iconB64),
-              width: 36, height: 36, fit: BoxFit.cover),
+              width: 44, height: 44, fit: BoxFit.cover),
         );
       } catch (_) {}
     }
     if (widget.iconKey != null) {
       return BrandIcon(widget.iconKey!,
-          size: 36,
-          fallback: Icon(widget.icon, color: widget.color, size: 32));
+          size: 44,
+          fallback: Icon(widget.icon, color: widget.color, size: 36));
     }
-    return Icon(widget.icon, color: widget.color, size: 32);
+    return Icon(widget.icon, color: widget.color, size: 36);
+  }
+
+  static String _fmtBytes(int b) {
+    if (b <= 0) return '0';
+    const units = ['B', 'K', 'M', 'G', 'T', 'P'];
+    var v = b.toDouble();
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    final text = v >= 100
+        ? v.toStringAsFixed(0)
+        : v.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '');
+    return '$text${units[i]}';
+  }
+
+  static String _relative(int ms) {
+    if (ms <= 0) return '未打开';
+    final diff = DateTime.now().millisecondsSinceEpoch - ms;
+    if (diff < 60 * 1000) return '刚刚';
+    if (diff < 3600 * 1000) return '${diff ~/ (60 * 1000)}分钟前';
+    if (diff < 24 * 3600 * 1000) return '${diff ~/ (3600 * 1000)}小时前';
+    if (diff < 30 * 24 * 3600 * 1000) {
+      return '${diff ~/ (24 * 3600 * 1000)}天前';
+    }
+    if (diff < 365 * 24 * 3600 * 1000) {
+      return '${diff ~/ (30 * 24 * 3600 * 1000)}月前';
+    }
+    return '${diff ~/ (365 * 24 * 3600 * 1000)}年前';
   }
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tint = widget.color;
+    final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
+    final sub = fg.withValues(alpha: 0.62);
+
+    // 状态点与中下行：网盘看登录态/容量，其余用副信息。
+    bool? online;
+    var mid = widget.subtitle;
+    var relative = '';
+    final k = widget.cloudKind;
+    if (k != null) {
+      if (!_cloudReady) {
+        mid = '';
+      } else if (!CloudDrives.loggedIn(k)) {
+        online = false;
+        mid = '未登录';
+      } else if (CloudDrives.authExpired(k)) {
+        online = false;
+        mid = '登录已过期';
+      } else {
+        online = true;
+        final q = CloudDrives.cachedQuota(k);
+        mid = q != null
+            ? '${_fmtBytes(q.used)} / ${_fmtBytes(q.total)}'
+            : '已登录';
+      }
+      if (_cloudReady) relative = _relative(CloudDrives.lastOpenedMs(k));
+    } else if (widget.guangya) {
+      if (!_cloudReady) {
+        mid = '';
+      } else {
+        online = Guangya.loggedIn;
+        mid = Guangya.loggedIn ? '已登录' : '未登录';
+      }
+    }
+
     return GestureDetector(
       onTap: widget.onTap,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
+        padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
         decoration: BoxDecoration(
-          color: cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(22),
+          borderRadius: BorderRadius.circular(26),
+          gradient: LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: dark
+                ? [
+                    Color.alphaBlend(
+                        tint.withValues(alpha: 0.16),
+                        const Color(0xFF1B1C1E)),
+                    Color.alphaBlend(
+                        tint.withValues(alpha: 0.42),
+                        const Color(0xFF141516)),
+                  ]
+                : [
+                    Color.alphaBlend(tint.withValues(alpha: 0.10), Colors.white),
+                    Color.alphaBlend(tint.withValues(alpha: 0.22), Colors.white),
+                  ],
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Expanded(
-                child: Text(_name.isEmpty ? widget.title : _name,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        fontSize: widget.titleSize,
-                        height: 1.15,
-                        fontWeight: FontWeight.w700)),
+                child: Row(children: [
+                  Flexible(
+                    child: Text(_name.isEmpty ? widget.title : _name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            color: fg,
+                            fontSize: 17,
+                            height: 1.15,
+                            fontWeight: FontWeight.w600)),
+                  ),
+                  if (online != null) ...[
+                    const SizedBox(width: 5),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Container(
+                        width: 7,
+                        height: 7,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: online
+                              ? const Color(0xFF2ECC71)
+                              : const Color(0xFFE5484D),
+                        ),
+                      ),
+                    ),
+                  ],
+                ]),
               ),
               const SizedBox(width: 8),
-              SizedBox(width: 36, height: 36, child: Center(child: _iconWidget())),
+              SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: Center(
+                      child: AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 260),
+                    transitionBuilder: (child, anim) => ScaleTransition(
+                        scale: anim,
+                        child: FadeTransition(opacity: anim, child: child)),
+                    child: KeyedSubtree(
+                        key: ValueKey(_iconB64.hashCode),
+                        child: _iconWidget()),
+                  ))),
             ]),
             const Spacer(),
+            if (mid.isNotEmpty)
+              Text(mid,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: sub, fontSize: 14)),
+            const SizedBox(height: 4),
             Row(children: [
               Expanded(
-                child: Text(widget.subtitle,
+                child: Text(widget.footerLeft,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style:
-                        TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
+                    style: TextStyle(color: sub, fontSize: 13)),
               ),
+              if (relative.isNotEmpty)
+                Text(relative, style: TextStyle(color: sub, fontSize: 13)),
+              const SizedBox(width: 2),
+              // ⋯ 点击区放大到 36×28（旧版只有图标大小，点不准
+              // 也像没反应）；长按卡片同样弹此菜单。
               InkWell(
                 onTap: showMenu,
                 borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding: const EdgeInsets.all(2),
-                  child: Icon(Icons.more_horiz,
-                      size: 18, color: cs.onSurfaceVariant),
+                child: SizedBox(
+                  width: 36,
+                  height: 28,
+                  child: Icon(Icons.more_horiz, size: 20, color: sub),
                 ),
               ),
             ]),
@@ -494,10 +845,19 @@ class _LibraryCardState extends State<_LibraryCard> {
   }
 }
 
+/// 卡片 State 的 GlobalKey 按 id 缓存复用。旧写法每次 build 都
+/// 新建 GlobalKey，父页任何一次 setState（在线探测、容量刷新）
+/// 都会销毁全部卡片 State：自定义名/图标闪回默认、打开着的
+/// 编辑菜单动作被吞。缓存后 State 跨重建保留。
+final _cardKeys = <String, GlobalKey<_LibraryCardState>>{};
+
 LibraryGridItem _item(String id, IconData icon, Color color, String title,
     String subtitle, VoidCallback onTap,
-    {String? iconKey, double titleSize = 16}) {
-  final key = GlobalKey<_LibraryCardState>();
+    {String? iconKey,
+    String footerLeft = '',
+    CloudKind? cloudKind,
+    bool guangya = false}) {
+  final key = _cardKeys.putIfAbsent(id, () => GlobalKey<_LibraryCardState>());
   return LibraryGridItem(
     id,
     _LibraryCard(
@@ -509,7 +869,9 @@ LibraryGridItem _item(String id, IconData icon, Color color, String title,
         subtitle: subtitle,
         onTap: onTap,
         iconKey: iconKey,
-        titleSize: titleSize),
+        footerLeft: footerLeft,
+        cloudKind: cloudKind,
+        guangya: guangya),
     onMenu: () => key.currentState?.showMenu(),
   );
 }
