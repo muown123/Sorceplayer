@@ -74,7 +74,7 @@ dependencies:
 # CI Android SDK 无 platform-36 时报 package android.* does not exist；
 # 固定 1.3.7（compileSdk 31，与现有 CI 兼容，libmpv 功能一致）。
 dependency_overrides:
-  media_kit_libs_android_video: 1.3.7
+  media_kit_libs_android_video: 1.3.8
 
 dev_dependencies:
   flutter_test:
