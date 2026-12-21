@@ -149,9 +149,21 @@ class LiveParser {
           final base = unesc(m.group(1)!);
           if (base.isEmpty) continue;
           final anti = unesc(m.group(3)!);
-          final url =
+          var url =
               '$base/${stream.group(1)}.${m.group(2)}${anti.isEmpty ? '' : '?$anti'}';
-          return (url: url, headers: {'User-Agent': ua, 'Referer': page});
+          // http 清单 AVPlayer 报 unsafe URL，虎牙 CDN 支持 https 直接升。
+          if (url.startsWith('http://')) url = 'https://${url.substring(7)}';
+          // 首个 CDN 可能 403（实测 al 403、tx/hs 200）：逐个探活取可用。
+          try {
+            final r = await client.getUrl(Uri.parse(url));
+            r.headers.set('User-Agent', ua);
+            r.headers.set('Referer', page);
+            final pr = await r.close().timeout(const Duration(seconds: 8));
+            await pr.drain<void>();
+            if (pr.statusCode == 200) {
+              return (url: url, headers: {'User-Agent': ua, 'Referer': page});
+            }
+          } catch (_) {}
         }
       }
       // 通用嗅探：页面内直链（m3u8 优先，其次 mp4/flv）

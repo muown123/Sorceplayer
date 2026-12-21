@@ -7,6 +7,7 @@ import '../models/models.dart';
 import '../screens/group_picker.dart';
 import '../screens/site_page.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/option_sheet.dart';
 import 'cloud_drives.dart';
 import 'site_cache.dart';
 import 'store.dart';
@@ -414,43 +415,36 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
   Future<void> _subMenu(Subscription sub) async {
     final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-            title: Text(sub.name,
-                style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text(_subReason(sub).isEmpty
-                ? _subSubtitle(sub)
-                : _subReason(sub)),
+      builder: (ctx) => OptionSheetBody(title: sub.name, children: [
+        OptionTile(
+          icon: Icons.open_in_new,
+          title: sub.enabled ? '打开源列表' : '开启并打开',
+          subtitle:
+              _subReason(sub).isEmpty ? _subSubtitle(sub) : _subReason(sub),
+          onTap: () => Navigator.pop(ctx, 'open'),
+        ),
+        if (sub.enabled)
+          OptionTile(
+            icon: Icons.refresh,
+            title: '刷新订阅',
+            subtitle: '重新拉取，更新源数与状态',
+            onTap: () => Navigator.pop(ctx, 'refresh'),
           ),
-          ListTile(
-            leading: const Icon(Icons.open_in_new),
-            title: Text(sub.enabled ? '打开源列表' : '开启并打开'),
-            onTap: () => Navigator.pop(ctx, 'open'),
-          ),
-          if (sub.enabled)
-            ListTile(
-              leading: const Icon(Icons.refresh),
-              title: const Text('刷新订阅'),
-              subtitle: const Text('重新拉取，更新源数与状态'),
-              onTap: () => Navigator.pop(ctx, 'refresh'),
-            ),
-          ListTile(
-            leading: Icon(sub.enabled
-                ? Icons.toggle_off_outlined
-                : Icons.toggle_on_outlined),
-            title: Text(sub.enabled ? '关闭订阅' : '开启订阅'),
-            onTap: () => Navigator.pop(ctx, 'toggle'),
-          ),
-          ListTile(
-            leading: Icon(Icons.delete_outline,
-                color: Theme.of(ctx).colorScheme.error),
-            title: const Text('删除订阅'),
-            subtitle: const Text('连同源变量/Cookie/相关网盘授权一并清理'),
-            onTap: () => Navigator.pop(ctx, 'delete'),
-          ),
-        ]),
-      ),
+        OptionTile(
+          icon: sub.enabled
+              ? Icons.toggle_off_outlined
+              : Icons.toggle_on_outlined,
+          title: sub.enabled ? '关闭订阅' : '开启订阅',
+          onTap: () => Navigator.pop(ctx, 'toggle'),
+        ),
+        OptionTile(
+          icon: Icons.delete_outline,
+          title: '删除订阅',
+          subtitle: '连同源变量/Cookie/相关网盘授权一并清理',
+          destructive: true,
+          onTap: () => Navigator.pop(ctx, 'delete'),
+        ),
+      ]),
     );
     if (!mounted || action == null) return;
     switch (action) {
