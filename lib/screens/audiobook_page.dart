@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import '../services/cover_image.dart';
 
@@ -5,7 +6,9 @@ import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 
+import '../services/ai_tts.dart';
 import '../services/media_sources.dart';
+import '../services/podcast_store.dart';
 import '../services/store.dart';
 import '../widgets/glass.dart';
 import 'media_pages.dart';
@@ -24,6 +27,25 @@ Future<void> _saveAudioProgress(Map<String, dynamic> entry) async {
     ..removeWhere((e) => e['key'] == entry['key'])
     ..insert(0, entry);
   await Store.saveJsonList(_audioProgressKey, list.take(20).toList());
+}
+
+/// 应用声音列表选的系统声音；没选时显式应用系统默认声音
+/// （原生引擎是单例，之前设过的自定义声音不会自动清掉）。
+Future<void> _applySystemVoice(FlutterTts tts) async {
+  final voice = await AiTtsStore.loadSystemVoice();
+  try {
+    if (voice != null) {
+      await tts.setVoice({'name': voice.name, 'locale': voice.locale});
+      return;
+    }
+    final def = await tts.getDefaultVoice;
+    if (def is Map && '${def['name'] ?? ''}'.isNotEmpty) {
+      await tts.setVoice({
+        'name': '${def['name']}',
+        'locale': '${def['locale'] ?? ''}',
+      });
+    }
+  } catch (_) {}
 }
 
 Widget _bookCover(String url, {double width = 54, double height = 72}) {
@@ -68,6 +90,13 @@ class _AudiobookPageState extends State<AudiobookPage> {
   List<MediaPlugin> _plugins = [];
   List<MediaSourceEntry> _entries = [];
   final List<String> _pluginOrigins = [];
+  List<MediaSourceEntry> _pluginEntries = [];
+
+  /// 音乐>播客节目（OPML 分流/单播客源展开），与听书源分开列，
+  /// 每节目可关闭（变暗、不刷新、不进新单集，保留已有单集）。
+  List<MediaPlugin> _podcasts = [];
+  List<MediaSourceEntry> _podcastEntries = [];
+  Set<String> _closedPodcasts = {};
 
   @override
   void initState() {
@@ -102,11 +131,13 @@ class _AudiobookPageState extends State<AudiobookPage> {
       ];
       _plugins = [];
       _pluginOrigins.clear();
+      _pluginEntries = [];
       for (final e in _entries.where((e) => e.enabled)) {
         try {
           final expanded = await MediaSources.expand(e);
           _plugins.addAll(expanded);
           _pluginOrigins.addAll(List.filled(expanded.length, e.origin));
+          _pluginEntries.addAll(List.filled(expanded.length, e));
         } catch (_) {}
       }
       // 点播源点进来的那个源排最前，方便直接点开。
@@ -119,6 +150,20 @@ class _AudiobookPageState extends State<AudiobookPage> {
             return aHit != bHit ? aHit - bHit : a - b;
           });
         _plugins = [for (final i in order) _plugins[i]];
+        _pluginEntries = [for (final i in order) _pluginEntries[i]];
+      }
+      // 音乐>播客：OPML 条目展开成节目、单播客源一个节目。
+      _closedPodcasts = await PodcastStore.loadClosed();
+      final musicEntries = await MediaSources.load(MediaKind.music);
+      _podcasts = [];
+      _podcastEntries = [];
+      for (final e in musicEntries.where((e) =>
+          e.enabled && (e.format == 'podcast' || e.format == 'opml'))) {
+        try {
+          final expanded = await MediaSources.expand(e);
+          _podcasts.addAll(expanded);
+          _podcastEntries.addAll(List.filled(expanded.length, e));
+        } catch (_) {}
       }
     } catch (_) {}
     if (mounted) setState(() => _loading = false);
@@ -193,6 +238,94 @@ class _AudiobookPageState extends State<AudiobookPage> {
     ).then((_) => _load());
   }
 
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /// 关闭/开启一个播客节目。关闭前先确保已有单集快照在
+  /// （没快照就拉一次保存），关闭后不刷新、不进新单集，
+  /// 已有单集与播放进度保留；开启后恢复刷新。
+  Future<void> _togglePodcast(MediaPlugin plugin, bool open) async {
+    if (!open) {
+      final snap = await PodcastStore.loadSnapshot(plugin.manifestUrl);
+      if (snap == null || snap.episodes.isEmpty) {
+        _toast('正在保存「${plugin.name}」已有单集…');
+        var saved = false;
+        try {
+          // detail 拉取会顺手写快照（节目尚未关闭）
+          final d =
+              await IdjMedia(plugin).detail(plugin.manifestUrl);
+          saved = d.chapters.isNotEmpty;
+        } catch (_) {}
+        if (!saved && mounted) {
+          final ok = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('关闭节目'),
+              content: Text(
+                  '「${plugin.name}」暂时拉不到单集，关闭后将没有已有单集可听，仍要关闭吗？'),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(ctx, false),
+                    child: const Text('取消')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(ctx, true),
+                    child: const Text('仍要关闭')),
+              ],
+            ),
+          );
+          if (ok != true) return;
+        }
+      }
+    }
+    await PodcastStore.setClosed(plugin.manifestUrl, !open);
+    MediaSources.invalidateCaches();
+    IdjMedia.clearResultCache();
+    _toast(open
+        ? '已开启「${plugin.name}」，将恢复刷新新单集'
+        : '已关闭「${plugin.name}」：不刷新、不进新单集，已有单集保留');
+    await _load();
+  }
+
+  /// 播客节目行：关闭时变暗，右侧开关控制关闭/开启。
+  Widget _podcastTile(
+      MediaPlugin p, MediaSourceEntry entry, MediaKind kind) {
+    final closed = _closedPodcasts.contains(p.manifestUrl);
+    final cs = Theme.of(context).colorScheme;
+    return Opacity(
+      opacity: closed ? 0.45 : 1,
+      child: ListTile(
+        leading: const Icon(Icons.podcasts),
+        title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Text(
+          closed
+              ? '已关闭 · 不刷新 · 已有单集保留'
+              : (p.description.isEmpty ? '播客' : p.description),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+        trailing: Switch(
+          value: !closed,
+          onChanged: (v) => _togglePodcast(p, v),
+        ),
+        onTap: () => Navigator.push(
+          context,
+          MaterialPageRoute(
+            builder: (_) => MediaHomePage(
+              kind: kind,
+              audiobook: kind == MediaKind.audiobook,
+              initialPlugin: p,
+              onlyEntry: entry,
+            ),
+          ),
+        ).then((_) => _load()),
+      ),
+    );
+  }
+
   Widget _sectionTitle(String title, {Widget? trailing}) => Padding(
         padding: const EdgeInsets.fromLTRB(16, 22, 16, 10),
         child: Row(
@@ -210,7 +343,19 @@ class _AudiobookPageState extends State<AudiobookPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Scaffold(
-      appBar: AppBar(title: const Text('听书')),
+      appBar: AppBar(
+        title: const Text('听书'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.record_voice_over_outlined),
+            tooltip: '朗读声音（系统 TTS / AI 语音）',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const VoiceSettingsPage()),
+            ),
+          ),
+        ],
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
@@ -269,6 +414,18 @@ class _AudiobookPageState extends State<AudiobookPage> {
                       trailing: const Icon(Icons.headphones_outlined),
                       onTap: () => _openBook(e),
                     ),
+                  if (_podcasts.isNotEmpty) ...[
+                    _sectionTitle('播客'),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                      child: Text('音乐 > 播客节目，开关关闭后变暗、不刷新、不进新单集，已有单集保留',
+                          style: TextStyle(
+                              color: cs.onSurfaceVariant, fontSize: 13)),
+                    ),
+                    for (var i = 0; i < _podcasts.length; i++)
+                      _podcastTile(
+                          _podcasts[i], _podcastEntries[i], MediaKind.music),
+                  ],
                   _sectionTitle('听书源',
                       trailing: TextButton.icon(
                         icon: const Icon(Icons.add, size: 18),
@@ -289,30 +446,39 @@ class _AudiobookPageState extends State<AudiobookPage> {
                               : '已保存 ${_entries.length} 个源，但没有可用的',
                           style: TextStyle(color: cs.onSurfaceVariant)),
                     ),
-                  for (final p in _plugins)
-                    ListTile(
-                      leading: Icon(
-                          p.audio ? Icons.podcasts : Icons.menu_book_outlined),
-                      title: Text(p.name,
-                          maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: Text(
-                        p.audio ? '有声书源 · 章节音频播放' : '小说源 · TTS 朗读',
-                        style: TextStyle(color: cs.onSurfaceVariant),
-                      ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => MediaHomePage(
-                            kind: p.format == 'ctts'
-                                ? MediaKind.audiobook
-                                : MediaKind.novel,
-                            audiobook: true,
-                            initialPlugin: p,
-                          ),
+                  for (var i = 0; i < _plugins.length; i++)
+                    if (_plugins[i].format == 'podcast' &&
+                        i < _pluginEntries.length)
+                      // 存量听书名下的播客节目同样可关闭
+                      _podcastTile(_plugins[i], _pluginEntries[i],
+                          MediaKind.audiobook)
+                    else
+                      ListTile(
+                        leading: Icon(_plugins[i].audio
+                            ? Icons.podcasts
+                            : Icons.menu_book_outlined),
+                        title: Text(_plugins[i].name,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(
+                          _plugins[i].audio
+                              ? '有声书源 · 章节音频播放'
+                              : '小说源 · TTS 朗读',
+                          style: TextStyle(color: cs.onSurfaceVariant),
                         ),
-                      ).then((_) => _load()),
-                    ),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => MediaHomePage(
+                              kind: _plugins[i].format == 'ctts'
+                                  ? MediaKind.audiobook
+                                  : MediaKind.novel,
+                              audiobook: true,
+                              initialPlugin: _plugins[i],
+                            ),
+                          ),
+                        ).then((_) => _load()),
+                      ),
                 ],
               ),
             ),
@@ -320,7 +486,372 @@ class _AudiobookPageState extends State<AudiobookPage> {
   }
 }
 
+/// 朗读声音设置：系统 TTS（可选系统声音）/ AI 语音
+/// （MiMo / 豆包 / OpenAI / 自定义 OpenAI 兼容，配置与
+/// 密钥只存本机，测试语音真发请求播放）。
+class VoiceSettingsPage extends StatefulWidget {
+  const VoiceSettingsPage({super.key});
+
+  @override
+  State<VoiceSettingsPage> createState() => _VoiceSettingsPageState();
+}
+
+class _VoiceSettingsPageState extends State<VoiceSettingsPage> {
+  final FlutterTts _tts = FlutterTts();
+  final AiTtsPlayer _aiPlayer = AiTtsPlayer();
+  final _baseCtl = TextEditingController();
+  final _modelCtl = TextEditingController();
+  final _voiceCtl = TextEditingController();
+  final _keyCtl = TextEditingController();
+
+  bool _loading = true;
+  bool _testing = false;
+  bool _showKey = false;
+  String _engine = aiTtsEngineSystem;
+  String _providerId = aiTtsProviders.first.id;
+  String? _status;
+  List<({String name, String locale})> _systemVoices = [];
+  ({String name, String locale})? _selectedVoice;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _tts.stop();
+    _aiPlayer.stop();
+    _baseCtl.dispose();
+    _modelCtl.dispose();
+    _voiceCtl.dispose();
+    _keyCtl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    _engine = await AiTtsStore.loadEngine();
+    _providerId = await AiTtsStore.loadProviderId();
+    _selectedVoice = await AiTtsStore.loadSystemVoice();
+    await _loadConfigIntoFields(_providerId);
+    try {
+      final raw = await _tts.getVoices;
+      final voices = <({String name, String locale})>[];
+      if (raw is List) {
+        for (final v in raw) {
+          if (v is Map) {
+            final name = '${v['name'] ?? ''}'.trim();
+            final locale = '${v['locale'] ?? ''}'.trim();
+            if (name.isNotEmpty) voices.add((name: name, locale: locale));
+          }
+        }
+      }
+      // 中文声音优先展示；没有中文声音时展示全部。
+      final zh = voices
+          .where((v) =>
+              v.locale.toLowerCase().startsWith('zh') ||
+              v.locale.toLowerCase().contains('cn') ||
+              v.locale.toLowerCase().contains('tw') ||
+              v.locale.toLowerCase().contains('hk'))
+          .toList();
+      _systemVoices = zh.isNotEmpty ? zh : voices;
+    } catch (_) {
+      _systemVoices = [];
+    }
+    if (mounted) setState(() => _loading = false);
+  }
+
+  Future<void> _loadConfigIntoFields(String providerId) async {
+    final cfg = await AiTtsStore.loadConfig(providerId);
+    _baseCtl.text = cfg.baseUrl;
+    _modelCtl.text = cfg.model;
+    _voiceCtl.text = cfg.voice;
+    _keyCtl.text = cfg.apiKey;
+  }
+
+  AiTtsConfig _configFromFields() => AiTtsConfig(
+        providerId: _providerId,
+        baseUrl: _baseCtl.text.trim(),
+        model: _modelCtl.text.trim(),
+        voice: _voiceCtl.text.trim(),
+        apiKey: _keyCtl.text.trim(),
+      );
+
+  Future<void> _saveAiConfig({bool toast = true}) async {
+    await AiTtsStore.saveProviderId(_providerId);
+    await AiTtsStore.saveConfig(_configFromFields());
+    if (toast && mounted) {
+      setState(() => _status = 'AI 语音配置已保存（仅本机）');
+    }
+  }
+
+  Future<void> _switchProvider(String id) async {
+    if (id == _providerId) return;
+    await _saveAiConfig(toast: false); // 先存当前服务商的填写
+    _providerId = id;
+    await AiTtsStore.saveProviderId(id);
+    await _loadConfigIntoFields(id);
+    if (mounted) setState(() => _status = null);
+  }
+
+  Future<void> _testSystemVoice() async {
+    if (_testing) return;
+    setState(() {
+      _testing = true;
+      _status = '正在用系统声音测试…';
+    });
+    try {
+      await _tts.stop();
+      await _tts.setLanguage('zh-CN');
+      await _tts.awaitSpeakCompletion(true);
+      await _applySystemVoice(_tts);
+      await _tts.speak('你好，这是系统语音测试。');
+      if (mounted) setState(() => _status = '系统声音测试完成');
+    } catch (e) {
+      if (mounted) setState(() => _status = '系统声音测试失败：$e');
+    }
+    if (mounted) setState(() => _testing = false);
+  }
+
+  Future<void> _testAiVoice() async {
+    if (_testing) return;
+    await _saveAiConfig(toast: false);
+    final cfg = _configFromFields();
+    if (!cfg.isComplete) {
+      setState(() => _status = '请先填完整：缺${cfg.missing}');
+      return;
+    }
+    setState(() {
+      _testing = true;
+      _status = '正在请求 ${cfg.provider.label} 合成测试语音…';
+    });
+    try {
+      final file = await AiTts.synthesizeToFile(
+          cfg, '你好，这是 AI 语音测试，听起来怎么样？');
+      if (!mounted) return;
+      setState(() => _status = '合成成功，正在播放…');
+      await _aiPlayer.playFile(file);
+      if (mounted) setState(() => _status = 'AI 语音测试成功');
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status =
+            'AI 语音测试失败：${'$e'.replaceFirst('Exception: ', '')}');
+      }
+    }
+    if (mounted) setState(() => _testing = false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final provider = aiTtsProviderById(_providerId);
+    return Scaffold(
+      appBar: AppBar(title: const Text('朗读声音')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: centeredPadding(context, maxWidth: 640, bottom: 32),
+              children: [
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+                  child: Text('声音列表',
+                      style:
+                          TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+                ),
+                RadioListTile<String>(
+                  value: aiTtsEngineSystem,
+                  groupValue: _engine,
+                  title: const Text('系统 TTS'),
+                  subtitle: Text(_selectedVoice == null
+                      ? '系统默认声音'
+                      : '${_selectedVoice!.name} · ${_selectedVoice!.locale}'),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    setState(() => _engine = v);
+                    await AiTtsStore.saveEngine(v);
+                  },
+                ),
+                RadioListTile<String>(
+                  value: aiTtsEngineAi,
+                  groupValue: _engine,
+                  title: const Text('AI 语音'),
+                  subtitle: Text(
+                      '${provider.label}${_modelCtl.text.trim().isEmpty ? '' : ' · ${_modelCtl.text.trim()}'}${_voiceCtl.text.trim().isEmpty ? '' : ' · ${_voiceCtl.text.trim()}'}'),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    setState(() => _engine = v);
+                    await AiTtsStore.saveEngine(v);
+                  },
+                ),
+                const Divider(),
+                if (_engine == aiTtsEngineSystem) ...[
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 8, 16, 4),
+                    child: Text('系统声音',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w600)),
+                  ),
+                  RadioListTile<String>(
+                    value: '',
+                    groupValue: _selectedVoice?.name ?? '',
+                    title: const Text('系统默认'),
+                    onChanged: (_) async {
+                      setState(() => _selectedVoice = null);
+                      await AiTtsStore.saveSystemVoice('', '');
+                    },
+                  ),
+                  if (_systemVoices.isEmpty)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Text('没有读到系统声音列表，使用系统默认声音朗读',
+                          style: TextStyle(color: cs.onSurfaceVariant)),
+                    ),
+                  for (final v in _systemVoices)
+                    RadioListTile<String>(
+                      value: v.name,
+                      groupValue: _selectedVoice?.name ?? '',
+                      title: Text(v.name,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: v.locale.isEmpty ? null : Text(v.locale),
+                      onChanged: (_) async {
+                        setState(() => _selectedVoice = v);
+                        await AiTtsStore.saveSystemVoice(v.name, v.locale);
+                      },
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: FilledButton.icon(
+                      onPressed: _testing ? null : _testSystemVoice,
+                      icon: const Icon(Icons.play_arrow),
+                      label: const Text('测试语音'),
+                    ),
+                  ),
+                ] else ...[
+                  const Padding(
+                    padding: EdgeInsets.fromLTRB(16, 8, 16, 8),
+                    child: Text('AI 语音配置',
+                        style: TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w600)),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final p in aiTtsProviders)
+                          ChoiceChip(
+                            label: Text(p.label),
+                            selected: p.id == _providerId,
+                            onSelected: (_) => _switchProvider(p.id),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (provider.note.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                      child: Text(provider.note,
+                          style: TextStyle(
+                              color: cs.onSurfaceVariant, fontSize: 13)),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                    child: Column(
+                      children: [
+                        TextField(
+                          controller: _baseCtl,
+                          decoration: const InputDecoration(
+                            labelText: '接口地址',
+                            hintText: 'https://api.openai.com/v1',
+                            border: OutlineInputBorder(),
+                          ),
+                          keyboardType: TextInputType.url,
+                          autocorrect: false,
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _modelCtl,
+                          decoration: const InputDecoration(
+                            labelText: '模型',
+                            border: OutlineInputBorder(),
+                          ),
+                          autocorrect: false,
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _voiceCtl,
+                          decoration: const InputDecoration(
+                            labelText: '音色',
+                            border: OutlineInputBorder(),
+                          ),
+                          autocorrect: false,
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _keyCtl,
+                          decoration: InputDecoration(
+                            labelText: 'API 密钥（仅存本机，不同步）',
+                            border: const OutlineInputBorder(),
+                            suffixIcon: IconButton(
+                              icon: Icon(_showKey
+                                  ? Icons.visibility_off_outlined
+                                  : Icons.visibility_outlined),
+                              tooltip: _showKey ? '隐藏密钥' : '显示密钥',
+                              onPressed: () =>
+                                  setState(() => _showKey = !_showKey),
+                            ),
+                          ),
+                          obscureText: !_showKey,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: OutlinedButton(
+                            onPressed: () => _saveAiConfig(),
+                            child: const Text('保存配置'),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: FilledButton.icon(
+                            onPressed: _testing ? null : _testAiVoice,
+                            icon: _testing
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2))
+                                : const Icon(Icons.play_arrow),
+                            label: const Text('测试语音'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (_status != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+                    child: Text(_status!,
+                        style: TextStyle(color: cs.onSurfaceVariant)),
+                  ),
+              ],
+            ),
+    );
+  }
+}
+
 /// TTS 朗读播放页：当前段落高亮、语速、自动下一章、进度保存。
+/// 声音可选系统 TTS / AI 语音（逐段合成播放，失败回退系统）。
 class TtsPlayerPage extends StatefulWidget {
   final MediaPlugin plugin;
   final String itemId;
@@ -351,6 +882,7 @@ class TtsPlayerPage extends StatefulWidget {
 
 class _TtsPlayerPageState extends State<TtsPlayerPage> {
   final FlutterTts _tts = FlutterTts();
+  final AiTtsPlayer _aiPlayer = AiTtsPlayer();
   late int _index = widget.index;
   List<String> _paragraphs = [];
   List<({int para, String text})> _chunks = [];
@@ -364,6 +896,13 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
   final _scrollCtl = ScrollController();
   final Map<int, GlobalKey> _paraKeys = {};
 
+  /// 朗读引擎：system / ai；AI 配置与逐段合成预取。
+  String _engine = aiTtsEngineSystem;
+  AiTtsConfig? _aiCfg;
+  bool _aiFailed = false;
+  bool _aiBusy = false;
+  final Map<int, Future<File>> _aiPrefetch = {};
+
   MediaChapter get _chapter => widget.chapters[_index];
 
   @override
@@ -374,13 +913,24 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
         setState(() => _rate = r);
       }
     });
-    _loadChapter(autoplay: true, initialChunk: widget.initialChunk);
+    _loadVoiceChoice().then((_) {
+      if (mounted) {
+        _loadChapter(autoplay: true, initialChunk: widget.initialChunk);
+      }
+    });
+  }
+
+  Future<void> _loadVoiceChoice() async {
+    _engine = await AiTtsStore.loadEngine();
+    _aiCfg = await AiTtsStore.loadCurrentConfig();
+    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
     _gen++;
     _tts.stop();
+    _aiPlayer.stop();
     _saveProgress();
     _scrollCtl.dispose();
     super.dispose();
@@ -390,6 +940,8 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
     if (_ttsReady) return;
     await _tts.setLanguage('zh-CN');
     await _tts.awaitSpeakCompletion(true);
+    // 声音列表里选的系统声音（没选显式应用系统默认）
+    await _applySystemVoice(_tts);
     if (Platform.isIOS) {
       // 后台/锁屏朗读：playback 类别（另需 Info.plist UIBackgroundModes audio）
       await _tts.setSharedInstance(true);
@@ -448,6 +1000,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
       _chunks = _splitChunks();
       _pos = initialChunk.clamp(0, _chunks.length - 1);
       _paraKeys.clear();
+      _aiPrefetch.clear();
     } catch (e) {
       _error = '$e';
     }
@@ -486,6 +1039,31 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
     }
   }
 
+  void _toast(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  /// 第 i 段 AI 合成（预取缓存：播当前段时下一段已在合成，
+  /// 段间停顿只剩播放切换）。失败的 Future 挂空处理防
+  /// 未等待时报 unhandled，真正 await 时仍抛给朗读循环。
+  Future<File> _aiFileFor(int i) {
+    return _aiPrefetch.putIfAbsent(i, () {
+      final cfg = _aiCfg;
+      final Future<File> future = cfg == null
+          ? Future.error(Exception('AI 语音未配置'))
+          : AiTts.synthesizeToFile(cfg, _chunks[i].text, speed: _rate);
+      unawaited(future.catchError((_) => File('')));
+      return future;
+    });
+  }
+
+  Future<void> _stopSpeech() async {
+    await _aiPlayer.stop();
+    await _tts.stop();
+  }
+
   Future<void> _play() async {
     if (_chunks.isEmpty) return;
     await _initTts();
@@ -502,7 +1080,30 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
         WidgetsBinding.instance
             .addPostFrameCallback((_) => _scrollToCurrent());
       }
-      await _tts.speak(_chunks[_pos].text);
+      final text = _chunks[_pos].text;
+      if (_engine == aiTtsEngineAi && !_aiFailed) {
+        // AI 语音：逐段合成播放；失败回退系统 TTS 并提示，
+        // 本页不再逐段重试 AI（改配置后重进/换声音再试）。
+        try {
+          if (mounted) setState(() => _aiBusy = true);
+          final file = await _aiFileFor(_pos);
+          if (gen != _gen || !mounted) return;
+          if (mounted) setState(() => _aiBusy = false);
+          if (_pos + 1 < _chunks.length) {
+            unawaited(_aiFileFor(_pos + 1).catchError((_) => File('')));
+          }
+          await _aiPlayer.playFile(file);
+        } catch (e) {
+          if (gen != _gen || !mounted) return;
+          _aiFailed = true;
+          if (mounted) setState(() => _aiBusy = false);
+          _toast(
+              'AI 语音失败，已回退系统 TTS：${'$e'.replaceFirst('Exception: ', '')}');
+          await _tts.speak(text);
+        }
+      } else {
+        await _tts.speak(text);
+      }
       if (gen != _gen || !mounted) return;
       _pos++;
       if (_pos % 5 == 0) _saveProgress();
@@ -519,9 +1120,14 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
 
   Future<void> _pause() async {
     _gen++;
-    await _tts.stop();
+    await _stopSpeech();
     _saveProgress();
-    if (mounted) setState(() => _playing = false);
+    if (mounted) {
+      setState(() {
+        _playing = false;
+        _aiBusy = false;
+      });
+    }
   }
 
   Future<void> _cycleRate() async {
@@ -529,9 +1135,10 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
     final next = rates[(rates.indexOf(_rate) + 1) % rates.length];
     setState(() => _rate = next);
     await Store.saveTtsRate(next);
+    _aiPrefetch.clear(); // AI 语速变了，预取作废重合成
     if (_playing) {
       _gen++;
-      await _tts.stop();
+      await _stopSpeech();
       await _play();
     }
   }
@@ -540,9 +1147,24 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
     if (i < 0 || i >= widget.chapters.length) return;
     final wasPlaying = _playing;
     _gen++;
-    await _tts.stop();
+    await _stopSpeech();
     _index = i;
     await _loadChapter(autoplay: wasPlaying);
+  }
+
+  /// 打开声音列表（系统 TTS / AI 语音）：先暂停，回来按
+  /// 新选择继续（点播放），AI 失败标记重置可重试。
+  Future<void> _openVoiceSettings() async {
+    if (_playing) await _pause();
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const VoiceSettingsPage()),
+    );
+    _aiFailed = false;
+    _aiPrefetch.clear();
+    _ttsReady = false; // 系统声音可能换了，下次播放重新应用
+    await _loadVoiceChoice();
   }
 
   @override
@@ -554,6 +1176,13 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
       appBar: AppBar(
         title: Text(widget.title,
             maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.record_voice_over_outlined),
+            tooltip: '声音（系统 TTS / AI 语音）',
+            onPressed: _openVoiceSettings,
+          ),
+        ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
@@ -589,7 +1218,7 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
                                         fontWeight: FontWeight.w600)),
                                 const SizedBox(height: 4),
                                 Text(
-                                    '第 ${_pos + 1} / ${_chunks.length} 段 · ${_index + 1} / ${widget.chapters.length} 章',
+                                    '第 ${_pos + 1} / ${_chunks.length} 段 · ${_index + 1} / ${widget.chapters.length} 章 · ${_engine == aiTtsEngineAi ? (_aiFailed ? 'AI 语音失败 · 系统 TTS' : 'AI 语音') : '系统 TTS'}${_aiBusy ? ' · 合成中…' : ''}',
                                     style:
                                         TextStyle(color: cs.onSurfaceVariant)),
                               ],
@@ -624,7 +1253,9 @@ class _TtsPlayerPageState extends State<TtsPlayerPage> {
                                   : Colors.transparent,
                               borderRadius: BorderRadius.circular(10),
                             ),
+                            // 正文两端对齐（滚动阅读左右边缘齐整）
                             child: Text('　　${_paragraphs[i]}',
+                                textAlign: TextAlign.justify,
                                 style: TextStyle(
                                   fontSize: 17,
                                   height: 1.8,

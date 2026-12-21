@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../models/models.dart';
 import '../services/cover_image.dart';
 import '../services/poster_badge.dart';
+import '../services/search_filter.dart';
 import '../services/site_cache.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
@@ -107,6 +108,10 @@ class _SearchPageState extends State<SearchPage> {
   // 搜索范围：_scopeCustom=false 全部源；true 只搜 _scopeSites 勾选的。
   bool _scopeCustom = false;
   Set<String> _scopeSites = {};
+
+  // 固定分组（预设）：带名字保存的搜索范围，一键切换。
+  List<SearchScopePreset> _presets = [];
+  String _activePreset = '';
   List<_Target>? _targetsCache; // 全部可搜索站点（选择器/搜索共用）
 
   bool _clearingSearch = false;
@@ -156,11 +161,29 @@ class _SearchPageState extends State<SearchPage> {
     Store.loadSearchHistory().then((h) {
       if (mounted) setState(() => _history = h);
     }).catchError((_) {});
-    Store.loadSearchScope().then((s) {
+    Store.loadSearchScope().then((s) async {
+      final presets = await Store.loadSearchPresets();
+      var active = await Store.loadActiveSearchPreset();
+      // active 与当前范围对不上（手动改过勾选/预设被删）就清掉，
+      // 不让标签冒充固定分组。
+      final match = SearchScopeLogic.activePresetName(
+        [
+          for (final p in presets)
+            (name: p.name, custom: p.custom, sites: p.sites)
+        ],
+        custom: s.custom,
+        sites: s.sites,
+      );
+      if (active.isNotEmpty && match != active) {
+        active = match ?? '';
+        if (active.isEmpty) await Store.clearActiveSearchPreset();
+      }
       if (mounted) {
         setState(() {
           _scopeCustom = s.custom;
           _scopeSites = s.sites;
+          _presets = presets;
+          _activePreset = active;
         });
       }
     }).catchError((_) {});
@@ -253,16 +276,163 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   Future<void> _saveScope(bool custom, Set<String> sites) async {
+    // 手动改勾选后，若正好等于某个固定分组就标为该分组，
+    // 否则清掉 active（当前范围是临时自定义）。
+    final match = SearchScopeLogic.activePresetName(
+      [
+        for (final p in _presets)
+          (name: p.name, custom: p.custom, sites: p.sites)
+      ],
+      custom: custom,
+      sites: sites,
+    );
     if (mounted) {
       setState(() {
         _scopeCustom = custom;
         _scopeSites = sites;
+        _activePreset = match ?? '';
       });
     }
     try {
       await Store.saveSearchScope(custom, sites);
+      if (match != null) {
+        final preset = _presets.firstWhere((p) => p.name == match);
+        await Store.applySearchPreset(preset);
+      } else {
+        await Store.clearActiveSearchPreset();
+      }
     } catch (_) {
       // 落盘失败只影响下次启动的范围记忆，不闪退。
+    }
+  }
+
+  /// 一键切换到固定分组。
+  Future<void> _applyPreset(SearchScopePreset preset) async {
+    if (mounted) {
+      setState(() {
+        _scopeCustom = preset.custom;
+        _scopeSites = {...preset.sites};
+        _activePreset = preset.name;
+      });
+    }
+    try {
+      await Store.applySearchPreset(preset);
+    } catch (_) {}
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(preset.custom
+              ? '已切换到固定分组「${preset.name}」（${preset.sites.length} 个源）'
+              : '已切换到固定分组「${preset.name}」（全部源）')));
+    }
+  }
+
+  /// 把当前搜索范围存为带名字的固定分组（同名覆盖需确认）。
+  Future<void> _saveAsPreset() async {
+    if (_scopeCustom && _scopeSites.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('自定义范围还没勾选源，先点「选择源」勾几个再保存')));
+      return;
+    }
+    final ctl = TextEditingController(
+        text: _activePreset.isNotEmpty ? _activePreset : '');
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('保存为固定分组'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text(
+            _scopeCustom
+                ? '把当前勾选的 ${_scopeSites.length} 个源存为固定分组，之后一键切换。'
+                : '把「全部源」存为固定分组，之后一键切换回来。',
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: ctl,
+            autofocus: true,
+            decoration: const InputDecoration(
+                labelText: '分组名', hintText: '如：常用影视 / 只搜资源库'),
+            onSubmitted: (v) => Navigator.pop(ctx, v),
+          ),
+        ]),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx), child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, ctl.text),
+              child: const Text('保存')),
+        ],
+      ),
+    );
+    final trimmed = name?.trim() ?? '';
+    if (trimmed.isEmpty || !mounted) return;
+    if (_presets.any((p) => p.name == trimmed) &&
+        trimmed != _activePreset) {
+      final ok = await confirmDelete(context,
+          title: '覆盖固定分组',
+          content: '已有固定分组「$trimmed」，用当前范围覆盖它？',
+          confirmLabel: '覆盖');
+      if (!ok || !mounted) return;
+    }
+    final preset = SearchScopePreset(
+        name: trimmed, custom: _scopeCustom, sites: {..._scopeSites});
+    try {
+      final presets = await Store.saveSearchPreset(preset);
+      if (!mounted) return;
+      setState(() {
+        _presets = presets;
+        _activePreset = trimmed;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已保存固定分组「$trimmed」')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('保存固定分组失败，请重试')));
+      }
+    }
+  }
+
+  Future<void> _presetMenu(SearchScopePreset preset) async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            title: Text('固定分组「${preset.name}」',
+                style: const TextStyle(fontWeight: FontWeight.w700)),
+            subtitle: Text(preset.custom
+                ? '${preset.sites.length} 个源'
+                : '全部源'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.swap_horiz),
+            title: const Text('切换到这个分组'),
+            onTap: () => Navigator.pop(ctx, 'apply'),
+          ),
+          ListTile(
+            leading: Icon(Icons.delete_outline,
+                color: Theme.of(ctx).colorScheme.error),
+            title: const Text('删除这个固定分组'),
+            subtitle: const Text('只删分组，当前搜索范围不变'),
+            onTap: () => Navigator.pop(ctx, 'delete'),
+          ),
+        ]),
+      ),
+    );
+    if (!mounted || action == null) return;
+    if (action == 'apply') {
+      await _applyPreset(preset);
+    } else if (action == 'delete') {
+      final ok = await confirmDelete(context,
+          title: '删除固定分组',
+          content: '删除固定分组「${preset.name}」？当前搜索范围不变。');
+      if (!ok || !mounted) return;
+      final presets = await Store.deleteSearchPreset(preset.name);
+      if (!mounted) return;
+      setState(() {
+        _presets = presets;
+        if (_activePreset == preset.name) _activePreset = '';
+      });
     }
   }
 
@@ -385,11 +555,8 @@ class _SearchPageState extends State<SearchPage> {
     );
   }
 
-  String get _scopeLabel {
-    if (!_scopeCustom) return '全部源';
-    if (_scopeSites.isEmpty) return '自定义 · 还没勾选源';
-    return '已选 ${_scopeSites.length} 个源';
-  }
+  String get _scopeLabel => SearchScopeLogic.label(
+      custom: _scopeCustom, sites: _scopeSites, activePreset: _activePreset);
 
   @override
   Widget build(BuildContext context) {
@@ -468,6 +635,39 @@ class _SearchPageState extends State<SearchPage> {
                           size: 18, color: cs.onSurfaceVariant),
                     ],
                   ),
+                ),
+              ),
+            ),
+            // 固定分组：一键切换带名字的搜索范围，长按删除。
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: SizedBox(
+                height: 36,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [
+                    for (final preset in _presets)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: GestureDetector(
+                          onLongPress: () => _presetMenu(preset),
+                          child: ChoiceChip(
+                            avatar: const Icon(Icons.bookmark_outline,
+                                size: 16),
+                            label: Text(preset.custom
+                                ? '${preset.name} · ${preset.sites.length}'
+                                : preset.name),
+                            selected: _activePreset == preset.name,
+                            onSelected: (_) => _applyPreset(preset),
+                          ),
+                        ),
+                      ),
+                    ActionChip(
+                      avatar: const Icon(Icons.add, size: 16),
+                      label: const Text('保存当前范围为固定分组'),
+                      onPressed: _saveAsPreset,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -641,6 +841,10 @@ class _SearchPageState extends State<SearchPage> {
                           headers: vod.picHeaders,
                           width: double.infinity,
                           fit: BoxFit.cover,
+                          // 两列网格小图按显示尺寸解码，不整张原图
+                          // 进内存，滑动结果更顺（任务8 同款）。
+                          cacheWidth: 420,
+                          hdUpgrade: false,
                           placeholder: placeholder,
                         ),
                 ),

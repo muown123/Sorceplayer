@@ -21,6 +21,8 @@ import 'player_interface_page.dart';
 import 'source_manage_page.dart';
 import '../services/player_controls.dart';
 import '../services/player_kernel.dart';
+import '../services/poster_badge.dart';
+import '../services/source_overview.dart';
 
 /// 设置页：只放大类入口——主题、首页（收起，点击展开）、播放器设置（点进去）、
 /// 数据与资源、缓存与数据、关于。默认倍速等播放相关项都在播放器设置里。
@@ -350,7 +352,7 @@ class _SettingsPageState extends State<SettingsPage> {
             child: ListTile(
               leading: const Icon(Icons.view_column_outlined),
               title: const Text('自定义底栏'),
-              subtitle: const Text('底栏五栏的显示、隐藏、排序与默认启动页，改完即时生效'),
+              subtitle: const Text('底栏各栏（含「我的」观影记录）的显示、隐藏、排序与默认启动页，改完即时生效'),
               trailing: const Icon(Icons.chevron_right),
               onTap: () => Navigator.push(
                 context,
@@ -372,6 +374,38 @@ class _SettingsPageState extends State<SettingsPage> {
                 MaterialPageRoute(
                     builder: (_) => const PlayerSettingsPage()),
               ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Card(
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.badge_outlined),
+                  title: const Text('媒体徽章'),
+                  subtitle: const Text(
+                      '海报角标分类开关：分辨率 / 动态范围 / 音频 / 帧率 / 原盘REMUX / 视频格式'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const PosterBadgeSettingsPage()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.grid_view_rounded),
+                  title: const Text('点播源概览'),
+                  subtitle: const Text(
+                      '订阅/源总数汇总、最近用过的订阅、已关闭与更新失败、分组与资料库'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const SourceOverviewPage()),
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 24),
@@ -511,6 +545,7 @@ class _BottomBarSettingsPageState extends State<BottomBarSettingsPage> {
     'sources': Icons.grid_view_rounded,
     'library': Icons.dns_rounded,
     'search': Icons.search,
+    'mine': Icons.account_circle,
     'more': Icons.more_horiz,
   };
 
@@ -912,6 +947,115 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+
+/// 媒体徽章设置（独立页）：海报角标按分类开关，
+/// 改动即时生效（PosterBadges 监听同一 notifier）。
+/// 集数角标（更新至X集/全X集）不在分类内，始终显示。
+class PosterBadgeSettingsPage extends StatefulWidget {
+  const PosterBadgeSettingsPage({super.key});
+
+  @override
+  State<PosterBadgeSettingsPage> createState() =>
+      _PosterBadgeSettingsPageState();
+}
+
+class _PosterBadgeSettingsPageState extends State<PosterBadgeSettingsPage> {
+  @override
+  void initState() {
+    super.initState();
+    PosterBadgeSettings.load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('媒体徽章')),
+      body: ValueListenableBuilder<Map<PosterBadgeCategory, bool>>(
+        valueListenable: PosterBadgeSettings.notifier,
+        builder: (ctx, settings, _) {
+          final preview = PosterBadge.parseWith(
+            '示例影片 4K HDR10+ 杜比全景声 60fps REMUX HEVC',
+            '更新至12集',
+            enabled: (c) => settings[c] ?? true,
+          );
+          return ListView(
+            padding: centeredPadding(context, bottom: 32),
+            children: [
+              Text(
+                '海报左上角的媒体信息角标，从标题/备注里解析。'
+                '关掉的分类不再显示；集数角标（更新至X集 / 全X集 / 完结）'
+                '始终显示。改动即时生效，不用重启。',
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+              const SizedBox(height: 16),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('预览',
+                          style: TextStyle(fontWeight: FontWeight.w700)),
+                      const SizedBox(height: 4),
+                      Text('示例影片 4K HDR10+ 杜比全景声 60fps REMUX HEVC · 更新至12集',
+                          style: TextStyle(
+                              fontSize: 12, color: cs.onSurfaceVariant)),
+                      const SizedBox(height: 10),
+                      if (preview.isEmpty)
+                        Text('当前开关下没有角标',
+                            style: TextStyle(color: cs.onSurfaceVariant))
+                      else
+                        Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: [
+                            for (final b in preview)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 5, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.62),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(b,
+                                    style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w600,
+                                        height: 1.1)),
+                              ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Card(
+                child: Column(
+                  children: [
+                    for (final c in PosterBadgeCategory.values) ...[
+                      SwitchListTile(
+                        title: Text(c.label),
+                        subtitle: Text(c.hint),
+                        value: settings[c] ?? true,
+                        onChanged: (v) => PosterBadgeSettings.save(c, v),
+                      ),
+                      if (c != PosterBadgeCategory.values.last)
+                        const Divider(height: 1),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }

@@ -25,7 +25,15 @@ import 'player_page.dart';
 class DetailPage extends StatefulWidget {
   final Site site;
   final Vod vod;
-  const DetailPage({super.key, required this.site, required this.vod});
+
+  /// 已聚合好的各季（源把每季列单独作品时，选季切换带过来，
+  /// 不再重复同站搜索）。空 = 本页自己后台聚合。
+  final List<({int season, Vod vod})> seasonGroups;
+  const DetailPage(
+      {super.key,
+      required this.site,
+      required this.vod,
+      this.seasonGroups = const []});
 
   @override
   State<DetailPage> createState() => _DetailPageState();
@@ -64,6 +72,12 @@ class _DetailPageState extends State<DetailPage> {
   String _epQuery = '';
   final _epSearch = TextEditingController();
 
+  /// 多季聚合：源把每季列单独作品（标题带第X季）时，
+  /// 同站搜同名各季聚到一起，选集上方出选季（含全部季）。
+  List<({int season, Vod vod})> _seasonGroups = const [];
+  bool _seasonLoadStarted = false;
+  bool _allSeasonsView = false;
+
   bool _mediaLoading = false;
   List<({String title, List<(String, String)> rows})>? _mediaSections;
   String? _mediaNote;
@@ -86,6 +100,7 @@ class _DetailPageState extends State<DetailPage> {
   @override
   void initState() {
     super.initState();
+    _seasonGroups = widget.seasonGroups;
     _load();
     Store.isFavorite(_favorite.key).then((v) {
       if (mounted) setState(() => _fav = v);
@@ -108,6 +123,7 @@ class _DetailPageState extends State<DetailPage> {
         _loading = false;
       });
       _prefetchFirstEpisode();
+      _loadSeasonGroups();
       _scrapeTmdb();
       if (SiteCache.isFresh(hit.at, SiteCache.detailFresh)) return;
     }
@@ -120,6 +136,7 @@ class _DetailPageState extends State<DetailPage> {
         if (d == null && _detail == null) _error = '详情加载失败';
       });
       _prefetchFirstEpisode();
+      _loadSeasonGroups();
       _scrapeTmdb();
     } catch (e) {
       if (!mounted) return;
@@ -130,6 +147,147 @@ class _DetailPageState extends State<DetailPage> {
       _scrapeTmdb();
     }
   }
+
+  // ---------- 多季聚合（每季单独作品 -> 选季/全部季） ----------
+
+  static int? _seasonOfName(String name) {
+    var m = RegExp(r'第\s*([0-9]+|[一二三四五六七八九十]+)\s*季')
+        .firstMatch(name);
+    if (m != null) return _parseSeasonNum(m.group(1)!);
+    m = RegExp(r'\bSeason\s*([0-9]{1,2})\b', caseSensitive: false)
+        .firstMatch(name);
+    if (m != null) return int.tryParse(m.group(1)!);
+    // 标题尾部 S02（不带 E 集号才算季标记）
+    m = RegExp(r'(?:^|[^A-Za-z0-9])S([0-9]{1,2})(?![0-9Ee])',
+            caseSensitive: false)
+        .firstMatch(name);
+    return m == null ? null : int.tryParse(m.group(1)!);
+  }
+
+  static int? _parseSeasonNum(String s) {
+    final n = int.tryParse(s);
+    if (n != null) return n;
+    const digits = {
+      '零': 0, '一': 1, '二': 2, '三': 3, '四': 4,
+      '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+    };
+    var total = 0;
+    var section = 0;
+    for (final ch in s.split('')) {
+      if (digits.containsKey(ch)) {
+        section = digits[ch]!;
+      } else if (ch == '十') {
+        total += (section == 0 ? 1 : section) * 10;
+        section = 0;
+      } else {
+        return null;
+      }
+    }
+    final v = total + section;
+    return v > 0 ? v : null;
+  }
+
+  /// 去季号后的剧名归一（同剧各季比对用）。
+  static String _normBaseTitle(String name) => Tmdb.cleanTitle(name)
+      .toLowerCase()
+      .replaceAll(RegExp(r'[\s:：·\-—_.,，。!！?？《》<>\[\]()（）]+'), '');
+
+  int? get _currentSeason =>
+      _seasonOfName((_detail ?? widget.vod).name) ??
+      _seasonOfName(widget.vod.name);
+
+  /// 后台聚合各季：当前标题带季号才跑，同站搜去季号剧名，
+  /// 只收同名（归一相等）且带季号的作品，逐季拉详情拿选集。
+  /// 失败/只有一季就保持原样，不打扰当前选集。
+  Future<void> _loadSeasonGroups() async {
+    if (_seasonLoadStarted || _seasonGroups.length >= 2) return;
+    final vod = _detail ?? widget.vod;
+    final currentSeason = _seasonOfName(vod.name) ??
+        _seasonOfName(widget.vod.name);
+    if (currentSeason == null) return;
+    _seasonLoadStarted = true;
+    final base = Tmdb.cleanTitle(vod.name);
+    if (base.isEmpty) return;
+    final baseNorm = _normBaseTitle(vod.name);
+    // 延迟聚合：py/js 源是串行队列，进详情立刻搜会占队列
+    // 挡用户点播解析；等几秒，用户先点播则解析先入队。
+    await Future<void>.delayed(const Duration(seconds: 4));
+    if (!mounted) return;
+    try {
+      final spider = await spiderForAsync(widget.site);
+      final results = spider != null
+          ? await spider.search(base).timeout(const Duration(seconds: 12))
+          : await TvBox.search(widget.site, base)
+              .timeout(const Duration(seconds: 12));
+      final bySeason = <int, Vod>{currentSeason: vod};
+      for (final v in results) {
+        if (v.id.isEmpty || v.name.isEmpty) continue;
+        final season = _seasonOfName(v.name);
+        if (season == null || bySeason.containsKey(season)) continue;
+        if (_normBaseTitle(v.name) != baseNorm) continue;
+        bySeason[season] = v;
+      }
+      if (bySeason.length < 2 || !mounted) {
+        _seasonLoadStarted = false; // 新鲜详情到后可再试一次
+        return;
+      }
+      // 逐季拉详情补选集（搜索结果通常没选集）；拉不到的季
+      // 若搜索结果本身带选集就用它，否则该季不展示。
+      final entries = bySeason.entries.toList()
+        ..sort((a, b) => a.key.compareTo(b.key));
+      final groups = await Future.wait([
+        for (final e in entries.take(12))
+          () async {
+            if (e.key == currentSeason) {
+              return (season: e.key, vod: e.value);
+            }
+            try {
+              final d = await SiteCache.fetchDetail(widget.site, e.value.id);
+              return (season: e.key, vod: d ?? e.value);
+            } catch (_) {
+              return (season: e.key, vod: e.value);
+            }
+          }(),
+      ]);
+      final usable = [
+        for (final g in groups)
+          if (g.vod.episodes.isNotEmpty) g
+      ]..sort((a, b) => a.season.compareTo(b.season));
+      if (!mounted || usable.length < 2) return;
+      setState(() => _seasonGroups = usable);
+    } catch (_) {
+      // 聚合失败保持单季原样，不报错；新鲜详情到后可再试。
+      _seasonLoadStarted = false;
+    }
+  }
+
+  /// 某季展示/播放用的线路下标：优先与当前选的线路同名，
+  /// 否则集数最多的线路（各季线路名通常一致）。
+  int _seasonLineIndex(Vod seasonVod) {
+    final lines = seasonVod.episodes;
+    if (lines.isEmpty) return 0;
+    final cur = (_detail ?? widget.vod).episodes;
+    if (cur.isNotEmpty) {
+      final curName =
+          cur[_lineIndex.clamp(0, cur.length - 1)].$1;
+      final same = lines.indexWhere((l) => l.$1 == curName);
+      if (same >= 0) return same;
+    }
+    var best = 0;
+    for (var i = 1; i < lines.length; i++) {
+      if (lines[i].$2.length > lines[best].$2.length) best = i;
+    }
+    return best;
+  }
+
+  int _seasonEpCount(Vod seasonVod) {
+    final lines = seasonVod.episodes;
+    if (lines.isEmpty) return 0;
+    return lines[_seasonLineIndex(seasonVod)].$2.length;
+  }
+
+  int get _allSeasonsEpCount => _seasonGroups.fold(
+      0, (sum, g) => sum + _seasonEpCount(g.vod));
 
   /// 详情出来后后台刮 TMDB 补评分/演员/剧照，不挡选集；
   /// 无 key/未启用/无匹配/失败一律静默，页面照常。
@@ -1035,8 +1193,8 @@ class _DetailPageState extends State<DetailPage> {
   /// 点播放/选集立刻进播放页：解析在播放页内进行（转圈+
   /// 「正在解析」提示，12 秒超时自动试下一线路），不在
   /// 详情页等解析完才跳转/提示失败。
-  void _play(int lineIdx, int epIdx) {
-    final lines = (_detail ?? widget.vod).episodes;
+  void _play(int lineIdx, int epIdx, {Vod? seasonVod}) {
+    final lines = (seasonVod ?? _detail ?? widget.vod).episodes;
     if (lineIdx < 0 || lineIdx >= lines.length) return;
     final eps = lines[lineIdx].$2;
     if (epIdx < 0 || epIdx >= eps.length) return;
@@ -1044,10 +1202,13 @@ class _DetailPageState extends State<DetailPage> {
       context,
       MaterialPageRoute(
         builder: (_) => PlayerPage(
-          title: widget.vod.name,
+          // 跨季播放标题带该季季号，弹幕/历史按季走不串季
+          title: seasonVod?.name ?? widget.vod.name,
           episode: eps[epIdx].$1,
           url: '',
-          pic: widget.vod.pic,
+          pic: seasonVod?.pic.isNotEmpty == true
+              ? seasonVod!.pic
+              : widget.vod.pic,
           sourceName: widget.site.name,
           // 播放上下文：选集抽屉/下一集/切线路靠它
           lines: lines,
@@ -1121,6 +1282,96 @@ class _DetailPageState extends State<DetailPage> {
       return (line, _watchedEp - 1);
     }
     return (line, 0);
+  }
+
+  /// 选集网格（单季/全部季分组共用）：正倒序与查找过滤
+  /// 在此统一处理；[markWatched] 只对当前季标已看，
+  /// [currentEp]/[currentPos] 只对当前季标续播位置。
+  Widget _episodeGrid({
+    required List<(String, String)> eps,
+    required bool wide,
+    required void Function(int epIdx) onTap,
+    bool markWatched = false,
+    int? currentEp,
+    int currentPos = 0,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    var indexes = [for (var i = 0; i < eps.length; i++) i];
+    if (!_epAscending) indexes = indexes.reversed.toList();
+    if (_epQuery.isNotEmpty) {
+      indexes = indexes
+          .where((i) =>
+              eps[i].$1.contains(_epQuery) || '${i + 1}' == _epQuery)
+          .toList();
+    }
+    if (indexes.isEmpty) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 16),
+        child: Text('没有找到这一集'),
+      );
+    }
+    return GridView.builder(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: wide ? 6 : 4,
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        childAspectRatio: 1.55,
+      ),
+      itemCount: indexes.length,
+      itemBuilder: (ctx, k) {
+        final ei = indexes[k];
+        final watched = markWatched && (_watchedAll || ei < _watchedEp);
+        final isCurrent = ei == currentEp && currentPos > 0;
+        return Material(
+          color: isCurrent
+              ? cs.primaryContainer
+              : cs.surfaceContainerHighest.withValues(alpha: 0.7),
+          borderRadius: BorderRadius.circular(14),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(14),
+            onTap: () => onTap(ei),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (watched && !isCurrent) ...[
+                      const Icon(Icons.check,
+                          size: 14, color: Colors.tealAccent),
+                      const SizedBox(width: 2),
+                    ],
+                    Flexible(
+                      child: Text(eps[ei].$1,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: isCurrent
+                                  ? FontWeight.w700
+                                  : FontWeight.w500)),
+                    ),
+                  ],
+                ),
+                if (isCurrent)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.play_arrow, size: 14),
+                      Text(_fmtPos(currentPos),
+                          style: const TextStyle(fontSize: 12)),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
   }
 
   @override
@@ -1322,7 +1573,11 @@ class _DetailPageState extends State<DetailPage> {
                           if (vod.episodes.isNotEmpty) ...[
                             const SizedBox(height: 6),
                             Text(
-                                '${vod.episodes.length} 条线路 · $totalEps 个选集',
+                                _seasonGroups.length >= 2
+                                    ? '${vod.episodes.length} 条线路 · '
+                                        '共 ${_seasonGroups.length} 季 '
+                                        '$_allSeasonsEpCount 集'
+                                    : '${vod.episodes.length} 条线路 · $totalEps 个选集',
                                 style: TextStyle(
                                     fontSize: 14,
                                     color: cs.onSurfaceVariant)),
@@ -1637,6 +1892,96 @@ class _DetailPageState extends State<DetailPage> {
                       },
                     ),
                   ),
+                  if (_seasonGroups.length >= 2) ...[
+                    const SizedBox(height: 20),
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text('选季',
+                              style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700)),
+                        ),
+                        Text(
+                            '共 ${_seasonGroups.length} 季 · '
+                            '全部 $_allSeasonsEpCount 集',
+                            style: TextStyle(
+                                fontSize: 13,
+                                color: cs.onSurfaceVariant)),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 44,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: _seasonGroups.length + 1,
+                        separatorBuilder: (_, __) =>
+                            const SizedBox(width: 10),
+                        itemBuilder: (ctx, i) {
+                          // 第一颗是「全部季」，其后逐季
+                          final isAll = i == 0;
+                          final group =
+                              isAll ? null : _seasonGroups[i - 1];
+                          final isCurrentSeason =
+                              group != null &&
+                                  group.season == _currentSeason;
+                          final selected = isAll
+                              ? _allSeasonsView
+                              : (!_allSeasonsView && isCurrentSeason);
+                          final label = isAll
+                              ? '全部季 · $_allSeasonsEpCount 集'
+                              : '第${group!.season}季 · '
+                                  '${_seasonEpCount(group.vod)} 集';
+                          return Material(
+                            color: selected
+                                ? cs.primaryContainer
+                                : cs.surfaceContainerHighest
+                                    .withValues(alpha: 0.7),
+                            borderRadius: BorderRadius.circular(22),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(22),
+                              onTap: () {
+                                if (isAll) {
+                                  setState(() =>
+                                      _allSeasonsView = !_allSeasonsView);
+                                } else if (isCurrentSeason) {
+                                  setState(
+                                      () => _allSeasonsView = false);
+                                } else {
+                                  // 切到该季详情（带已聚合各季，
+                                  // 不重复搜索；线路/进度按该季走）
+                                  Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => DetailPage(
+                                        site: widget.site,
+                                        vod: group!.vod,
+                                        seasonGroups: _seasonGroups,
+                                      ),
+                                    ),
+                                  );
+                                }
+                              },
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 16, vertical: 11),
+                                child: Text(label,
+                                    style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: selected
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                        color: selected
+                                            ? cs.onPrimaryContainer
+                                            : cs.onSurface)),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 20),
                   Row(
                     children: [
@@ -1695,91 +2040,61 @@ class _DetailPageState extends State<DetailPage> {
                     onChanged: (v) => setState(() => _epQuery = v.trim()),
                   ),
                   const SizedBox(height: 12),
-                  Builder(builder: (ctx) {
-                    final eps = vod.episodes[curLine].$2;
-                    var indexes = [for (var i = 0; i < eps.length; i++) i];
-                    if (!_epAscending) indexes = indexes.reversed.toList();
-                    if (_epQuery.isNotEmpty) {
-                      indexes = indexes
-                          .where((i) =>
-                              eps[i].$1.contains(_epQuery) ||
-                              '${i + 1}' == _epQuery)
-                          .toList();
-                    }
-                    if (indexes.isEmpty) {
-                      return const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 16),
-                        child: Text('没有找到这一集'),
-                      );
-                    }
-                    return GridView.builder(
-                      shrinkWrap: true,
-                      physics: const NeverScrollableScrollPhysics(),
-                      gridDelegate:
-                          SliverGridDelegateWithFixedCrossAxisCount(
-                        crossAxisCount: wide ? 6 : 4,
-                        mainAxisSpacing: 10,
-                        crossAxisSpacing: 10,
-                        childAspectRatio: 1.55,
-                      ),
-                      itemCount: indexes.length,
-                      itemBuilder: (ctx, k) {
-                        final ei = indexes[k];
-                        final watched = _watchedAll || ei < _watchedEp;
-                        final isCurrent = curLine == contLine &&
-                            ei == contEp &&
-                            contPos > 0;
-                        return Material(
-                          color: isCurrent
-                              ? cs.primaryContainer
-                              : cs.surfaceContainerHighest
-                                  .withValues(alpha: 0.7),
-                          borderRadius: BorderRadius.circular(14),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(14),
-                            onTap: () => _play(curLine, ei),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (watched && !isCurrent) ...[
-                                      const Icon(Icons.check,
-                                          size: 14, color: Colors.tealAccent),
-                                      const SizedBox(width: 2),
-                                    ],
-                                    Flexible(
-                                      child: Text(eps[ei].$1,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                              fontSize: 15,
-                                              fontWeight: isCurrent
-                                                  ? FontWeight.w700
-                                                  : FontWeight.w500)),
-                                    ),
-                                  ],
-                                ),
-                                if (isCurrent)
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      const Icon(Icons.play_arrow, size: 14),
-                                      Text(_fmtPos(contPos),
-                                          style:
-                                              const TextStyle(fontSize: 12)),
-                                    ],
-                                  ),
-                              ],
+                  if (_allSeasonsView && _seasonGroups.length >= 2)
+                    // 全部季：按季分组展示，每组集数与选集，
+                    // 点任意一集带该季标题/线路进播放页。
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final group in _seasonGroups) ...[
+                          Padding(
+                            padding:
+                                const EdgeInsets.only(top: 8, bottom: 8),
+                            child: Text(
+                              '第${group.season}季 · '
+                              '${_seasonEpCount(group.vod)} 集'
+                              '${group.season == _currentSeason ? '（当前）' : ''}',
+                              style: const TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w700),
                             ),
                           ),
-                        );
-                      },
-                    );
-                  }),
+                          Builder(builder: (ctx) {
+                            final isCur =
+                                group.season == _currentSeason;
+                            // 当前季用上方选的线路，其余季用同名/
+                            // 集数最多线路，集序号与播放一致。
+                            final li = isCur
+                                ? curLine
+                                : _seasonLineIndex(group.vod);
+                            final eps = group.vod.episodes[li].$2;
+                            return _episodeGrid(
+                              eps: eps,
+                              wide: wide,
+                              onTap: (ei) => isCur
+                                  ? _play(curLine, ei)
+                                  : _play(li, ei,
+                                      seasonVod: group.vod),
+                              markWatched: isCur,
+                              currentEp: isCur && curLine == contLine
+                                  ? contEp
+                                  : null,
+                              currentPos: isCur ? contPos : 0,
+                            );
+                          }),
+                          const SizedBox(height: 8),
+                        ],
+                      ],
+                    )
+                  else
+                    _episodeGrid(
+                      eps: vod.episodes[curLine].$2,
+                      wide: wide,
+                      onTap: (ei) => _play(curLine, ei),
+                      markWatched: true,
+                      currentEp: curLine == contLine ? contEp : null,
+                      currentPos: contPos,
+                    ),
                   const SizedBox(height: 20),
                 ],
                 if (vod.episodes.isEmpty && allBackdrops.isEmpty)

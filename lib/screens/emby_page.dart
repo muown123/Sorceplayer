@@ -5,6 +5,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:crypto/crypto.dart' show sha256;
 
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/models.dart';
@@ -935,8 +936,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         Colors.transparent,
                         Theme.of(context)
                             .scaffoldBackgroundColor
+                            .withValues(alpha: 0.45),
+                        Theme.of(context)
+                            .scaffoldBackgroundColor
                             .withValues(alpha: 0.72),
-                        Theme.of(context).scaffoldBackgroundColor,
                       ],
                       stops: const [0, 0.35, 0.78, 1],
                     ),
@@ -1387,29 +1390,40 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                   onMediaLibrary: _mediaLibrarySheet),
               ...libraryCloudItems(context),
               for (final s in _servers)
-                LibraryGridItem('server:${s.server}', _serverCard(s)),
+                LibraryGridItem('server:${s.server}', _serverCard(s),
+                    onMenu: () => _serverMenu(s)),
               if (_servers.isEmpty)
                 LibraryGridItem(
                     'server:add',
                     GestureDetector(
                       onTap: _addServer,
                       child: Container(
-                        padding: const EdgeInsets.all(16),
+                        padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
                         decoration: BoxDecoration(
                           color: cs.surfaceContainerHigh,
                           borderRadius: BorderRadius.circular(22),
                         ),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
                           children: [
-                            Icon(Icons.add_circle_outline,
-                                size: 34, color: cs.primary),
-                            const SizedBox(height: 10),
-                            const Text('添加服务器',
-                                style: TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w700)),
+                            Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Expanded(
+                                    child: Text('添加服务器',
+                                        style: TextStyle(
+                                            fontSize: 18,
+                                            height: 1.15,
+                                            fontWeight: FontWeight.w700)),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  SizedBox(
+                                      width: 36,
+                                      height: 36,
+                                      child: Icon(Icons.add_circle_outline,
+                                          size: 32, color: cs.primary)),
+                                ]),
+                            const Spacer(),
                             Text('Emby / Jellyfin',
                                 style: TextStyle(
                                     fontSize: 13,
@@ -1462,6 +1476,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         fontSize: 17, fontWeight: FontWeight.w700)),
               ),
             ),
+            item('rename', Icons.drive_file_rename_outline, '编辑名称'),
             item('config', Icons.edit_outlined, '服务配置'),
             item('home', Icons.home_outlined, '设为默认首页'),
             const Divider(height: 1, indent: 20, endIndent: 20),
@@ -1478,6 +1493,8 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     );
     if (action == null || !mounted) return;
     switch (action) {
+      case 'rename':
+        await _renameServer(s);
       case 'config':
         await _editServer(s);
       case 'home':
@@ -1503,6 +1520,33 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         _current = servers.where((e) => e.server == server).firstOrNull;
       }
     });
+  }
+
+
+  Future<void> _renameServer(EmbyServer s) async {
+    final ctl = TextEditingController(text: s.name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('编辑名称'),
+        content: TextField(
+            controller: ctl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '服务器名称')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('保存')),
+        ],
+      ),
+    );
+    if (ok != true || !mounted || ctl.text.trim().isEmpty) return;
+    await _applyServerUpdate(
+        s.server, (e) => e.copyWith(name: ctl.text.trim()));
+    _toast('名称已更新');
   }
 
   /// 服务配置：名称/备注/地址/账号/备用线路预填编辑。
@@ -1663,7 +1707,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
               children: [
                 Wrap(spacing: 8, runSpacing: 8, children: [
                   ChoiceChip(
-                    label: const Text('默认'),
+                    label: const Text('恢复默认'),
                     selected: pickedIcon.isEmpty,
                     onSelected: (_) => setLocal(() => pickedIcon = ''),
                   ),
@@ -1696,6 +1740,22 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                     ),
                   ),
                 ]),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.photo_library_outlined),
+                  label: const Text('从相册选择图片'),
+                  onPressed: () async {
+                    final picked = await ImagePicker().pickImage(
+                        source: ImageSource.gallery,
+                        maxWidth: 256,
+                        maxHeight: 256,
+                        imageQuality: 85);
+                    if (picked == null) return;
+                    final bytes = await picked.readAsBytes();
+                    setLocal(() => pickedIcon =
+                        'data:image/jpeg;base64,${base64Encode(bytes)}');
+                  },
+                ),
                 const SizedBox(height: 14),
                 TextField(
                   controller: ctl,
@@ -1918,6 +1978,45 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       },
       child: Scaffold(
       body: Stack(children: [
+        // 封面虚化延伸整页：当前轮播封面模糊铺底+渐变到背景色
+        if (_carouselItems.isNotEmpty)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 600),
+                child: Stack(
+                  key: ValueKey(_carouselPage),
+                  fit: StackFit.expand,
+                  children: [
+                    _img(
+                        _carouselItems[_carouselPage.clamp(0, _carouselItems.length - 1)]
+                                    .backdrop
+                                    .isNotEmpty
+                                ? _carouselItems[_carouselPage.clamp(0, _carouselItems.length - 1)].backdrop
+                                : _carouselItems[_carouselPage.clamp(0, _carouselItems.length - 1)].poster,
+                        cacheWidth: 720),
+                    BackdropFilter(
+                      filter: ImageFilter.blur(sigmaX: 55, sigmaY: 55),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                              Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.35),
+                              Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.78),
+                              Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.94),
+                            ],
+                            stops: const [0, 0.45, 1],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         if (_servers.isEmpty && !_loading)
           Center(
             child: Padding(
@@ -2031,7 +2130,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         // 底栏，海报从其下透出。返回按钮常驻可见，不再只藏
         // 在服名菜单里。
         Positioned(
-          top: (widget.embedded ? 0 : MediaQuery.paddingOf(context).top) + 4,
+          top: MediaQuery.paddingOf(context).top + 2,
           left: 16,
           right: 16,
           child: Row(children: [
@@ -2053,16 +2152,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                           color: cs.outlineVariant.withValues(alpha: 0.45)),
                     ),
                     child: Row(mainAxisSize: MainAxisSize.min, children: [
-                      Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: cs.primary,
-                        ),
-                        child: const Icon(Icons.play_arrow,
-                            color: Colors.white, size: 18),
-                      ),
+                      if (_current != null)
+                        EmbyServerIcon(server: _current!, size: 30)
+                      else
+                        const Icon(Icons.play_circle_fill,
+                            color: Color(0xFF1FA855), size: 30),
                       const SizedBox(width: 8),
                       ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 110),
@@ -2433,6 +2527,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
   bool _played = false;
   bool _overviewExpanded = false;
   final _epScroll = ScrollController();
+  final _pageScroll = ScrollController();
+  bool _scrolledPastCover = false;
   int _epRange = 0; // 选集范围胶囊（1-5/6-10…）当前档
 
   EmbyItem get _item => _detail?.item ?? widget.item;
@@ -2456,12 +2552,19 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
   @override
   void dispose() {
     _epScroll.dispose();
+    _pageScroll.dispose();
     super.dispose();
   }
 
   @override
   void initState() {
     super.initState();
+    _pageScroll.addListener(() {
+      final v = _pageScroll.hasClients && _pageScroll.offset > 240;
+      if (v != _scrolledPastCover && mounted) {
+        setState(() => _scrolledPastCover = v);
+      }
+    });
     _fav = widget.item.isFavorite;
     _played = widget.item.played;
     _load();
@@ -2807,7 +2910,6 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
   List<Widget> _mediaCards() {
     if (_media.isEmpty) return const [];
     final cards = <Widget>[];
-    var maxRows = 0;
     for (final m in _media) {
       for (final st in m.streams) {
         // 行序按参考界面：视频 标题/编码/分辨率/帧率/比特率/
@@ -2848,7 +2950,6 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           if (st.type != 'Video') ('默认', st.isDefault ? '是' : '否'),
         ];
         if (rows.isEmpty) continue;
-        if (rows.length > maxRows) maxRows = rows.length;
         final (icon, label) = switch (st.type) {
           'Video' => (Icons.videocam_outlined, '视频'),
           'Audio' => (Icons.volume_up_outlined, '音频'),
@@ -2859,7 +2960,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           _ => (Icons.info_outline, '其他'),
         };
         cards.add(Container(
-          width: 300,
+          width: double.infinity,
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
             color: Theme.of(context).colorScheme.surfaceContainerLow,
@@ -2885,8 +2986,10 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       SizedBox(
-                          width: 64,
+                          width: 80,
                           child: Text(r.$1,
+                              maxLines: 1,
+                              softWrap: false,
                               style: const TextStyle(
                                   fontWeight: FontWeight.w600))),
                       Expanded(
@@ -2904,24 +3007,23 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     }
     if (cards.isEmpty) return const [];
     final first = _media.first;
-    // 卡高按实际行数算：字幕卡只有几行时不再撑固定高留大片
-    // 空白，视频卡十几行完整露出（横滑等高取最高一张）。
-    final cardH = (96 + maxRows * 27).clamp(190, 540).toDouble();
+    // 单列纵向完整展示：旧横滑卡固定宽 300 + 按行数估的固定高，
+    // 大字号/长值时标签换行、底部行被裁、音频卡被挤出屏外。
+    // 改全宽纵排、高度随内容，标签定宽不换行。
     return [
       const Padding(
         padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
         child: Text('媒体信息',
             style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
       ),
-      SizedBox(
-        height: cardH,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          itemCount: cards.length,
-          separatorBuilder: (_, __) => const SizedBox(width: 14),
-          itemBuilder: (_, i) => cards[i],
-        ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20),
+        child: Column(children: [
+          for (var i = 0; i < cards.length; i++) ...[
+            if (i > 0) const SizedBox(height: 14),
+            cards[i],
+          ],
+        ]),
       ),
       if (first.path.isNotEmpty || first.container.isNotEmpty)
         Padding(
@@ -3055,6 +3157,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     return Scaffold(
       body: Stack(children: [
         ListView(
+        controller: _pageScroll,
         // top 明确为 0：封面顶到屏幕最上（含状态栏后方）
         padding: const EdgeInsets.only(top: 0, bottom: 120),
         children: [
@@ -3470,6 +3573,35 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           ..._linkChips(),
           ..._mediaCards(),
         ],
+        ),
+        // 顶部渐变遮罩：列表滚动时内容（链接/媒体信息标题）从
+        // 状态栏与浮动按钮下穿过会重叠看不清，遮罩盖住穿过区。
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          height: MediaQuery.paddingOf(context).top + 64,
+          child: IgnorePointer(
+            child: AnimatedOpacity(
+              opacity: _scrolledPastCover ? 1 : 0,
+              duration: const Duration(milliseconds: 180),
+              child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Theme.of(context).scaffoldBackgroundColor,
+                    Theme.of(context)
+                        .scaffoldBackgroundColor
+                        .withValues(alpha: 0),
+                  ],
+                  stops: const [0.72, 1],
+                ),
+              ),
+              ),
+            ),
+          ),
         ),
         // 封面接顶：返回/搜索直接浮在封面上，不再单独一排灰底顶栏
         Positioned(

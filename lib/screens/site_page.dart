@@ -171,8 +171,9 @@ class _SitePageState extends State<SitePage> {
   }
 
   void _prefetchCovers(List<Vod> vods) {
+    // 只预载首屏量级，预载太多与可见图抢并发路反而卡滚动。
     CoverImage.prefetchAll([
-      for (final v in vods.take(18))
+      for (final v in vods.take(12))
         if (v.pic.isNotEmpty) (url: v.pic, headers: v.picHeaders),
     ]);
   }
@@ -482,9 +483,10 @@ class _SitePageState extends State<SitePage> {
 
   /// 影片网格：手机三列，宽屏保持多列。标题三行小字号
   /// 尽量展示剧名。骨架屏与真实网格共用同一 delegate 不跳版。
-  SliverGridDelegate _gridDelegate() =>
+  /// 列数在 build 里算一次传入，itemBuilder 不重复算（任务8）。
+  SliverGridDelegate _gridDelegate(int columns) =>
       SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: isWide(context) ? posterColumns(context) : 3,
+        crossAxisCount: columns,
         // 封面约 2:3 + 标题三行 + 备注一行预留，行高据此定。
         childAspectRatio: 0.47,
         crossAxisSpacing: 8,
@@ -493,12 +495,12 @@ class _SitePageState extends State<SitePage> {
 
   /// 加载骨架屏：与真实网格同布局占位，内容到达不跳版，
   /// 体感比转圈快（用户能预判版式、封面逐个填充）。
-  Widget _skeletonGrid() {
+  Widget _skeletonGrid(SliverGridDelegate delegate) {
     final base = Theme.of(context).colorScheme.surfaceContainerHighest;
     return GridView.builder(
       padding: const EdgeInsets.all(10),
       physics: const NeverScrollableScrollPhysics(),
-      gridDelegate: _gridDelegate(),
+      gridDelegate: delegate,
       itemCount: 9,
       itemBuilder: (_, __) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -530,6 +532,16 @@ class _SitePageState extends State<SitePage> {
     if (widget.site.type == 13) {
       return HtmlPage(title: widget.site.name, url: widget.site.api);
     }
+    // 网格参数 build 里算一次：列数、delegate、封面解码宽度
+    // （按格子显示宽 × 像素比，封面不整张原图进内存）。
+    final columns = isWide(context) ? posterColumns(context) : 3;
+    final gridDelegate = _gridDelegate(columns);
+    final media = MediaQuery.of(context);
+    final tileWidth =
+        (media.size.width - 20 - 8 * (columns - 1)) / columns;
+    final coverCacheWidth =
+        (tileWidth * media.devicePixelRatio).ceil().clamp(240, 540);
+    final remarkColor = Theme.of(context).colorScheme.onSurfaceVariant;
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.site.name),
@@ -561,28 +573,32 @@ class _SitePageState extends State<SitePage> {
           if (_cats.isNotEmpty)
             SizedBox(
               height: 48,
-              child: ListView(
+              // 分类可能几十个：懒加载只建可见 chip（任务8）。
+              child: ListView.builder(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: const Text('最新'),
-                      selected: _currentCat == null,
-                      onSelected: (_) => _loadHome(),
-                    ),
-                  ),
-                  for (final cat in _cats)
-                    Padding(
+                itemCount: _cats.length + 1,
+                itemBuilder: (ctx, i) {
+                  if (i == 0) {
+                    return Padding(
                       padding: const EdgeInsets.only(right: 8),
                       child: ChoiceChip(
-                        label: Text(cat.name),
-                        selected: _currentCat == cat.id,
-                        onSelected: (_) => _loadCategory(cat),
+                        label: const Text('最新'),
+                        selected: _currentCat == null,
+                        onSelected: (_) => _loadHome(),
                       ),
+                    );
+                  }
+                  final cat = _cats[i - 1];
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(cat.name),
+                      selected: _currentCat == cat.id,
+                      onSelected: (_) => _loadCategory(cat),
                     ),
-                ],
+                  );
+                },
               ),
             ),
           Expanded(
@@ -606,7 +622,7 @@ class _SitePageState extends State<SitePage> {
                             ],
                           ),
                         ),
-                      Expanded(child: _skeletonGrid()),
+                      Expanded(child: _skeletonGrid(gridDelegate)),
                     ],
                   )
                 : _error != null
@@ -648,11 +664,25 @@ class _SitePageState extends State<SitePage> {
                             },
                             child: GridView.builder(
                               padding: const EdgeInsets.all(10),
-                              gridDelegate: _gridDelegate(),
+                              gridDelegate: gridDelegate,
+                              // 预建一屏左右，滚动回收不重建整格；
+                              // 卡片自带 RepaintBoundary（任务8）。
+                              cacheExtent: 600,
                               itemCount: _vods.length,
                               itemBuilder: (ctx, i) {
                                 final vod = _vods[i];
-                                return InkWell(
+                                return _VodCard(
+                                  key: ValueKey('${vod.id}|${vod.name}'),
+                                  vod: vod,
+                                  coverCacheWidth: coverCacheWidth,
+                                  remarkColor: remarkColor,
+                                  onTap: () => Navigator.push(
+                                    context,
+                                    MaterialPageRoute(
+                                      builder: (_) => DetailPage(
+                                          site: widget.site, vod: vod),
+                                    ),
+                                  ),
                                   onLongPress: () async {
                                     final now = await Store.toggleFavorite(
                                         Favorite(
@@ -671,87 +701,103 @@ class _SitePageState extends State<SitePage> {
                                                 ? '已收藏「${vod.name}」'
                                                 : '已取消收藏')));
                                   },
-                                  onTap: () => Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => DetailPage(
-                                          site: widget.site, vod: vod),
-                                    ),
-                                  ),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Expanded(
-                                        child: Stack(
-                                          fit: StackFit.expand,
-                                          children: [
-                                            ClipRRect(
-                                              borderRadius:
-                                                  BorderRadius.circular(8),
-                                              child: CoverImage(
-                                                  url: vod.pic,
-                                                  // 封面假地址/404 时
-                                                  // 从首集直链截帧
-                                                  videoUrl:
-                                                      vod.coverVideoUrl,
-                                                  headers: vod.picHeaders,
-                                                  width: double.infinity,
-                                                  fit: BoxFit.cover,
-                                                  placeholder: Container(
-                                                    color: Colors.white10,
-                                                    width: double.infinity,
-                                                    child: const Icon(
-                                                        Icons.movie),
-                                                  ),
-                                                ),
-                                            ),
-                                            Positioned(
-                                              left: 4,
-                                              top: 4,
-                                              child: PosterBadges(
-                                                  title: vod.name,
-                                                  remarks: vod.remarks),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                      const SizedBox(height: 5),
-                                      // 标题三行小字号：三列宽约 118dp，
-                                      // 一行约 9 字、三行约 27 字，
-                                      // 尽量展示完整剧名；预留三行高，
-                                      // 同行封面等高不歪。
-                                      SizedBox(
-                                        height: 45,
-                                        child: Text(vod.name,
-                                            maxLines: 3,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                fontSize: 12,
-                                                height: 1.25,
-                                                fontWeight: FontWeight.w500)),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      SizedBox(
-                                        height: 15,
-                                        child: Text(vod.remarks,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                height: 1.3,
-                                                color: Theme.of(context)
-                                                    .colorScheme
-                                                    .onSurfaceVariant)),
-                                      ),
-                                    ],
-                                  ),
                                 );
                               },
                             ),
                           ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+
+/// 海报卡片（抽离成独立 StatelessWidget + RepaintBoundary）：
+/// 网格滚动时只重建进入视口的格子，封面按格子尺寸解码
+/// （cacheWidth），不整张原图进内存（任务8 滑动不卡）。
+class _VodCard extends StatelessWidget {
+  final Vod vod;
+  final int coverCacheWidth;
+  final Color remarkColor;
+  final VoidCallback onTap;
+  final VoidCallback onLongPress;
+  const _VodCard({
+    super.key,
+    required this.vod,
+    required this.coverCacheWidth,
+    required this.remarkColor,
+    required this.onTap,
+    required this.onLongPress,
+  });
+
+  static const _placeholder = ColoredBox(
+    color: Colors.white10,
+    child: SizedBox.expand(child: Icon(Icons.movie)),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    return RepaintBoundary(
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onLongPress,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: CoverImage(
+                      url: vod.pic,
+                      // 封面假地址/404 时从首集直链截帧
+                      videoUrl: vod.coverVideoUrl,
+                      headers: vod.picHeaders,
+                      width: double.infinity,
+                      fit: BoxFit.cover,
+                      cacheWidth: coverCacheWidth,
+                      // 网格小图不做高清升级双份下载，滚动优先。
+                      hdUpgrade: false,
+                      placeholder: _placeholder,
+                    ),
+                  ),
+                  Positioned(
+                    left: 4,
+                    top: 4,
+                    child:
+                        PosterBadges(title: vod.name, remarks: vod.remarks),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 5),
+            // 标题三行小字号：三列宽约 118dp，一行约 9 字、
+            // 三行约 27 字，尽量展示完整剧名；预留三行高，
+            // 同行封面等高不歪。
+            SizedBox(
+              height: 45,
+              child: Text(vod.name,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 12,
+                      height: 1.25,
+                      fontWeight: FontWeight.w500)),
+            ),
+            const SizedBox(height: 2),
+            SizedBox(
+              height: 15,
+              child: Text(vod.remarks,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                      fontSize: 11, height: 1.3, color: remarkColor)),
+            ),
+          ],
+        ),
       ),
     );
   }

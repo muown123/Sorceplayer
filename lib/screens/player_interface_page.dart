@@ -175,7 +175,7 @@ class PlayerInterfacePage extends StatelessWidget {
           ),
           _picker<String>(
             '设备横屏方向',
-            '强制横屏时摄像头在哪边；选一边后转到另一边不会翻转',
+            '全屏强制横屏时手机摄像头（刘海/灵动岛）在哪一侧；选定一边后不会翻到另一边',
             c.landscapeSide,
             const [
               ('cameraLeft', '摄像头在左边'),
@@ -198,7 +198,7 @@ class PlayerInterfacePage extends StatelessWidget {
   }
 }
 
-/// OSD 信息显示：控制栏隐藏时左上角常驻小字。
+/// OSD 信息显示：点击显示控制栏时在顶栏显示；常驻需另开开关。
 class PlayerOsdPage extends StatelessWidget {
   const PlayerOsdPage({super.key});
 
@@ -208,24 +208,53 @@ class PlayerOsdPage extends StatelessWidget {
       title: 'OSD信息显示',
       sections: (context, c, apply) => [
         _section(context, 'OSD', [
-          _switch('系统时间', null, c.osdTime,
-              (v) => apply((c) => c.osdTime = v)),
+          _switch('显示左上角信息',
+              '默认关：全屏点击显示控制栏时，左上角也不显示时间/帧率/倍速/网速，'
+              '右上角不显示电量。打开后才按下面各项显示',
+              c.osdEnabled, (v) => apply((c) => c.osdEnabled = v)),
+          _switch('控制栏隐藏时常驻显示',
+              '默认关。打开「显示左上角信息」后，再打开此项，'
+              '控制栏隐藏（未点击）时左上角也常驻显示；关着则只在点击显示控制栏时出现',
+              c.osdPersistent, (v) => apply((c) {
+                c.osdPersistent = v;
+                if (v) c.osdEnabled = true;
+              })),
+          _switch('系统时间', '顶栏左上角显示当前时间', c.osdTime,
+              (v) => apply((c) {
+                c.osdTime = v;
+                if (v) c.osdEnabled = true;
+              })),
           _switch('实时帧率', '显示源帧率（如 25FPS）；播放内核不提供渲染帧率，拿不到时显示 --',
-              c.osdFps, (v) => apply((c) => c.osdFps = v)),
+              c.osdFps, (v) => apply((c) {
+                c.osdFps = v;
+                if (v) c.osdEnabled = true;
+              })),
           _switch('设备网速', '走本地代理时实测，直连时按缓冲估算并标注',
-              c.osdNetSpeed, (v) => apply((c) => c.osdNetSpeed = v)),
-          _switch('播放速度', null, c.osdPlaySpeed,
-              (v) => apply((c) => c.osdPlaySpeed = v)),
+              c.osdNetSpeed, (v) => apply((c) {
+                c.osdNetSpeed = v;
+                if (v) c.osdEnabled = true;
+              })),
+          _switch('播放速度', '如 1.25x，顶栏左上角显示', c.osdPlaySpeed,
+              (v) => apply((c) {
+                c.osdPlaySpeed = v;
+                if (v) c.osdEnabled = true;
+              })),
           _switch('播放时间', '当前进度/总时长', c.osdPlayTime,
-              (v) => apply((c) => c.osdPlayTime = v)),
+              (v) => apply((c) {
+                c.osdPlayTime = v;
+                if (v) c.osdEnabled = true;
+              })),
           const SwitchListTile(
             title: Text('CPU 占用'),
             subtitle: Text('当前播放内核/平台不提供 CPU 占用数据，暂不支持显示'),
             value: false,
             onChanged: null,
           ),
-          _switch('设备电量', null, c.osdBattery,
-              (v) => apply((c) => c.osdBattery = v)),
+          _switch('设备电量', '顶栏右上角显示电量百分比', c.osdBattery,
+              (v) => apply((c) {
+                c.osdBattery = v;
+                if (v) c.osdEnabled = true;
+              })),
         ]),
         _section(context, '媒体徽标', [
           _switch('显示媒体徽标', '控制栏右下角的分辨率/编码等徽标总开关',
@@ -267,8 +296,10 @@ class PlayerOsdPage extends StatelessWidget {
         const Padding(
           padding: EdgeInsets.only(top: 12),
           child: Text(
-            'OSD 在控制栏隐藏时显示在左上角；控制栏显示时，时间/网速/电量'
-            '同步受上面开关控制。',
+            '默认不显示：点击显示控制栏时左上角也没有这些信息。'
+            '在设置里打开「显示左上角信息」后，时间/帧率/倍速/播放时间/网速'
+            '在顶栏左侧、电量在右侧，各受上面开关控制；'
+            '再打开「控制栏隐藏时常驻显示」，未点击时也常驻。',
             style: TextStyle(fontSize: 12),
           ),
         ),

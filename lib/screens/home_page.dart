@@ -32,6 +32,7 @@ import 'name_remark_dialog.dart';
 import 'settings_page.dart';
 import 'source_config_page.dart';
 import '../services/source_config.dart';
+import '../services/source_overview.dart';
 import 'player_page.dart';
 import 'scan_page.dart';
 import 'search_page.dart';
@@ -649,7 +650,7 @@ class _HomePageState extends State<HomePage> {
     // 大文件走路径流式复制/解压，小源文件才读字节识别。
     const exts = [
       'py', 'js', 'json', 'm3u', 'txt', 'xml', 'db', 'sqlite', 'sqlite3',
-      'html', 'htm', 'zip', 'enc', 'sjs'
+      'html', 'htm', 'zip', 'enc', 'sjs', 'opml'
     ];
     FilePickerResult? result;
     try {
@@ -1870,48 +1871,7 @@ class _HomePageState extends State<HomePage> {
               child: ListView(
                 padding: centeredPadding(context, maxWidth: 980, top: 6), // 底栏留白
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(18),
-                    decoration: BoxDecoration(
-                      color: cs.surfaceContainerHigh,
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                    child: Column(
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                                child: _statCell(
-                                    Icons.grid_view_rounded,
-                                    Colors.indigoAccent,
-                                    '${_siteTotal > 0 ? _siteTotal : _subs.length}',
-                                    '点播源',
-                                    '订阅')),
-                            Expanded(
-                                child: _statCell(
-                                    Icons.rss_feed,
-                                    Colors.orange,
-                                    '${_subs.length + _mediaTotal}',
-                                    '订阅',
-                                    '订阅')),
-                          ],
-                        ),
-                        const SizedBox(height: 18),
-                        Row(
-                          children: [
-                            Expanded(
-                                child: _statCell(Icons.sensors,
-                                    Colors.redAccent, '${_lives.length}',
-                                    '直播列表', '直播')),
-                            Expanded(
-                                child: _statCell(Icons.perm_media,
-                                    Colors.lightBlue, '$_mediaTotal', '媒体源',
-                                    '全部')),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
+                  SourceOverviewSection(onChanged: _load),
                   const SizedBox(height: 14),
                   TextField(
                     decoration: InputDecoration(

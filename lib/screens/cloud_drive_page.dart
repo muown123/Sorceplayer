@@ -23,6 +23,13 @@ class CloudDrivePage extends StatefulWidget {
 class _CloudDrivePageState extends State<CloudDrivePage> {
   bool _ready = false;
 
+  /// 过期后切到登录页；换新登录成功切回文件页并重载根目录
+  /// （文件页是新实例，initState 重新拉列表）。
+  bool _showLogin = false;
+
+  /// 用户坚持用旧凭据重试（过期标记可能已不准）时放行文件页。
+  bool _retryOld = false;
+
   @override
   void initState() {
     super.initState();
@@ -36,18 +43,53 @@ class _CloudDrivePageState extends State<CloudDrivePage> {
     if (!_ready) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
-    return CloudDrives.loggedIn(widget.kind)
-        ? _CloudFilesPage(
-            kind: widget.kind, onLogout: () => setState(() {}))
-        : _CloudLoginPage(
-            kind: widget.kind, onDone: () => setState(() {}));
+    final expired = CloudDrives.authExpired(widget.kind);
+    if (!CloudDrives.loggedIn(widget.kind) ||
+        _showLogin ||
+        (expired && !_retryOld)) {
+      return _CloudLoginPage(
+        kind: widget.kind,
+        expired: expired,
+        onDone: () => setState(() {
+          _showLogin = false;
+          _retryOld = false;
+        }),
+        onRetryOld: expired
+            ? () => setState(() {
+                  _showLogin = false;
+                  _retryOld = true;
+                })
+            : null,
+      );
+    }
+    return _CloudFilesPage(
+      kind: widget.kind,
+      onLogout: () => setState(() {
+        _showLogin = false;
+        _retryOld = false;
+      }),
+      onExpired: () => setState(() {
+        _showLogin = true;
+        _retryOld = false;
+      }),
+    );
   }
 }
 
 class _CloudLoginPage extends StatefulWidget {
   final CloudKind kind;
   final VoidCallback onDone;
-  const _CloudLoginPage({required this.kind, required this.onDone});
+
+  /// 旧登录已过期：页顶明示，引导重新登录。
+  final bool expired;
+
+  /// 不重新登录、先用旧凭据重试一次（过期标记可能已不准）。
+  final VoidCallback? onRetryOld;
+  const _CloudLoginPage(
+      {required this.kind,
+      required this.onDone,
+      this.expired = false,
+      this.onRetryOld});
   @override
   State<_CloudLoginPage> createState() => _CloudLoginPageState();
 }
@@ -232,6 +274,37 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
           Text('登录凭据只保存在本机，不上传、不进备份。',
               textAlign: TextAlign.center,
               style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+          if (widget.expired) ...[
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: cs.errorContainer,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.lock_clock_outlined,
+                      size: 22, color: cs.onErrorContainer),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      '登录已过期\n旧登录凭据已被${k.label}拒绝，请重新登录，登录后自动重新加载文件。',
+                      style: TextStyle(color: cs.onErrorContainer),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (widget.onRetryOld != null)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(
+                  onPressed: widget.onRetryOld,
+                  child: const Text('先用旧登录重试'),
+                ),
+              ),
+          ],
           if (k.supportsSms) ...[
             const SizedBox(height: 20),
             TextField(
@@ -382,7 +455,11 @@ class _CloudLoginPageState extends State<_CloudLoginPage> {
 class _CloudFilesPage extends StatefulWidget {
   final CloudKind kind;
   final VoidCallback onLogout;
-  const _CloudFilesPage({required this.kind, required this.onLogout});
+
+  /// 列表/播放确认登录过期时切回登录页（换新登录后重载）。
+  final VoidCallback onExpired;
+  const _CloudFilesPage(
+      {required this.kind, required this.onLogout, required this.onExpired});
   @override
   State<_CloudFilesPage> createState() => _CloudFilesPageState();
 }
@@ -394,6 +471,7 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
   List<CloudFile> _files = [];
   bool _loading = true;
   String _error = '';
+  bool _expired = false;
 
   @override
   void initState() {
@@ -405,9 +483,13 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
     setState(() {
       _loading = true;
       _error = '';
+      _expired = false;
     });
     try {
       _files = await CloudDrives.list(widget.kind, _stack.last.$1);
+    } on CloudAuthExpiredException catch (e) {
+      _expired = true;
+      _error = '$e';
     } catch (e) {
       _error = '$e'.replaceFirst('Exception: ', '');
     }
@@ -488,6 +570,13 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
           ),
         ),
       );
+    } on CloudAuthExpiredException catch (e) {
+      if (mounted) {
+        Navigator.pop(context);
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('$e')));
+        widget.onExpired();
+      }
     } catch (e) {
       if (mounted) {
         Navigator.pop(context);
@@ -537,12 +626,38 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
             : _error.isNotEmpty
                 ? Center(
                     child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      if (_expired) ...[
+                        Icon(Icons.lock_clock_outlined,
+                            size: 44, color: cs.error),
+                        const SizedBox(height: 10),
+                        const Text('登录已过期',
+                            style: TextStyle(
+                                fontSize: 18, fontWeight: FontWeight.w700)),
+                        const SizedBox(height: 6),
+                      ],
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(_error, textAlign: TextAlign.center),
+                        child: Text(
+                            _expired
+                                ? '${widget.kind.label}的登录凭据已失效，重新登录后会自动重新加载文件。'
+                                : _error,
+                            textAlign: TextAlign.center),
                       ),
                       const SizedBox(height: 12),
-                      FilledButton(onPressed: _load, child: const Text('重试')),
+                      if (_expired)
+                        FilledButton.icon(
+                          onPressed: widget.onExpired,
+                          icon: const Icon(Icons.login),
+                          label: const Text('重新登录'),
+                        )
+                      else
+                        FilledButton(
+                            onPressed: _load, child: const Text('重试')),
+                      if (_expired) ...[
+                        const SizedBox(height: 4),
+                        TextButton(
+                            onPressed: _load, child: const Text('先重试一次')),
+                      ],
                     ]),
                   )
                 : _files.isEmpty
