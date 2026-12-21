@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../models/models.dart';
 import '../screens/cloud_drive_page.dart';
@@ -19,7 +22,10 @@ import 'cloud_icons.dart';
 class LibraryGridItem {
   final String id;
   final Widget child;
-  const LibraryGridItem(this.id, this.child);
+
+  /// 长按松手未拖动时弹出的编辑菜单（拖动则排序）。
+  final VoidCallback? onMenu;
+  const LibraryGridItem(this.id, this.child, {this.onMenu});
 }
 
 class LibraryReorderGrid extends StatefulWidget {
@@ -106,27 +112,11 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
             key: ValueKey(item.id),
             onWillAcceptWithDetails: (d) => d.data != item.id,
             onAcceptWithDetails: (d) => _move(d.data, item.id),
-            builder: (context, candidate, _) => LongPressDraggable<String>(
-              data: item.id,
-              feedback: Material(
-                color: Colors.transparent,
-                elevation: 12,
-                borderRadius: BorderRadius.circular(24),
-                child: SizedBox(
-                    width: cellW, height: extent, child: item.child),
-              ),
-              childWhenDragging: Opacity(opacity: 0.35, child: item.child),
-              child: candidate.isEmpty
-                  ? item.child
-                  : DecoratedBox(
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(
-                            color: Theme.of(context).colorScheme.primary,
-                            width: 2),
-                      ),
-                      child: item.child,
-                    ),
+            builder: (context, candidate, _) => _DraggableCard(
+              item: item,
+              cellW: cellW,
+              extent: extent,
+              candidate: candidate.isNotEmpty,
             ),
           );
         },
@@ -135,26 +125,75 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
   }
 }
 
+
+/// 长按拖动排序；长按后原地松手（位移<14）弹编辑菜单。
+class _DraggableCard extends StatefulWidget {
+  final LibraryGridItem item;
+  final double cellW;
+  final double extent;
+  final bool candidate;
+  const _DraggableCard(
+      {required this.item,
+      required this.cellW,
+      required this.extent,
+      required this.candidate});
+  @override
+  State<_DraggableCard> createState() => _DraggableCardState();
+}
+
+class _DraggableCardState extends State<_DraggableCard> {
+  Offset? _start;
+  double _moved = 0;
+  @override
+  Widget build(BuildContext context) {
+    final item = widget.item;
+    return LongPressDraggable<String>(
+      data: item.id,
+      onDragStarted: () {
+        _start = null;
+        _moved = 0;
+      },
+      onDragUpdate: (d) {
+        _start ??= d.globalPosition;
+        final m = (d.globalPosition - _start!).distance;
+        if (m > _moved) _moved = m;
+      },
+      onDragEnd: (_) {
+        if (_moved < 14 && item.onMenu != null) {
+          WidgetsBinding.instance
+              .addPostFrameCallback((_) => item.onMenu!());
+        }
+      },
+      feedback: Material(
+        color: Colors.transparent,
+        elevation: 12,
+        borderRadius: BorderRadius.circular(24),
+        child: SizedBox(
+            width: widget.cellW, height: widget.extent, child: item.child),
+      ),
+      childWhenDragging: Opacity(opacity: 0.35, child: item.child),
+      child: !widget.candidate
+          ? item.child
+          : DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                    color: Theme.of(context).colorScheme.primary, width: 2),
+              ),
+              child: item.child,
+            ),
+    );
+  }
+}
+
 /// 上方 4 卡：本地文件 / 相册视频 / 网络链接 / 媒体库。
 List<LibraryGridItem> libraryTopItems(BuildContext context,
     {required VoidCallback onMediaLibrary}) {
   return [
-    LibraryGridItem(
-        'top:local',
-        _bigCard(context, Icons.folder, Colors.amber, '本地文件',
-            '本机 / 文件夹 / 播放文件', () => _localSheet(context))),
-    LibraryGridItem(
-        'top:photos',
-        _bigCard(context, Icons.photo_library, Colors.blue, '相册视频',
-            '从照片播放', () => playFromPhotos(context))),
-    LibraryGridItem(
-        'top:link',
-        _bigCard(context, Icons.link, Colors.teal, '网络链接',
-            'm3u8 / mp4 直链', () => playFromLink(context))),
-    LibraryGridItem(
-        'top:media',
-        _bigCard(context, Icons.video_library, Colors.greenAccent, '媒体库',
-            'Emby / Jellyfin / AList', onMediaLibrary)),
+    _item('top:local', Icons.folder, Colors.amber, '本地文件', '本机 / 文件夹 / 播放文件', () => _localSheet(context), titleSize: 18),
+    _item('top:photos', Icons.photo_library, Colors.blue, '相册视频', '从照片播放', () => playFromPhotos(context), titleSize: 18),
+    _item('top:link', Icons.link, Colors.teal, '网络链接', 'm3u8 / mp4 直链', () => playFromLink(context), titleSize: 18),
+    _item('top:media', Icons.video_library, Colors.greenAccent, '媒体库', 'Emby / Jellyfin / AList', onMediaLibrary, titleSize: 18),
   ];
 }
 
@@ -178,16 +217,12 @@ List<LibraryGridItem> libraryCloudItems(BuildContext context) {
       (CloudKind.xunlei, Icons.bolt, Colors.blueAccent, '短信验证码', 'xunlei'),
       (CloudKind.yidong, Icons.cloud, Colors.blue, '网页短信登录', 'yidong'),
     ])
-      LibraryGridItem(
-          'cloud:$key',
-          _card(context, icon, color, kind.label, sub,
-              () => push(CloudDrivePage(kind: kind)),
-              iconKey: key)),
-    LibraryGridItem(
-        'cloud:guangya',
-        _card(context, Icons.wb_sunny, Colors.amber, '光鸭云盘', '短信/扫码登录',
-            () => push(const GuangyaPage()),
-            iconKey: 'guangya')),
+      _item('cloud:$key', icon, color, kind.label, sub,
+          () => push(CloudDrivePage(kind: kind)),
+          iconKey: key),
+    _item('cloud:guangya', Icons.wb_sunny, Colors.amber, '光鸭云盘',
+        '短信/扫码登录', () => push(const GuangyaPage()),
+        iconKey: 'guangya'),
   ];
 }
 
@@ -196,16 +231,14 @@ List<LibraryGridItem> librarySiteItems(
     BuildContext context, List<Site> sites) {
   return [
     for (final site in sites)
-      LibraryGridItem(
+      _item(
           'site:${site.key}',
-          _card(
-              context,
-              Icons.storage,
-              Colors.teal,
-              site.name,
-              site.type == 10 ? 'AList' : '服务器',
-              () => Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => SitePage(site: site))))),
+          Icons.storage,
+          Colors.teal,
+          site.name,
+          site.type == 10 ? 'AList' : '服务器',
+          () => Navigator.push(context,
+              MaterialPageRoute(builder: (_) => SitePage(site: site)))),
   ];
 }
 
@@ -214,119 +247,279 @@ List<LibraryGridItem> libraryExtraItems(BuildContext context) {
   void push(Widget page) =>
       Navigator.push(context, MaterialPageRoute(builder: (_) => page));
   return [
-    LibraryGridItem(
-        'extra:private',
-        _bigCard(context, Icons.lock, Colors.indigoAccent, '本地私密',
-            'PIN 锁定空间', () => openLocalPrivate(context))),
-    LibraryGridItem(
-        'extra:iptv',
-        _bigCard(context, Icons.live_tv, Colors.redAccent, 'IPTV', '直播列表',
-            () => _iptv(context))),
-    LibraryGridItem(
+    _item('extra:private', Icons.lock, Colors.indigoAccent, '本地私密',
+        'PIN 锁定空间', () => openLocalPrivate(context),
+        titleSize: 18),
+    _item('extra:iptv', Icons.live_tv, Colors.redAccent, 'IPTV', '直播列表',
+        () => _iptv(context),
+        titleSize: 18),
+    _item(
         'account:bilibili',
-        _card(context, Icons.live_tv, Colors.pinkAccent, '哔哩哔哩',
-            '免登录看 · 登录提画质',
-            () => push(const SitePage(
-                site: Site(
-                    key: 'bilibili',
-                    name: '哔哩哔哩',
-                    type: 14,
-                    api: 'bilibili://'))),
-            iconKey: 'bilibili')),
-    LibraryGridItem(
+        Icons.live_tv,
+        Colors.pinkAccent,
+        '哔哩哔哩',
+        '免登录看 · 登录提画质',
+        () => push(const SitePage(
+            site: Site(
+                key: 'bilibili',
+                name: '哔哩哔哩',
+                type: 14,
+                api: 'bilibili://'))),
+        iconKey: 'bilibili'),
+    _item(
         'account:douyin',
-        _card(
-            context,
-            Icons.music_note,
-            Theme.of(context).colorScheme.onSurfaceVariant,
-            '抖音',
-            '热搜榜 · 点登录填Cookie',
-            () => push(const SitePage(
-                site: Site(key: 'douyin', name: '抖音', type: 15, api: 'douyin://'))),
-            iconKey: 'douyin')),
-    LibraryGridItem(
+        Icons.music_note,
+        Theme.of(context).colorScheme.onSurfaceVariant,
+        '抖音',
+        '热搜榜 · 点登录填Cookie',
+        () => push(const SitePage(
+            site: Site(key: 'douyin', name: '抖音', type: 15, api: 'douyin://'))),
+        iconKey: 'douyin'),
+    _item(
         'account:hongguo',
-        _card(context, Icons.person, Colors.indigoAccent, '红果短剧',
-            '需App签名 · 看说明',
-            () => push(const SitePage(
-                site: Site(
-                    key: 'hongguo',
-                    name: '红果短剧',
-                    type: 16,
-                    api: 'hongguo://'))),
-            iconKey: 'hongguo')),
+        Icons.person,
+        Colors.indigoAccent,
+        '红果短剧',
+        '需App签名 · 看说明',
+        () => push(const SitePage(
+            site: Site(
+                key: 'hongguo',
+                name: '红果短剧',
+                type: 16,
+                api: 'hongguo://'))),
+        iconKey: 'hongguo'),
   ];
 }
 
-Widget _bigCard(BuildContext context, IconData icon, Color color, String title,
-    String subtitle, VoidCallback onTap) {
-  final cs = Theme.of(context).colorScheme;
-  return GestureDetector(
-    onTap: onTap,
-    child: Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(22),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon, color: color, size: 34),
-          const SizedBox(height: 10),
-          Text(title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style:
-                  const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 2),
-          Text(subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
-        ],
-      ),
-    ),
-  );
+
+/// 统一卡片：左上名称、右上图标（36 固定盒，上下列冲齐）、
+/// 左下副信息、右下 ⋯。长按原地松手或点 ⋯ 弹编辑菜单：
+/// 编辑名称 / 修改图标（相册选图）/ 恢复默认，落盘本机
+/// （library_card_custom_v1，按卡片 id 存名称与图标 base64）。
+class _LibraryCard extends StatefulWidget {
+  final String id;
+  final IconData icon;
+  final Color color;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+  final String? iconKey;
+  final double titleSize;
+  const _LibraryCard(
+      {super.key,
+      required this.id,
+      required this.icon,
+      required this.color,
+      required this.title,
+      required this.subtitle,
+      required this.onTap,
+      this.iconKey,
+      this.titleSize = 16});
+  @override
+  State<_LibraryCard> createState() => _LibraryCardState();
 }
 
-Widget _card(BuildContext context, IconData icon, Color color, String title,
+class _LibraryCardState extends State<_LibraryCard> {
+  static const _customKey = 'library_card_custom_v1';
+  String _name = '';
+  String _iconB64 = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final list = await Store.loadJsonList(_customKey);
+    for (final e in list) {
+      if ('${e['id']}' == widget.id && mounted) {
+        setState(() {
+          _name = '${e['name'] ?? ''}';
+          _iconB64 = '${e['icon'] ?? ''}';
+        });
+      }
+    }
+  }
+
+  Future<void> _save() async {
+    final list = await Store.loadJsonList(_customKey);
+    final out = [
+      for (final e in list)
+        if ('${e['id']}' != widget.id) e,
+      if (_name.isNotEmpty || _iconB64.isNotEmpty)
+        {'id': widget.id, 'name': _name, 'icon': _iconB64},
+    ];
+    await Store.saveJsonList(_customKey, out);
+  }
+
+  Future<void> showMenu() async {
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(_name.isEmpty ? widget.title : _name,
+                  style: const TextStyle(
+                      fontSize: 17, fontWeight: FontWeight.w700)),
+            ),
+          ),
+          ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('编辑名称'),
+              onTap: () => Navigator.pop(ctx, 'rename')),
+          ListTile(
+              leading: const Icon(Icons.account_circle_outlined),
+              title: const Text('修改图标'),
+              subtitle: const Text('从相册选择图片'),
+              onTap: () => Navigator.pop(ctx, 'icon')),
+          if (_name.isNotEmpty || _iconB64.isNotEmpty)
+            ListTile(
+                leading: const Icon(Icons.restart_alt),
+                title: const Text('恢复默认'),
+                subtitle: const Text('名称与图标都恢复'),
+                onTap: () => Navigator.pop(ctx, 'reset')),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+    if (action == null || !mounted) return;
+    if (action == 'rename') {
+      final ctl =
+          TextEditingController(text: _name.isEmpty ? widget.title : _name);
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('编辑名称'),
+          content: TextField(
+              controller: ctl,
+              autofocus: true,
+              decoration: const InputDecoration(labelText: '卡片名称')),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('保存')),
+          ],
+        ),
+      );
+      if (ok == true && mounted) {
+        setState(() {
+          final v = ctl.text.trim();
+          _name = (v.isEmpty || v == widget.title) ? '' : v;
+        });
+        await _save();
+      }
+    } else if (action == 'icon') {
+      final picked = await ImagePicker().pickImage(
+          source: ImageSource.gallery, maxWidth: 256, maxHeight: 256, imageQuality: 85);
+      if (picked == null || !mounted) return;
+      final bytes = await picked.readAsBytes();
+      if (!mounted) return;
+      setState(() => _iconB64 = base64Encode(bytes));
+      await _save();
+    } else if (action == 'reset') {
+      setState(() {
+        _name = '';
+        _iconB64 = '';
+      });
+      await _save();
+    }
+  }
+
+  Widget _iconWidget() {
+    if (_iconB64.isNotEmpty) {
+      try {
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: Image.memory(base64Decode(_iconB64),
+              width: 36, height: 36, fit: BoxFit.cover),
+        );
+      } catch (_) {}
+    }
+    if (widget.iconKey != null) {
+      return BrandIcon(widget.iconKey!,
+          size: 36,
+          fallback: Icon(widget.icon, color: widget.color, size: 32));
+    }
+    return Icon(widget.icon, color: widget.color, size: 32);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return GestureDetector(
+      onTap: widget.onTap,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(14, 12, 12, 10),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(22),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Expanded(
+                child: Text(_name.isEmpty ? widget.title : _name,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        fontSize: widget.titleSize,
+                        height: 1.15,
+                        fontWeight: FontWeight.w700)),
+              ),
+              const SizedBox(width: 8),
+              SizedBox(width: 36, height: 36, child: Center(child: _iconWidget())),
+            ]),
+            const Spacer(),
+            Row(children: [
+              Expanded(
+                child: Text(widget.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style:
+                        TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
+              ),
+              InkWell(
+                onTap: showMenu,
+                borderRadius: BorderRadius.circular(12),
+                child: Padding(
+                  padding: const EdgeInsets.all(2),
+                  child: Icon(Icons.more_horiz,
+                      size: 18, color: cs.onSurfaceVariant),
+                ),
+              ),
+            ]),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+LibraryGridItem _item(String id, IconData icon, Color color, String title,
     String subtitle, VoidCallback onTap,
-    {String? iconKey}) {
-  final cs = Theme.of(context).colorScheme;
-  return GestureDetector(
-    onTap: onTap,
-    child: Container(
-      padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(22),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          if (iconKey != null)
-            BrandIcon(iconKey,
-                size: 34,
-                fallback: Icon(icon, color: color, size: 32))
-          else
-            Icon(icon, color: color, size: 32),
-          const SizedBox(height: 9),
-          Text(title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style:
-                  const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-          if (subtitle.isNotEmpty)
-            Text(subtitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant)),
-        ],
-      ),
-    ),
+    {String? iconKey, double titleSize = 16}) {
+  final key = GlobalKey<_LibraryCardState>();
+  return LibraryGridItem(
+    id,
+    _LibraryCard(
+        key: key,
+        id: id,
+        icon: icon,
+        color: color,
+        title: title,
+        subtitle: subtitle,
+        onTap: onTap,
+        iconKey: iconKey,
+        titleSize: titleSize),
+    onMenu: () => key.currentState?.showMenu(),
   );
 }
 
