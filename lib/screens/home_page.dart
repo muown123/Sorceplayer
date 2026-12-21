@@ -6,6 +6,7 @@ import 'package:file_picker/file_picker.dart'
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/option_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -395,45 +396,39 @@ class _HomePageState extends State<HomePage> {
   Future<void> _showAddMenu() async {
     final v = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: const Icon(Icons.link),
-              title: const Text('添加链接'),
-              subtitle: const Text(
-                  '粘贴任意包含链接的内容自动识别：TVBox · M3U · Venera · Legado · LX Music · AList · AngelLive · RSS · 播客'),
-              onTap: () => Navigator.pop(ctx, 'sub'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.qr_code_scanner),
-              title: const Text('扫码添加'),
-              subtitle: const Text('扫 sorce:// 专用链接或订阅链接二维码'),
-              onTap: () => Navigator.pop(ctx, 'scan'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.file_upload_outlined),
-              title: const Text('导入文件'),
-              subtitle: const Text(
-                  '.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别，可多选批量导入'),
-              onTap: () => Navigator.pop(ctx, 'pyfile'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.folder_open_outlined),
-              title: const Text('导入数据库文件夹'),
-              subtitle: const Text('AiniPlayer 式：文件夹里放 .db 库，设置即用'),
-              onTap: () => Navigator.pop(ctx, 'dbfolder'),
-            ),
-            ListTile(
-              leading: const Icon(Icons.language_outlined),
-              title: const Text('打开网页 / HTML'),
-              subtitle: const Text('粘贴网页链接在 App 内浏览，可提取视频/图片'),
-              onTap: () => Navigator.pop(ctx, 'html'),
-            ),
-          ],
+      builder: (ctx) => OptionSheetBody(title: '添加来源', children: [
+        OptionTile(
+          icon: Icons.link,
+          title: '添加链接',
+          subtitle:
+              '粘贴任意包含链接的内容自动识别：TVBox · M3U · Venera · Legado · LX Music · AList · AngelLive · RSS · 播客',
+          onTap: () => Navigator.pop(ctx, 'sub'),
         ),
-      ),
+        OptionTile(
+          icon: Icons.qr_code_scanner,
+          title: '扫码添加',
+          subtitle: '扫 sorce:// 专用链接或订阅链接二维码',
+          onTap: () => Navigator.pop(ctx, 'scan'),
+        ),
+        OptionTile(
+          icon: Icons.file_upload_outlined,
+          title: '导入文件',
+          subtitle: '.py/.js/.json/.m3u/.txt/.xml/.db/.zip 自动识别，可多选批量导入',
+          onTap: () => Navigator.pop(ctx, 'pyfile'),
+        ),
+        OptionTile(
+          icon: Icons.folder_open_outlined,
+          title: '导入数据库文件夹',
+          subtitle: 'AiniPlayer 式：文件夹里放 .db 库，设置即用',
+          onTap: () => Navigator.pop(ctx, 'dbfolder'),
+        ),
+        OptionTile(
+          icon: Icons.language_outlined,
+          title: '打开网页 / HTML',
+          subtitle: '粘贴网页链接在 App 内浏览，可提取视频/图片',
+          onTap: () => Navigator.pop(ctx, 'html'),
+        ),
+      ]),
     );
     if (v == 'sub') await _addSubscription();
     if (v == 'scan' && mounted) {
@@ -1408,16 +1403,34 @@ class _HomePageState extends State<HomePage> {
   // 点播源各分类（订阅/直播/媒体源及组；网盘/本地文件/账户已移资源库上方）可点标题旁
   // 箭头收起，免得订阅过多不停下滑；状态落盘记住。
   Set<String> _collapsed = {};
+  // 分组默认：未分组展开、其余分组收起（2026-12-21）。
+  // 手动展开过的分组记在这里落盘，下次仍展开；收起则移出。
+  Set<String> _expandedGroups = {};
 
-  bool _isCollapsed(String key) =>
-      _query.isEmpty && _collapsed.contains(key);
+  bool _isGroupKey(String key) => key.contains('组:');
+  bool _isUngroupedKey(String key) => key.endsWith('组:未分组');
+
+  bool _isCollapsed(String key) {
+    if (_query.isNotEmpty) return false;
+    if (_isGroupKey(key) && !_isUngroupedKey(key)) {
+      return !_expandedGroups.contains(key);
+    }
+    return _collapsed.contains(key);
+  }
 
   void _toggleCollapsed(String key) {
     setState(() {
-      if (!_collapsed.remove(key)) _collapsed.add(key);
+      if (_isGroupKey(key) && !_isUngroupedKey(key)) {
+        if (!_expandedGroups.remove(key)) _expandedGroups.add(key);
+        _collapsed.remove(key);
+      } else {
+        if (!_collapsed.remove(key)) _collapsed.add(key);
+      }
     });
     Store.saveJsonList('home_collapsed_sections',
         [for (final k in _collapsed) {'key': k}]);
+    Store.saveJsonList('home_expanded_group_sections',
+        [for (final k in _expandedGroups) {'key': k}]);
   }
 
   Widget _collapseChevron(String key) => AnimatedRotation(
@@ -1445,6 +1458,9 @@ class _HomePageState extends State<HomePage> {
     _groups = await Store.loadGroups();
     final collapsed = await Store.loadJsonList('home_collapsed_sections');
     _collapsed = {for (final c in collapsed) '${c['key']}'}..remove('');
+    final expanded =
+        await Store.loadJsonList('home_expanded_group_sections');
+    _expandedGroups = {for (final c in expanded) '${c['key']}'}..remove('');
   }
 
   Future<void> _saveCount(String url, int count) async {
@@ -2208,6 +2224,12 @@ class _SiteListPage extends StatefulWidget {
 class _SiteListPageState extends State<_SiteListPage> {
   final Map<int, SourceCheckResult> _results = {};
   bool _hideFailed = false;
+  // 分组默认：未分组展开、其余分组收起（2026-12-21），点标题切换。
+  final Set<String> _expandedSiteGroups = {};
+  bool _ungroupedCollapsed = false;
+
+  bool _siteGroupCollapsed(String gname) =>
+      gname == '未分组' ? _ungroupedCollapsed : !_expandedSiteGroups.contains(gname);
   Map<
       String,
       ({
@@ -2515,24 +2537,49 @@ class _SiteListPageState extends State<_SiteListPage> {
                   : [('', order)];
               final rows = <Object>[
                 for (final (gname, idxs) in sections) ...[
-                  if (hasGroups) gname,
-                  ...idxs,
+                  if (hasGroups) (gname, idxs.length),
+                  if (!hasGroups || !_siteGroupCollapsed(gname)) ...idxs,
                 ]
               ];
               return ListView.builder(
                 itemCount: rows.length,
                 itemBuilder: (ctx, pos) {
                   final row = rows[pos];
-                  if (row is String) {
-                    return Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
-                      child: Row(children: [
-                        const Icon(Icons.folder_outlined, size: 18),
-                        const SizedBox(width: 6),
-                        Text(row,
-                            style: const TextStyle(
-                                fontSize: 15, fontWeight: FontWeight.w600)),
-                      ]),
+                  if (row is (String, int)) {
+                    final (gname, count) = row;
+                    final collapsed = _siteGroupCollapsed(gname);
+                    return InkWell(
+                      onTap: () => setState(() {
+                        if (gname == '未分组') {
+                          _ungroupedCollapsed = !_ungroupedCollapsed;
+                        } else if (!_expandedSiteGroups.remove(gname)) {
+                          _expandedSiteGroups.add(gname);
+                        }
+                      }),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 4),
+                        child: Row(children: [
+                          const Icon(Icons.folder_outlined, size: 18),
+                          const SizedBox(width: 6),
+                          Text(gname,
+                              style: const TextStyle(
+                                  fontSize: 15, fontWeight: FontWeight.w600)),
+                          const SizedBox(width: 8),
+                          Text('$count',
+                              style: TextStyle(
+                                  color: Theme.of(ctx)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
+                          AnimatedRotation(
+                            turns: collapsed ? -0.25 : 0,
+                            duration: const Duration(milliseconds: 180),
+                            child: Icon(Icons.expand_more,
+                                color: Theme.of(ctx)
+                                    .colorScheme
+                                    .onSurfaceVariant),
+                          ),
+                        ]),
+                      ),
                     );
                   }
                   final i = row as int;
@@ -2542,14 +2589,38 @@ class _SiteListPageState extends State<_SiteListPage> {
                   final grey = pref.enabled
                       ? null
                       : Theme.of(ctx).colorScheme.onSurfaceVariant;
-                  return Opacity(
+                  // 每源独立边框卡（2026-12-21 参考图）：明显描边+
+                  // 圆角+轻阴影，卡间距隔开，开关/三点保留。
+                  return Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 5, 16, 5),
+                    child: Opacity(
                     opacity: pref.enabled ? 1 : 0.55,
-                    child: ListTile(
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: Theme.of(ctx).colorScheme.surface,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                            color: Theme.of(ctx)
+                                .colorScheme
+                                .onSurface
+                                .withValues(alpha: 0.22),
+                            width: 1),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.05),
+                            blurRadius: 8,
+                            offset: const Offset(0, 2),
+                          ),
+                        ],
+                      ),
+                      child: ListTile(
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18)),
                       dense: true,
                       visualDensity:
                           const VisualDensity(horizontal: -2, vertical: -4),
                       contentPadding:
-                          const EdgeInsets.fromLTRB(12, 0, 2, 0),
+                          const EdgeInsets.fromLTRB(12, 0, 0, 0),
                       minVerticalPadding: 2,
                       minLeadingWidth: 22,
                       horizontalTitleGap: 8,
@@ -2581,7 +2652,7 @@ class _SiteListPageState extends State<_SiteListPage> {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              color: grey, fontSize: 13.5, height: 1.15)),
+                              color: grey, fontSize: 16, fontWeight: FontWeight.w600, height: 1.15)),
                       subtitle: Text(
                           withRemark(
                               r?.msg ??
@@ -2593,15 +2664,16 @@ class _SiteListPageState extends State<_SiteListPage> {
                                               ? _spiderLabel(site)
                                               : 'CMS 源'))),
                               pref.remark),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          // 失效原因完整展示：不截断、多行换行
+                          // （2026-12-21 截图，原因被省略号吃掉）。
+                          softWrap: true,
                           style: TextStyle(
-                              color: grey, fontSize: 11, height: 1.1)),
+                              color: grey, fontSize: 12.5, height: 1.25)),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           SizedBox(
-                            width: 44,
+                            width: 36,
                             height: 32,
                             child: Transform.scale(
                               scale: 0.82,
@@ -2629,7 +2701,7 @@ class _SiteListPageState extends State<_SiteListPage> {
                             PopupMenuButton<String>(
                               padding: EdgeInsets.zero,
                               constraints: const BoxConstraints(
-                                  minWidth: 28, minHeight: 32),
+                                  minWidth: 24, minHeight: 32),
                               iconSize: 20,
                               icon: const Icon(Icons.more_vert),
                               onSelected: (v) => v == 'recheck'
@@ -2668,6 +2740,8 @@ class _SiteListPageState extends State<_SiteListPage> {
                           : ScaffoldMessenger.of(context).showSnackBar(
                               const SnackBar(
                                   content: Text('该站点已禁用，打开右侧开关启用'))),
+                      ),
+                    ),
                     ),
                   );
                 },

@@ -12,6 +12,7 @@ import 'package:flutter/material.dart';
 import '../widgets/expandable_title.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/option_sheet.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -130,25 +131,20 @@ class _BatchOverwrite {
 Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
   final choice = await showModalBottomSheet<String>(
     context: context,
-    builder: (ctx) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ListTile(
-            leading: const Icon(Icons.link),
-            title: Text('添加${kind.label}源链接'),
-            subtitle: const Text('iDuanju 订阅 / 单插件等链接'),
+    builder: (ctx) => OptionSheetBody(title: '添加${kind.label}源', children: [
+          OptionTile(
+            icon: Icons.link,
+            title: '添加${kind.label}源链接',
+            subtitle: 'iDuanju 订阅 / 单插件等链接',
             onTap: () => Navigator.pop(ctx, 'link'),
           ),
-          ListTile(
-            leading: const Icon(Icons.file_upload_outlined),
-            title: Text('导入${kind.label}源文件'),
-              subtitle: const Text('从文件 App 选择源文件，可多选批量导入'),
+          OptionTile(
+            icon: Icons.file_upload_outlined,
+            title: '导入${kind.label}源文件',
+            subtitle: '从文件 App 选择源文件，可多选批量导入',
             onTap: () => Navigator.pop(ctx, 'file'),
           ),
-        ],
-      ),
-    ),
+        ]),
   );
   if (choice == null || !context.mounted) return false;
 

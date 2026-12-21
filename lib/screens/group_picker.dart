@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models/models.dart';
 import '../services/store.dart';
+import '../widgets/option_sheet.dart';
 
 /// 分组选择器（仿映匣添加源时的分组行）：未分组 / 已有分组 / 新建分组。
 /// 返回分组名（空字符串 = 未分组），取消返回 null。
@@ -10,36 +11,26 @@ Future<String?> pickGroup(BuildContext context, {String current = ''}) async {
   if (!context.mounted) return null;
   final picked = await showModalBottomSheet<String>(
     context: context,
-    builder: (ctx) => SafeArea(
-      child: ListView(
-        shrinkWrap: true,
-        children: [
-          const ListTile(
-            title: Text('选择分组', style: TextStyle(fontWeight: FontWeight.w600)),
-          ),
-          ListTile(
-            leading: Icon(current.isEmpty
-                ? Icons.radio_button_checked
-                : Icons.radio_button_unchecked),
-            title: const Text('未分组'),
-            onTap: () => Navigator.pop(ctx, ''),
-          ),
-          for (final g in groups)
-            ListTile(
-              leading: Icon(current == g.name
-                  ? Icons.radio_button_checked
-                  : Icons.radio_button_unchecked),
-              title: Text(g.name),
-              onTap: () => Navigator.pop(ctx, g.name),
-            ),
-          ListTile(
-            leading: const Icon(Icons.create_new_folder_outlined),
-            title: const Text('新建分组'),
-            onTap: () => Navigator.pop(ctx, '\u0001new'),
-          ),
-        ],
+    builder: (ctx) => OptionSheetBody(title: '选择分组', children: [
+      OptionTile(
+        icon: Icons.folder_off_outlined,
+        title: '未分组',
+        selected: current.isEmpty,
+        onTap: () => Navigator.pop(ctx, ''),
       ),
-    ),
+      for (final g in groups)
+        OptionTile(
+          icon: Icons.folder_outlined,
+          title: g.name,
+          selected: current == g.name,
+          onTap: () => Navigator.pop(ctx, g.name),
+        ),
+      OptionTile(
+        icon: Icons.create_new_folder_outlined,
+        title: '新建分组',
+        onTap: () => Navigator.pop(ctx, '\u0001new'),
+      ),
+    ]),
   );
   if (picked == null) return null;
   if (picked == '\u0001new') {

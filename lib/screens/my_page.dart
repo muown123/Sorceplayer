@@ -44,7 +44,7 @@ class _CalEntry {
         'time': time, 'season': season, 'ep': ep, 'total': total,
         'year': year, 'genre': genre, 'source': source,
       };
-  factory _CalEntry.fromJson(Map j) => _CalEntry(
+  factory _CalEntry.fromJson(Map<String, dynamic> j) => _CalEntry(
         id: '${j['id'] ?? ''}',
         title: '${j['title'] ?? ''}',
         cover: '${j['cover'] ?? ''}',
@@ -99,7 +99,7 @@ class _MyPageState extends State<MyPage> {
     try {
       final raw = prefs.getString(_modulesKey);
       if (raw != null) {
-        final j = jsonDecode(raw) as Map;
+        final j = (jsonDecode(raw) as Map).cast<String, dynamic>();
         final order = [for (final e in (j['order'] as List? ?? [])) '$e']
             .where((id) => _allModules.any((m) => m.$1 == id))
             .toList();
@@ -117,7 +117,7 @@ class _MyPageState extends State<MyPage> {
       if (raw != null) {
         _calendar = [
           for (final e in jsonDecode(raw) as List)
-            if (e is Map) _CalEntry.fromJson(e)
+            if (e is Map) _CalEntry.fromJson(e.cast<String, dynamic>())
         ];
       }
     } catch (_) {}

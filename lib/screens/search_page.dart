@@ -11,6 +11,7 @@ import '../services/site_cache.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/option_sheet.dart';
 import '../widgets/responsive.dart';
 import 'detail_page.dart';
 
@@ -395,29 +396,23 @@ class _SearchPageState extends State<SearchPage> {
   Future<void> _presetMenu(SearchScopePreset preset) async {
     final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-            title: Text('固定分组「${preset.name}」',
-                style: const TextStyle(fontWeight: FontWeight.w700)),
-            subtitle: Text(preset.custom
-                ? '${preset.sites.length} 个源'
-                : '全部源'),
-          ),
-          ListTile(
-            leading: const Icon(Icons.swap_horiz),
-            title: const Text('切换到这个分组'),
-            onTap: () => Navigator.pop(ctx, 'apply'),
-          ),
-          ListTile(
-            leading: Icon(Icons.delete_outline,
-                color: Theme.of(ctx).colorScheme.error),
-            title: const Text('删除这个固定分组'),
-            subtitle: const Text('只删分组，当前搜索范围不变'),
-            onTap: () => Navigator.pop(ctx, 'delete'),
-          ),
-        ]),
-      ),
+      builder: (ctx) => OptionSheetBody(
+          title: '固定分组「${preset.name}」',
+          children: [
+            OptionTile(
+              icon: Icons.swap_horiz,
+              title: '切换到这个分组',
+              subtitle: preset.custom ? '${preset.sites.length} 个源' : '全部源',
+              onTap: () => Navigator.pop(ctx, 'apply'),
+            ),
+            OptionTile(
+              icon: Icons.delete_outline,
+              title: '删除这个固定分组',
+              subtitle: '只删分组，当前搜索范围不变',
+              destructive: true,
+              onTap: () => Navigator.pop(ctx, 'delete'),
+            ),
+          ]),
     );
     if (!mounted || action == null) return;
     if (action == 'apply') {

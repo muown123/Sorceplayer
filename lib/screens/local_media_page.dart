@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import '../services/file_pick.dart';
 import '../services/store.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/option_sheet.dart';
 import '../widgets/responsive.dart';
 import 'player_page.dart';
 
@@ -354,16 +355,12 @@ Future<void> addLocalFolder(BuildContext context) async {
   if (saved.isNotEmpty && context.mounted) {
     final choice = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
+      builder: (ctx) => OptionSheetBody(title: '本地文件夹', children: [
             for (final f in saved)
-              ListTile(
-                leading: const Icon(Icons.folder),
-                title: Text('${f['name']}'),
-                subtitle: Text('${f['path']}',
-                    maxLines: 1, overflow: TextOverflow.ellipsis),
+              OptionTile(
+                icon: Icons.folder,
+                title: '${f['name']}',
+                subtitle: '${f['path']}',
                 trailing: IconButton(
                   icon: const Icon(Icons.delete_outline),
                   onPressed: () async {
@@ -378,14 +375,12 @@ Future<void> addLocalFolder(BuildContext context) async {
                 ),
                 onTap: () => Navigator.pop(ctx, '${f['path']}'),
               ),
-            ListTile(
-              leading: const Icon(Icons.create_new_folder_outlined),
-              title: const Text('添加新文件夹'),
+            OptionTile(
+              icon: Icons.create_new_folder_outlined,
+              title: '添加新文件夹',
               onTap: () => Navigator.pop(ctx, ''),
             ),
-          ],
-        ),
-      ),
+          ]),
     );
     if (choice == null || choice == 'removed' || !context.mounted) return;
     if (choice.isNotEmpty) {
@@ -439,23 +434,18 @@ Future<void> playFromPhotos(BuildContext context) async {
   if (!context.mounted) return;
   final choice = await showModalBottomSheet<String>(
     context: context,
-    builder: (ctx) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ListTile(
-            leading: const Icon(Icons.play_circle),
-            title: const Text('选视频'),
+    builder: (ctx) => OptionSheetBody(title: '从相册打开', children: [
+          OptionTile(
+            icon: Icons.play_circle,
+            title: '选视频',
             onTap: () => Navigator.pop(ctx, 'video'),
           ),
-          ListTile(
-            leading: const Icon(Icons.photo_library),
-            title: const Text('选图片（可多选）'),
+          OptionTile(
+            icon: Icons.photo_library,
+            title: '选图片（可多选）',
             onTap: () => Navigator.pop(ctx, 'image'),
           ),
-        ],
-      ),
-    ),
+        ]),
   );
   if (choice == null || !context.mounted) return;
   try {
@@ -629,21 +619,19 @@ Future<void> openLocalPrivate(BuildContext context) async {
   if (!context.mounted) return;
   final action = await showModalBottomSheet<String>(
     context: context,
-    builder: (ctx) => SafeArea(
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        ListTile(
-          leading: const Icon(Icons.lock),
-          title: const Text('打开私密空间'),
+    builder: (ctx) => OptionSheetBody(title: '本地私密', children: [
+        OptionTile(
+          icon: Icons.lock,
+          title: '打开私密空间',
           onTap: () => Navigator.pop(ctx, 'open'),
         ),
-        ListTile(
-          leading: const Icon(Icons.file_download_outlined),
-          title: const Text('导入文件到私密空间'),
-          subtitle: const Text('复制一份进来，原文件不动'),
+        OptionTile(
+          icon: Icons.file_download_outlined,
+          title: '导入文件到私密空间',
+          subtitle: '复制一份进来，原文件不动',
           onTap: () => Navigator.pop(ctx, 'import'),
         ),
       ]),
-    ),
   );
   if (action == null || !context.mounted) return;
   if (action == 'import') {
