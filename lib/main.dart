@@ -363,6 +363,8 @@ class SorceApp extends StatelessWidget {
       builder: (ctx, mode, _) => MaterialApp(
         // 服务层弹窗（新域名允许/真人验证）靠它拿 Navigator
         navigatorKey: PluginGuard.navigatorKey,
+        // 外壳感知页面返回，恢复底栏显示
+        navigatorObservers: [shellRouteObserver],
         title: 'Sorce',
         debugShowCheckedModeBanner: false,
         theme: _theme(Brightness.light),
