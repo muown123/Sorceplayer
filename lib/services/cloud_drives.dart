@@ -202,14 +202,31 @@ class CloudPlay {
   const CloudPlay(this.url, this.headers);
 }
 
+/// 网盘登录已过期：list/play 统一抛这个，页面据此显示
+/// 「登录已过期」+ 重新登录入口，而不是一串原始报错。
+class CloudAuthExpiredException implements Exception {
+  final CloudKind kind;
+  final String detail;
+  const CloudAuthExpiredException(this.kind, [this.detail = '']);
+  @override
+  String toString() =>
+      '${kind.label}登录已过期，请重新登录${detail.isEmpty ? '' : '（$detail）'}';
+}
+
 class CloudDrives {
   static const _ua =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
   static final Map<CloudKind, String> _cookies = {};
+
+  /// 已确认过期的网盘（凭据还在、但服务端已拒绝）：
+  /// 页面进门就显示「登录已过期」，不用等列表再失败一次。
+  /// 重新登录成功（_saveCookie/_saveCred）自动清除。
+  static final Set<CloudKind> _expired = {};
   static bool _loaded = false;
 
   static String _key(CloudKind k) => 'cloud_${k.id}_cookie';
+  static String _expiredKey(CloudKind k) => 'cloud_${k.id}_expired';
 
   static Future<void> load() async {
     if (_loaded) return;
@@ -217,22 +234,102 @@ class CloudDrives {
     final p = await SharedPreferences.getInstance();
     for (final k in CloudKind.values) {
       _cookies[k] = p.getString(_key(k)) ?? '';
+      if (p.getBool(_expiredKey(k)) == true &&
+          (_cookies[k] ?? '').isNotEmpty) {
+        _expired.add(k);
+      }
     }
   }
 
   static bool loggedIn(CloudKind k) => (_cookies[k] ?? '').isNotEmpty;
 
+  /// 登录凭据还在但已被服务端确认过期。
+  static bool authExpired(CloudKind k) =>
+      loggedIn(k) && _expired.contains(k);
+
+  static Future<void> _setExpired(CloudKind k, bool v) async {
+    if (v) {
+      _expired.add(k);
+    } else {
+      _expired.remove(k);
+    }
+    try {
+      final p = await SharedPreferences.getInstance();
+      if (v) {
+        await p.setBool(_expiredKey(k), true);
+      } else {
+        await p.remove(_expiredKey(k));
+      }
+    } catch (_) {}
+  }
+
+  /// 报错是否属于「登录过期」：各家文案不一，统一判定。
+  /// 网络失败、风控/验证码/滑块不算过期（重新登录也解不了，
+  /// 不能误报）；「可能过期或被风控」的含糊文案只有带
+  /// 401/403 时才算。
+  static bool isAuthExpiredError(Object e) {
+    if (e is CloudAuthExpiredException) return true;
+    final s = '$e';
+    final lower = s.toLowerCase();
+    if (lower.contains('timeout') ||
+        lower.contains('socketexception') ||
+        lower.contains('handshake') ||
+        s.contains('网络')) {
+      return false;
+    }
+    if (s.contains('验证码') || s.contains('滑块') || s.contains('人机')) {
+      return false;
+    }
+    if (s.contains('可能') && s.contains('风控')) {
+      return s.contains('401') || s.contains('403');
+    }
+    return s.contains('登录已过期') ||
+        s.contains('已过期') ||
+        s.contains('过期，请重新') ||
+        s.contains('请重新登录') ||
+        s.contains('请重新粘贴') ||
+        s.contains('无效或已过期') ||
+        s.contains('refresh_token 无效') ||
+        s.contains('未登录') ||
+        lower.contains('http 401') ||
+        lower.contains('http 403') ||
+        lower.contains('unauthorized') ||
+        lower.contains('invalidsession') ||
+        lower.contains('session expired') ||
+        lower.contains('token expired') ||
+        lower.contains('accesstokenexpired');
+  }
+
+  /// list/play 失败统一出口：过期类报错标记过期并转
+  /// CloudAuthExpiredException，其余原样抛。
+  static Future<T> _guard<T>(CloudKind k, Future<T> Function() run) async {
+    try {
+      final r = await run();
+      if (_expired.contains(k)) await _setExpired(k, false);
+      return r;
+    } catch (e) {
+      if (isAuthExpiredError(e)) {
+        await _setExpired(k, true);
+        throw CloudAuthExpiredException(k, _clean(e));
+      }
+      rethrow;
+    }
+  }
+
   static Future<void> _saveCookie(CloudKind k, String cookie) async {
     _cookies[k] = cookie;
     final p = await SharedPreferences.getInstance();
     await p.setString(_key(k), cookie);
+    if (cookie.isNotEmpty) await _setExpired(k, false);
   }
 
   static Future<void> logout(CloudKind k) async {
     await load();
     _cookies[k] = '';
+    _expired.remove(k);
     final p = await SharedPreferences.getInstance();
     await p.remove(_key(k));
+    await p.remove(_expiredKey(k));
   }
 
   /// 规范化粘贴的 Cookie：容忍整段请求头、Cookie: 前缀、JSON、
@@ -336,6 +433,7 @@ class CloudDrives {
       throw Exception('Cookie 格式不对，应形如 ${k.cookieHint}');
     }
     final prev = _cookies[k] ?? '';
+    final prevExpired = _expired.contains(k);
     try {
       switch (k) {
         case CloudKind.ali:
@@ -358,6 +456,8 @@ class CloudDrives {
       await list(k, k.rootId);
     } catch (e) {
       _cookies[k] = prev;
+      // 失败的是新粘贴的凭据，旧凭据的过期标记恢复原状。
+      await _setExpired(k, prevExpired && prev.isNotEmpty);
       final msg = _clean(e);
       // 已带确切原因的（天翼会话未建立、缺登录项等）原样透传，
       // 网络失败也不误报成 Cookie 过期。
@@ -384,6 +484,7 @@ class CloudDrives {
       throw Exception('先填账号和密码');
     }
     final prev = _cookies[k] ?? '';
+    final prevExpired = _expired.contains(k);
     try {
       switch (k) {
         case CloudKind.pikpak:
@@ -398,6 +499,7 @@ class CloudDrives {
       await list(k, k.rootId);
     } catch (e) {
       _cookies[k] = prev;
+      await _setExpired(k, prevExpired && prev.isNotEmpty);
       rethrow;
     }
     await _saveCookie(k, _cookies[k]!);
@@ -417,6 +519,7 @@ class CloudDrives {
     _cookies[k] = jsonEncode(cred);
     final p = await SharedPreferences.getInstance();
     await p.setString(_key(k), _cookies[k]!);
+    await _setExpired(k, false);
   }
 
   static String _clean(Object e) =>
@@ -460,6 +563,9 @@ class CloudDrives {
       final v = jsonDecode(utf8.decode(resp.bodyBytes));
       if (v is Map) return v.cast<String, dynamic>();
     } catch (_) {}
+    if (resp.statusCode == 401 || resp.statusCode == 403) {
+      throw Exception('$label 登录已过期（HTTP ${resp.statusCode}），请重新登录');
+    }
     throw Exception('$label 返回异常（HTTP ${resp.statusCode}），'
         '可能登录已过期或被风控');
   }
@@ -601,6 +707,7 @@ class CloudDrives {
 
   static Future<List<CloudFile>> list(CloudKind k, String parentId) async {
     await load();
+    return _guard(k, () async {
     switch (k) {
       case CloudKind.pan115:
         return _list115(parentId);
@@ -622,6 +729,7 @@ class CloudDrives {
       case CloudKind.yidong:
         return _listYidong(parentId);
     }
+    });
   }
 
   static Future<List<CloudFile>> _list115(String cid) async {
@@ -878,6 +986,7 @@ class CloudDrives {
   /// 现取现用（直链有时效）。headers 只含直连官方域名所需项。
   static Future<CloudPlay> play(CloudKind k, CloudFile f) async {
     await load();
+    return _guard(k, () async {
     switch (k) {
       case CloudKind.pan115:
         return _play115(f);
@@ -899,6 +1008,7 @@ class CloudDrives {
       case CloudKind.yidong:
         return _playYidong(f);
     }
+    });
   }
 
   static Map<String, String> _playHeaders(CloudKind k, String referer) => {

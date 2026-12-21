@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 自定义底栏：五栏（首页/点播源/资源库/搜索/更多）的显示、隐藏、排序，
+/// 自定义底栏：六栏（首页/点播源/资源库/搜索/我的/更多，「我的」默认隐藏）的显示、隐藏、排序，
 /// 以及进入 App 时默认打开哪一栏。
 ///
 /// 规矩：
@@ -24,7 +24,7 @@ class BottomBarConfig {
   const BottomBarConfig(
       {required this.order, required this.hidden, this.defaultTab = 'home'});
 
-  static const defaultOrder = ['home', 'sources', 'library', 'search', 'more'];
+  static const defaultOrder = ['home', 'sources', 'library', 'search', 'mine', 'more'];
   static const lockedId = 'more';
   static const minVisible = 2;
 
@@ -33,6 +33,7 @@ class BottomBarConfig {
     'sources': '点播源',
     'library': '资源库',
     'search': '搜索',
+    'mine': '我的',
     'more': '更多',
   };
 
@@ -76,6 +77,7 @@ class BottomBarConfig {
         if (defaultOrder.contains(id) && seen.add(id)) order.add(id);
       }
     }
+    final hadMine = seen.contains('mine');
     for (final id in defaultOrder) {
       if (seen.add(id)) order.add(id);
     }
@@ -87,6 +89,9 @@ class BottomBarConfig {
         if (defaultOrder.contains(id) && id != lockedId) hidden.add(id);
       }
     }
+    // 「我的」是后加的栏：旧存档里没有它时默认隐藏，
+    // 用户在自定义底栏里打开才出现，不擅自多一栏。
+    if (!hadMine) hidden.add('mine');
     // 显示不足下限：按当前顺序从前往后补回（more 本来就显示）。
     var visibleCount = order.where((id) => !hidden.contains(id)).length;
     for (final id in order) {
