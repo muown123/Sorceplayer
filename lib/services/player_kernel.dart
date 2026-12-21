@@ -22,14 +22,16 @@ enum PlayerKernel {
       (this != PlayerKernel.ksplayer && this != PlayerKernel.aether) ||
           Platform.isIOS;
 
-  /// 本构建真正注入了原生侧、可被自动切换选中的内核。
-  /// KSPlayer/AetherEngine 桥已写但 CI 尚未注入：自动切换
-  /// 绝不进它们（旧版 available 只看平台，系统→MPV 失败后
-  /// 又进 Aether→KS 两个未注入内核，最终报错只剩 KS 未注入，
-  /// 把直链/转码的真实失败原因全盖掉）。注入落地后把对应
-  /// 内核加回这里即可。手动在播放页选仍可试（失败自动回退）。
+  /// 可被自动切换选中的内核。KSPlayer 已接 CI 条件注入
+  /// （2026-12-21 用户拍板接）：CI 验到 KSPlayer.xcframework
+  /// 含 ios-arm64 真机 slice 才注入桥+SPM；GPL 版官方表只给
+  /// macOS/模拟器/tvOS，真机 slice 缺失时跳过注入保出包，
+  /// 此时选 KS 会 MissingPlugin 快速失败并自动回退 MPV
+  /// （不干等超时）。Aether 仍未注入，绝不进自动切换。
   bool get autoAvailable =>
-      this == PlayerKernel.system || this == PlayerKernel.mpv;
+      this == PlayerKernel.system ||
+      this == PlayerKernel.mpv ||
+      (this == PlayerKernel.ksplayer && Platform.isIOS);
 
   /// 切换提示用短名（提示要小、≤3 秒，不用全称长句）。
   String get shortLabel => switch (this) {
@@ -100,8 +102,8 @@ class PlayerKernelSetting {
   static PlayerKernel _cached = PlayerKernel.system;
   static bool _loaded = false;
 
-  /// 默认内核：选了未注入的 KS/Aether 时回退 MPV，不让
-  /// 起播先撞一次未注入错误再切换；平台不可用回退系统。
+  /// 默认内核：选了未注入的 Aether 时回退 MPV；KS 已接
+  /// 条件注入（未注入构建快速失败回退）；平台不可用回退系统。
   static PlayerKernel get current => !_cached.available
       ? PlayerKernel.system
       : _cached.autoAvailable

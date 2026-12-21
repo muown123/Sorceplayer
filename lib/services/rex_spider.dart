@@ -37,6 +37,16 @@ class RexSpider implements Spider {
   /// 检测探针：绕过结果缓存走真实请求，缓存不掩盖失效。
   bool freshProbe = false;
 
+  /// 检测单站总截止（source_check 注入，开始+14 秒）：
+  /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
+  DateTime? probeDeadline;
+  Duration _probeCap(Duration d) {
+    if (!freshProbe || probeDeadline == null) return d;
+    final r = probeDeadline!.difference(DateTime.now());
+    if (r <= Duration.zero) return const Duration(milliseconds: 1);
+    return r < d ? r : d;
+  }
+
   RexSpider({required this.name, required this.api, required this.code});
 
   // bridge 按模块链接共享：Widget.storage（登录态/代理设置等）
@@ -600,21 +610,22 @@ HtmlDocument.prototype.dispose = function() {};
       trailer.writeln(
           'try { __rexFns[${jsonEncode(n)}] = $n; } catch (e) {}');
     }
-    // 超时分级：meta 10 秒、详情/播放 25 秒、列表/搜索
-    // 20 秒封顶（原 meta 20/列表 30，串起来等太久）。
-    // 检测模式仍 meta 20/列表 30，由单站 20 秒规矩封顶。
-    final secs = method == 'meta'
-        ? (freshProbe ? 20 : 10)
-        : (method == 'loadDetail' || method == 'loadResource')
-            ? 25
-            : (freshProbe ? 30 : 20);
+    // 超时分级：日常 meta 10 秒、详情/播放 25 秒、列表/
+    // 搜索 20 秒；检测模式单站全程 15 秒封顶。
+    final secs = freshProbe
+        ? 15
+        : method == 'meta'
+            ? 10
+            : (method == 'loadDetail' || method == 'loadResource')
+                ? 25
+                : 20;
     final result = await _bridge
         .call(
           bootstrap: _bootstrap,
           pluginCode: '$code$trailer',
           method: method,
           reuseRuntime: true,
-          timeout: Duration(seconds: secs),
+          timeout: _probeCap(Duration(seconds: secs)),
           guard: PluginGuardContext(key: api, name: name),
           args: {
             'arg': arg,
@@ -626,7 +637,7 @@ HtmlDocument.prototype.dispose = function() {};
             },
           },
         )
-        .timeout(Duration(seconds: secs),
+        .timeout(_probeCap(Duration(seconds: secs)),
             onTimeout: () =>
                 throw Exception('Rex 模块 $method 响应超时（$secs 秒）'));
     if (cfg.debug) {

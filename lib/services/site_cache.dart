@@ -38,7 +38,7 @@ class SiteCache {
   /// 并提示重试（以前插件类列表等满 30 秒）。内层请求不
   /// 取消、继续跑，迟到成功仍回写缓存，点重试多半直接
   /// 命中。等用户真人验证/新域名弹窗时暂停计时，不误杀
-  /// 验证流程。健康检测不走这里，单站 20 秒规矩不变。
+  /// 验证流程。健康检测不走这里，单站最多 15 秒。
   static const listSlowHint = Duration(seconds: 5);
   static const listDeadline = Duration(seconds: 15);
 

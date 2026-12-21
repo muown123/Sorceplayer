@@ -39,6 +39,16 @@ class HgSpider implements Spider {
   /// 检测探针：绕过结果缓存走真实请求，缓存不掩盖失效。
   bool freshProbe = false;
 
+  /// 检测单站总截止（source_check 注入，开始+14 秒）：
+  /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
+  DateTime? probeDeadline;
+  Duration _probeCap(Duration d) {
+    if (!freshProbe || probeDeadline == null) return d;
+    final r = probeDeadline!.difference(DateTime.now());
+    if (r <= Duration.zero) return const Duration(milliseconds: 1);
+    return r < d ? r : d;
+  }
+
   HgSpider({required this.name, required this.manifest, required this.code});
 
   factory HgSpider.fromExt(String ext) {
@@ -117,20 +127,21 @@ function __call(method, args){ return module.exports[method](args); }
 ''';
   }
 
-  // 超时分级：列表类 20 秒封顶（原 30 秒等满还出不来）、
-  // 详情/播放 25 秒切线路。检测模式（freshProbe）列表仍
-  // 30 秒，由单站 20 秒规矩封顶，检测口径不变。
+  // 超时分级：日常列表类 20 秒、详情/播放 25 秒；检测
+  // 模式单站全程 15 秒封顶，内层按剩余预算封顶。
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) {
-    final secs = (method == 'detail' || method == 'playback')
-        ? 25
-        : (freshProbe ? 30 : 20);
+    final secs = freshProbe
+        ? 15
+        : (method == 'detail' || method == 'playback')
+            ? 25
+            : 20;
     return _bridge
           .call(
               bootstrap: _bootstrap,
               pluginCode: code,
               method: method,
               reuseRuntime: true,
-              timeout: Duration(seconds: secs),
+              timeout: _probeCap(Duration(seconds: secs)),
               args: args,
               guard: PluginGuardContext(
                 key: '${manifest['id'] ?? name}',
@@ -138,7 +149,7 @@ function __call(method, args){ return module.exports[method](args); }
                 declaredDomains: PluginGuard.domainsFromManifest(manifest),
                 cloudflare: PluginGuard.cloudflareFromManifest(manifest),
               ))
-          .timeout(Duration(seconds: secs),
+          .timeout(_probeCap(Duration(seconds: secs)),
               onTimeout: () =>
                   throw Exception('插件 $method 响应超时（$secs 秒）'));
   }

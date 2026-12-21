@@ -45,6 +45,16 @@ class IdjSpider implements Spider {
   /// 检测探针：绕过结果缓存走真实请求，缓存不掩盖失效。
   bool freshProbe = false;
 
+  /// 检测单站总截止（source_check 注入，开始+14 秒）：
+  /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
+  DateTime? probeDeadline;
+  Duration _probeCap(Duration d) {
+    if (!freshProbe || probeDeadline == null) return d;
+    final r = probeDeadline!.difference(DateTime.now());
+    if (r <= Duration.zero) return const Duration(milliseconds: 1);
+    return r < d ? r : d;
+  }
+
   IdjSpider({required this.name, required this.manifestUrl});
 
   /// 代码缓存带 10 分钟 TTL，源更新后自动拉新。
@@ -96,7 +106,7 @@ class IdjSpider implements Spider {
                 'User-Agent':
                     'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36'
               })
-              .timeout(Duration(seconds: freshProbe ? 30 : 20));
+              .timeout(_probeCap(Duration(seconds: freshProbe ? 15 : 20)));
           if (resp.statusCode != 200) {
             throw Exception('插件下载失败 HTTP ${resp.statusCode}');
           }
@@ -217,15 +227,16 @@ function __call(method, args) { return __idjPlugin[method](args); }
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) async {
     final code = await _code();
     final info = _guardInfo[manifestUrl];
-    // 超时分级：播放/详情 25 秒、列表/搜索 20 秒封顶
-    // （原 30 秒）、媒体方法 45 秒。检测模式列表仍 30 秒，
-    // 由单站 20 秒规矩封顶。
-    final secs = switch (method) {
+    // 超时分级：日常播放/详情 25 秒、列表/搜索 20 秒、
+    // 媒体方法 45 秒；检测模式单站全程 15 秒封顶。
+    final secs = freshProbe
+        ? 15
+        : switch (method) {
       // 漫画章节图 20 秒封顶：会员/限流章快速失败提示，
       // 不加载半天才说可能需要会员。
       'pages' => 20,
       'play' || 'detail' => 25,
-      'home' || 'category' || 'search' => freshProbe ? 30 : 20,
+      'home' || 'category' || 'search' => 20,
       _ => 45,
     };
     return _bridge
@@ -234,7 +245,7 @@ function __call(method, args) { return __idjPlugin[method](args); }
         pluginCode: code,
         method: method,
         reuseRuntime: true,
-        timeout: Duration(seconds: secs),
+        timeout: _probeCap(Duration(seconds: secs)),
         args: args,
         guard: PluginGuardContext(
           key: manifestUrl,
@@ -242,7 +253,7 @@ function __call(method, args) { return __idjPlugin[method](args); }
           declaredDomains: info?.domains ?? const [],
           cloudflare: info?.cloudflare ?? false,
         ))
-        .timeout(Duration(seconds: secs),
+        .timeout(_probeCap(Duration(seconds: secs)),
             onTimeout: () =>
                 throw Exception('插件 $method 响应超时（$secs 秒）'));
   }

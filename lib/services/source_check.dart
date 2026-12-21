@@ -60,7 +60,7 @@ class SourceChecker {
 
   /// 测单个源。enabled=false 直接灰标跳过。
   static Future<SourceCheckResult> checkOne(Site site,
-      {bool enabled = true, bool holdSlotOnTimeout = false}) async {
+      {bool enabled = true}) async {
     SourceCheckResult r(SourceCheckStatus s, String m) => SourceCheckResult(
         s, m,
         checkedAtMs: DateTime.now().millisecondsSinceEpoch);
@@ -86,20 +86,47 @@ class SourceChecker {
         final spider = await spiderForAsync(site);
         // 检测与实际打开同一链路，但绕过结果缓存：
         // 5 分钟前的首页/常驻详情缓存不能掩盖现在已无资源。
-        if (spider is HgSpider) spider.freshProbe = true;
-        if (spider is IdjSpider) spider.freshProbe = true;
-        if (spider is RexSpider) spider.freshProbe = true;
-        if (spider is PySpider) spider.freshProbe = true;
-        if (spider is JarSpider) spider.freshProbe = true;
-        if (spider is CatvodJsSpider) spider.freshProbe = true;
+        // 单站全程封顶 15 秒：内层截止设开始+14 秒，每步
+        // 超时按剩余预算封顶（初始化+首页+详情+播放串行
+        // 叠加也不破上限），外层 15 秒兜底出结果。
+        final probeDeadline =
+            DateTime.now().add(const Duration(seconds: 14));
+        if (spider is HgSpider) {
+          spider.freshProbe = true;
+          spider.probeDeadline = probeDeadline;
+        }
+        if (spider is IdjSpider) {
+          spider.freshProbe = true;
+          spider.probeDeadline = probeDeadline;
+        }
+        if (spider is RexSpider) {
+          spider.freshProbe = true;
+          spider.probeDeadline = probeDeadline;
+        }
+        if (spider is PySpider) {
+          spider.freshProbe = true;
+          spider.probeDeadline = probeDeadline;
+        }
+        if (spider is JarSpider) {
+          spider.freshProbe = true;
+          spider.probeDeadline = probeDeadline;
+        }
+        if (spider is CatvodJsSpider) {
+          spider.freshProbe = true;
+          spider.probeDeadline = probeDeadline;
+        }
         Future<List<Vod>> catOf(Category c) => spider != null
             ? spider.category(c.id, 1)
-            : TvBox.category(site, c.id, 1);
+            : TvBox.category(site, c.id, 1, deadline: probeDeadline);
         Future<Vod?> detailOf(String id) =>
-            spider != null ? spider.detail(id) : TvBox.detail(site, id);
+            spider != null
+              ? spider.detail(id)
+              : TvBox.detail(site, id, deadline: probeDeadline);
 
         final (cats, homeVods) =
-            spider != null ? await spider.home() : await TvBox.home(site);
+            spider != null
+                ? await spider.home()
+                : await TvBox.home(site, deadline: probeDeadline);
         var vods = homeVods;
         var from = '首页';
         if (vods.isEmpty && cats.isEmpty) {
@@ -231,21 +258,12 @@ class SourceChecker {
         }
         return '${speedLabel()} · ${sw.elapsedMilliseconds}ms · $from ${vods.length} 条';
       });
-      String msg;
-      try {
-        msg = await probeFuture.timeout(const Duration(seconds: 15));
-      } on TimeoutException {
-        if (holdSlotOnTimeout) {
-          // 批量检测防堆积：15 秒判超时后不立刻放 worker 派
-          // 下一个，内层 JS/抓站还在跑（yw.json 35 个 drpy
-          // 这样叠出无界并发，闪退）。占槽等内层真结束，
-          // 最多再等 30 秒；结果仍按 15 秒超时报。
-          await probeFuture
-              .then((_) {}, onError: (_) {})
-              .timeout(const Duration(seconds: 30), onTimeout: () {});
-        }
-        rethrow;
-      }
+      // 15 秒必出结果：旧版超时后占槽等内层结束（最多再等
+      // 30 秒）才回调进度，单站实际可达 45 秒，用户看到的
+      // 就是「说了 15 秒还是等 20 秒+」。现在内层已按
+      // probeDeadline 剩余预算封顶、14 秒内自行结束，
+      // JS 并发另有 JsBridge 全局闸（2）防堆积，不再占槽。
+      final msg = await probeFuture.timeout(const Duration(seconds: 15));
       sw.stop();
       return r(SourceCheckStatus.ok, msg);
     } on _CheckFail catch (e) {
@@ -365,7 +383,7 @@ class SourceChecker {
         while (next < q.length) {
           if (isCancelled()) return;
           final i = q[next++];
-          final r = await checkOne(sites[i], holdSlotOnTimeout: true);
+          final r = await checkOne(sites[i]);
           done++;
           onProgress(done, i, r);
         }

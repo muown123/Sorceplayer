@@ -28,6 +28,16 @@ class CatvodJsSpider implements Spider {
 
   bool freshProbe = false;
 
+  /// 检测单站总截止（source_check 注入，开始+14 秒）：
+  /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
+  DateTime? probeDeadline;
+  Duration _probeCap(Duration d) {
+    if (!freshProbe || probeDeadline == null) return d;
+    final r = probeDeadline!.difference(DateTime.now());
+    if (r <= Duration.zero) return const Duration(milliseconds: 1);
+    return r < d ? r : d;
+  }
+
   CatvodJsSpider({required this.name, required this.api, this.ext});
 
   static final _bridges = <String, JsBridge>{};
@@ -55,7 +65,7 @@ class CatvodJsSpider implements Spider {
               'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
                   'AppleWebKit/605.1.15'
         })
-        .timeout(const Duration(seconds: 20));
+        .timeout(_probeCap(const Duration(seconds: 20)));
     if (resp.statusCode != 200) {
       throw Exception('JS 源下载失败 HTTP ${resp.statusCode}');
     }
@@ -72,6 +82,16 @@ class CatvodJsSpider implements Spider {
         RegExp(r'export\s+default\s+'), 'var __catvod = ');
     c = c.replaceFirst(
         RegExp(r'module\.exports\s*=\s*'), 'var __catvod = ');
+    // FongMi 模板常 import {req,local,md5,load,_} from
+    // 'assets://js/lib/cat.js'：JSCore 无模块系统，import 语句
+    // 直接语法错误整源加载失败。req/local/md5 宿主已提供，
+    // 剥掉 import 后能跑的继续跑，缺 load/_ 的在调用处报
+    // 明确 ReferenceError，不整源陪葬。只剥行首/分号后的
+    // import，不误伤字符串里的 import 字样。
+    c = c.replaceAllMapped(
+        RegExp(r'''(^|[;\n])\s*import\s+(?:[^'\";]*?\s+from\s*)?['\x22][^'\x22]*['\x22];?''',
+            multiLine: true),
+        (m) => m.group(1) ?? '');
     return c;
   }
 
@@ -108,7 +128,10 @@ function __call(method, args) {
   var sp = (typeof __catvod !== 'undefined' && __catvod) ||
       (typeof __spider !== 'undefined' ? __spider : null);
   if (!sp || typeof sp[method] !== 'function') {
-    throw new Error('JS 源没有 ' + method + ' 方法');
+    // 缺方法回哨兵不抛错：init/homeVod 本就是可选方法，
+    // 旧实现抛错走桥失败路径销毁 runtime，紧接着 home 又
+    // 新建 runtime 重跑源码，反复建/销 JSCore 是闪退放大器。
+    return {__missing: method};
   }
   return sp[method].apply(sp, args.list || []);
 }
@@ -116,16 +139,22 @@ function __call(method, args) {
 
   Future<dynamic> _invoke(String method, List<dynamic> args) async {
     final code = transform(await _code());
-    final secs = (method == 'detail' || method == 'play')
-        ? 25
-        : (freshProbe ? 30 : 20);
+    // 检测模式单站全程 15 秒封顶，内层按剩余预算封顶。
+    final secs = freshProbe
+        ? 15
+        : (method == 'detail' || method == 'play')
+            ? 25
+            : 20;
     return _bridge.call(
       bootstrap: _bootstrap,
       pluginCode: code,
       method: method,
       args: {'list': args},
       reuseRuntime: true,
-      timeout: Duration(seconds: secs),
+      // 重放轮次封顶 80：每轮在主线程同步重跑插件 JS，
+      // 160 轮的源点开能冻 UI 到被 watchdog 杀（闪退）。
+      maxRounds: 80,
+      timeout: _probeCap(Duration(seconds: secs)),
       guard: PluginGuardContext(key: 'catvod:$api', name: name),
     );
   }
@@ -145,7 +174,12 @@ function __call(method, args) {
     if (r is String) {
       final t = r.trim();
       if (t.isEmpty) return {};
-      final j = jsonDecode(t);
+      Object? j;
+      try {
+        j = jsonDecode(t);
+      } catch (_) {
+        throw Exception('JS 源返回非 JSON 内容（${t.length > 60 ? t.substring(0, 60) : t}…）');
+      }
       return j is Map ? Map<String, dynamic>.from(j) : {};
     }
     if (r is Map) return Map<String, dynamic>.from(r);
@@ -165,6 +199,9 @@ function __call(method, args) {
   Future<(List<Category>, List<Vod>)> home() async {
     await _ensureInit();
     final homeMap = _map(await _invoke('home', [false]));
+    if (homeMap['__missing'] != null) {
+      throw Exception('JS 源没有 home 方法，格式不兼容');
+    }
     final cats = ((homeMap['class'] as List?) ?? [])
         .whereType<Map>()
         .map((e) => Category(

@@ -139,6 +139,9 @@ class EmbyItem {
   final String premiereDate;
   final List<String> studios; // 制作方（详情底部文件卡首行，如 TBS · JNN）
   final String dateCreated; // 入库时间（底部文件卡）
+  final String logo; // Logo 图标题（详情页大标题图）
+  final double criticRating; // 烂番茄等影评人评分（0=无）
+  final List<String> backdrops; // 全部背景图（艺术图横滑）
   const EmbyItem({
     required this.id,
     required this.name,
@@ -164,6 +167,9 @@ class EmbyItem {
     this.premiereDate = '',
     this.studios = const [],
     this.dateCreated = '',
+    this.logo = '',
+    this.criticRating = 0,
+    this.backdrops = const [],
   });
   bool get isSeries => type == 'Series';
   String get metaLine => [
@@ -642,7 +648,7 @@ class EmbySpider implements Spider {
       content: base.content,
       playFrom: froms.isEmpty ? null : froms.join(r'$$$'),
       playUrl: groups.isEmpty ? null : groups.join(r'$$$'),
-      backdrops: [_image(id, 'Backdrop', cfg, maxWidth: 1920)]
+      backdrops: [_image(id, 'Backdrop', cfg, maxWidth: 1280, quality: 80)]
           .where((s) => s.isNotEmpty)
           .toList(),
     );
@@ -667,9 +673,14 @@ class EmbySpider implements Spider {
       {bool forceFresh = false}) async {
     final key = '$server|$id';
     final hit = _pbCache[key];
-    if (!forceFresh &&
-        hit != null &&
-        DateTime.now().difference(hit.at) < const Duration(minutes: 2)) {
+    // forceFresh（点播放）也复用 15 秒内的新缓存：详情页刚拉过
+    // 就点播时省一轮 POST 起播；会话回收风险只在播过又停之后，
+    // 15 秒窗口内未开播不存在。超过则照旧新拉。
+    if (hit != null &&
+        DateTime.now().difference(hit.at) <
+            (forceFresh
+                ? const Duration(seconds: 15)
+                : const Duration(minutes: 2))) {
       return hit.info;
     }
     final cfg = await _ensureAuth();
@@ -1331,6 +1342,14 @@ class EmbySpider implements Spider {
           return '直放地址返回的是网页/接口数据而非视频'
               '（可能登录失效或被反代拦截）';
         }
+        // 200 而非 206 = 服务器忽略 Range 整文件回流，
+        // moov 在尾部的 mp4 播放器要下完整片才起播，
+        // 这是 .cas 直放超时的关键证据，报出来别掩盖。
+        if (r.status == 200) {
+          return '直放可达但服务器忽略 Range（HTTP 200 无 '
+              'Content-Range，accept-ranges=${r.acceptRanges.isEmpty ? '无' : r.acceptRanges}），'
+              '云盘文件需整段拉取，起播会很慢';
+        }
         return null;
       }
       final sw = Stopwatch()..start();
@@ -1445,7 +1464,7 @@ class EmbySpider implements Spider {
 
   /// 只读响应头：Range 流式 GET，拿到状态/content-type
   /// 立刻取消 body，不下载整片/整分片。
-  static Future<({int status, String contentType})> _probeHeaders(
+  static Future<({int status, String contentType, String range, String acceptRanges, String length})> _probeHeaders(
       Uri uri, Map<String, String> headers, Duration timeout,
       {bool range = false}) async {
     final req = http.Request('GET', uri);
@@ -1455,6 +1474,9 @@ class EmbySpider implements Spider {
     final result = (
       status: resp.statusCode,
       contentType: (resp.headers['content-type'] ?? '').toLowerCase(),
+      range: resp.headers['content-range'] ?? '',
+      acceptRanges: resp.headers['accept-ranges'] ?? '',
+      length: resp.headers['content-length'] ?? '',
     );
     await _cancelBody(resp);
     return result;
@@ -1545,11 +1567,11 @@ class EmbySpider implements Spider {
       id: id,
       name: '${m['Name'] ?? ''}',
       type: type,
-      poster: _image(id, 'Primary', cfg, maxWidth: 640, tag: primaryTag),
+      poster: _image(id, 'Primary', cfg, maxWidth: 400, quality: 80, tag: primaryTag),
       backdrop: backdropTags.isEmpty
           ? ''
           : _image(id, 'Backdrop', cfg,
-              maxWidth: 1280, tag: '${backdropTags.first}'),
+              maxWidth: 1280, quality: 80, tag: '${backdropTags.first}'),
       overview: '${m['Overview'] ?? ''}',
       year: (m['ProductionYear'] as num?)?.toInt(),
       rating: (m['CommunityRating'] as num?)?.toDouble() ?? 0,
@@ -1576,6 +1598,14 @@ class EmbySpider implements Spider {
           if (e is Map && '${e['Name'] ?? ''}'.isNotEmpty) '${e['Name']}',
       ],
       dateCreated: '${m['DateCreated'] ?? ''}',
+      logo: '${imageTags['Logo'] ?? ''}'.isEmpty
+          ? ''
+          : _image(id, 'Logo', cfg, maxWidth: 800, tag: '${imageTags['Logo']}'),
+      criticRating: (m['CriticRating'] as num?)?.toDouble() ?? 0,
+      backdrops: [
+        for (final t in backdropTags)
+          _image(id, 'Backdrop', cfg, maxWidth: 780, quality: 80, tag: '$t'),
+      ],
     );
   }
 
@@ -1592,7 +1622,7 @@ class EmbySpider implements Spider {
   // RecursiveItemCount 必须显式要：不带它服务器不回集数，
   // 角标只能拿到 ChildCount（季数）显示成 1。
   static const _itemFields =
-      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,RecursiveItemCount,PremiereDate,Studios,DateCreated';
+      'Overview,ProductionYear,Genres,People,ProviderIds,ChildCount,RecursiveItemCount,PremiereDate,Studios,DateCreated,MediaSources,Path,Container';
 
   /// 列表轻字段：不带 People/ProviderIds（每条几十个演员是进服慢的主因），
   /// 详情页再拉全量。
@@ -1624,15 +1654,15 @@ class EmbySpider implements Spider {
           .map((e) => e.trim().replaceAll(RegExp(r'/+$'), ''))
           .where((e) => e.isNotEmpty && e != base),
     ];
-    for (final line in lines) {
-      try {
-        final resp = await _client
+    // 多线路并行探测：主线路挂死不再串行等满 5 秒才试备用
+    final results = await Future.wait([
+      for (final line in lines)
+        _client
             .get(Uri.parse('$line/System/Info/Public'))
-            .timeout(const Duration(seconds: 5));
-        if (resp.statusCode == 200) return true;
-      } catch (_) {}
-    }
-    return false;
+            .timeout(const Duration(seconds: 5))
+            .then((r) => r.statusCode == 200, onError: (_) => false),
+    ]);
+    return results.any((e) => e);
   }
 
   List<EmbyLibrary> _parseLibs(dynamic views) {
@@ -1744,11 +1774,13 @@ class EmbySpider implements Spider {
     final libs = _parseLibs(await viewsF);
     final resume = await resumeF;
     final latest = await latestF;
-    final counts = await countsF;
+    // 统计不挡上屏：兜底三路查询慢时 3 秒放弃（下次进服再补）
+    final counts = await countsF.timeout(const Duration(seconds: 3),
+        onTimeout: () => null);
     return (libraries: libs, resume: resume, latest: latest, counts: counts);
   }
 
-  /// 各库分区：限并发 4 路，完成一个回调一个渐进上屏，
+  /// 各库分区：限并发 6 路，完成一个回调一个渐进上屏，
   /// 不再等全部库（19 个库串行等齐是进服慢的主因）。
   /// 同时带回每库真实总数 TotalRecordCount（分类标题右侧数量，
   /// Views 的 ChildCount 经常没有，不能拿它当总数）。
@@ -1792,7 +1824,7 @@ class EmbySpider implements Spider {
     }
 
     await Future.wait([
-      for (var i = 0; i < (libs.length < 4 ? libs.length : 4); i++) worker(),
+      for (var i = 0; i < (libs.length < 6 ? libs.length : 6); i++) worker(),
     ]);
     return (sections: out, totals: totals);
   }
@@ -1896,6 +1928,12 @@ class EmbySpider implements Spider {
             query: {'Fields': _itemFields}) as Map)
         .cast<String, dynamic>();
     final item = _toItem(m, cfg);
+    // 详情已带 MediaSources：缓存给紧接着的 mediaInfo 复用，
+    // 不再对同一条目重复请求 Items/$id。
+    final ms = m['MediaSources'];
+    if (ms is List && ms.isNotEmpty) {
+      _msCache['$server|$id'] = (at: DateTime.now(), sources: ms);
+    }
     // 季/集与类似作品并行拉；选集用轻字段（不带 People，
     // 多季剧旧版逐季串行+重字段是详情慢的主因）
     final similarF = _safeItems(
@@ -1946,6 +1984,8 @@ class EmbySpider implements Spider {
   /// 媒体信息：PlaybackInfo 的 MediaSources 全量解析
   /// （多版本逐条返回）。id 为电影 Id 或单集 Episode Id。
   /// 失败返回空列表，界面显示未知，不抛错挡详情页。
+  static final Map<String, ({DateTime at, List sources})> _msCache = {};
+
   Future<List<EmbyMediaInfo>> mediaInfo(String id) async {
     try {
       // 媒体信息走 Items 详情的 MediaSources，不再调
@@ -1954,11 +1994,21 @@ class EmbySpider implements Spider {
       // 表面就是一直连接/播放失败。Items 没给 MediaSources
       // 才退回 PlaybackInfo。
       List? sources;
+      final msHit = _msCache['$server|$id'];
+      if (msHit != null &&
+          DateTime.now().difference(msHit.at) <
+              const Duration(minutes: 2)) {
+        sources = msHit.sources;
+      }
       try {
+        if (sources != null && sources.isNotEmpty) {
+          // 命中详情缓存，跳过重复请求
+        } else {
         final cfg = await _config();
         final item = await _get('/Users/${cfg.userId}/Items/$id',
             query: {'Fields': 'MediaSources,Path,Container'});
         if (item is Map) sources = item['MediaSources'] as List?;
+        }
       } catch (_) {}
       if (sources == null || sources.isEmpty) {
         final info = await _playbackInfo(id);

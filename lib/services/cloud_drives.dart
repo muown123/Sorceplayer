@@ -196,6 +196,13 @@ class CloudFile {
       .hasMatch(name);
 }
 
+/// 网盘容量（字节）：接口取到才有，取不到为 null 不编造。
+class CloudQuota {
+  final int used;
+  final int total;
+  const CloudQuota(this.used, this.total);
+}
+
 class CloudPlay {
   final String url;
   final Map<String, String> headers;
@@ -225,6 +232,12 @@ class CloudDrives {
   static final Set<CloudKind> _expired = {};
   static bool _loaded = false;
 
+  /// 资源库卡片用：最近打开时间 / 上次取到的容量（落盘，
+  /// 进资源库先显示旧值再后台刷新，不阻塞上屏）。
+  static final Map<CloudKind, int> _lastOpened = {};
+  static final Map<CloudKind, CloudQuota> _quotaCache = {};
+  static final Map<CloudKind, int> _quotaAt = {};
+
   static String _key(CloudKind k) => 'cloud_${k.id}_cookie';
   static String _expiredKey(CloudKind k) => 'cloud_${k.id}_expired';
 
@@ -238,6 +251,11 @@ class CloudDrives {
           (_cookies[k] ?? '').isNotEmpty) {
         _expired.add(k);
       }
+      _lastOpened[k] = p.getInt('cloud_${k.id}_last_opened') ?? 0;
+      final qu = p.getInt('cloud_${k.id}_quota_used') ?? 0;
+      final qt = p.getInt('cloud_${k.id}_quota_total') ?? 0;
+      if (qt > 0) _quotaCache[k] = CloudQuota(qu, qt);
+      _quotaAt[k] = p.getInt('cloud_${k.id}_quota_at') ?? 0;
     }
   }
 
@@ -246,6 +264,148 @@ class CloudDrives {
   /// 登录凭据还在但已被服务端确认过期。
   static bool authExpired(CloudKind k) =>
       loggedIn(k) && _expired.contains(k);
+
+  static int lastOpenedMs(CloudKind k) => _lastOpened[k] ?? 0;
+
+  static Future<void> markOpened(CloudKind k) async {
+    await load();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _lastOpened[k] = now;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setInt('cloud_${k.id}_last_opened', now);
+    } catch (_) {}
+  }
+
+  /// 上次取到的容量（可能为旧值），无则 null。
+  static CloudQuota? cachedQuota(CloudKind k) =>
+      loggedIn(k) ? _quotaCache[k] : null;
+
+  static int _num(Object? v) =>
+      v is num ? v.toInt() : int.tryParse('${v ?? ''}') ?? 0;
+
+  static Map<String, dynamic> _map(Object? v) =>
+      v is Map ? v.cast<String, dynamic>() : const {};
+
+  /// 拉容量：能取的家走各自网页端同款接口（115 index_info、
+  /// 夸克/UC member、百度 api/quota、天翼 getUserSizeInfo、
+  /// PikPak/迅雷 drive about、阿里 getSpaceInfo、123 user/info）；
+  /// 移动无已确认接口返回 null。失败不抛（卡片保留旧值），
+  /// 过期类失败标记过期让卡片亮红点。10 分钟内不重复拉。
+  static Future<CloudQuota?> quota(CloudKind k,
+      {bool force = false}) async {
+    await load();
+    if (!loggedIn(k)) return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (!force &&
+        _quotaCache.containsKey(k) &&
+        now - (_quotaAt[k] ?? 0) < 10 * 60 * 1000) {
+      return _quotaCache[k];
+    }
+    try {
+      final q = await _fetchQuota(k);
+      if (q != null && q.total > 0) {
+        _quotaCache[k] = q;
+        _quotaAt[k] = now;
+        if (_expired.contains(k)) await _setExpired(k, false);
+        try {
+          final p = await SharedPreferences.getInstance();
+          await p.setInt('cloud_${k.id}_quota_used', q.used);
+          await p.setInt('cloud_${k.id}_quota_total', q.total);
+          await p.setInt('cloud_${k.id}_quota_at', now);
+        } catch (_) {}
+        return q;
+      }
+    } catch (e) {
+      if (isAuthExpiredError(e)) await _setExpired(k, true);
+    }
+    return _quotaCache[k];
+  }
+
+  static Future<CloudQuota?> _fetchQuota(CloudKind k) async {
+    switch (k) {
+      case CloudKind.pan115:
+        final j = await _getJson(
+            k, 'https://webapi.115.com/files/index_info');
+        if (j['state'] != true) {
+          throw Exception('${j['error'] ?? '115 登录已过期，请重新登录'}');
+        }
+        final space = _map(_map(j['data'])['space_info']);
+        return CloudQuota(_num(_map(space['all_use'])['size']),
+            _num(_map(space['all_total'])['size']));
+      case CloudKind.quark:
+      case CloudKind.uc:
+        Object? lastErr;
+        for (final pr in _prVariants(k)) {
+          try {
+            final j = await _getJson(
+                k,
+                'https://${_quarkHost(k)}/1/clouddrive/member'
+                '?pr=$pr&fr=pc&uc_param_str=&fetch_subscribe=true'
+                '&fetch_identity=true&_ch=home',
+                referer: _quarkReferer(k));
+            if ((j['code'] as num?)?.toInt() != 0) {
+              throw Exception('${j['message'] ?? '${k.label} 登录已过期'}');
+            }
+            final d = _map(j['data']);
+            return CloudQuota(
+                _num(d['use_capacity']), _num(d['total_capacity']));
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        throw Exception(_clean(lastErr ?? '${k.label} 容量失败'));
+      case CloudKind.baidu:
+        final j = await _getJson(
+            k,
+            'https://pan.baidu.com/api/quota?checkfree=1&checkexpire=1',
+            referer: 'https://pan.baidu.com/');
+        if ((j['errno'] as num?)?.toInt() != 0) {
+          throw Exception('百度登录已过期，请重新粘贴 Cookie');
+        }
+        return CloudQuota(_num(j['used']), _num(j['total']));
+      case CloudKind.tianyi:
+        final j = await _getJson(
+            k,
+            'https://cloud.189.cn/api/portal/getUserSizeInfo.action',
+            referer: 'https://cloud.189.cn/web/main/file/folder/-11');
+        final cap = _map(j['cloudCapacityInfo']);
+        if (cap.isEmpty) {
+          throw Exception('天翼登录已过期，请重新登录');
+        }
+        return CloudQuota(_num(cap['usedSize']), _num(cap['totalSize']));
+      case CloudKind.pikpak:
+        final j =
+            await _ppRequest('https://api-drive.mypikpak.com/drive/v1/about');
+        final q = _map(j['quota']);
+        return CloudQuota(_num(q['usage']), _num(q['limit']));
+      case CloudKind.ali:
+        if ('${_cred(k)['access_token'] ?? ''}'.isEmpty) {
+          await _aliRefresh();
+        }
+        final j = await _aliRequest(
+            'https://api.aliyundrive.com/adrive/v1/user/getSpaceInfo',
+            const {});
+        final info = _map(j['personal_space_info']);
+        return CloudQuota(_num(info['used_size']), _num(info['total_size']));
+      case CloudKind.pan123:
+        final resp = await http
+            .get(Uri.parse('https://yun.123pan.com/b/api/user/info'),
+                headers: _pan123Headers())
+            .timeout(const Duration(seconds: 20));
+        final d = _pan123Data(_decode(resp, '123 云盘'));
+        final total = _num(d['SpacePermanent']) + _num(d['SpaceTemp']);
+        return CloudQuota(_num(d['SpaceUsed']),
+            total > 0 ? total : _num(d['SpaceAll']));
+      case CloudKind.xunlei:
+        final j =
+            await _xlRequest('https://x-api-pan.xunlei.com/drive/v1/about');
+        final q = _map(j['quota']);
+        return CloudQuota(_num(q['usage']), _num(q['limit']));
+      case CloudKind.yidong:
+        return null;
+    }
+  }
 
   static Future<void> _setExpired(CloudKind k, bool v) async {
     if (v) {
@@ -330,6 +490,32 @@ class CloudDrives {
     final p = await SharedPreferences.getInstance();
     await p.remove(_key(k));
     await p.remove(_expiredKey(k));
+    _quotaCache.remove(k);
+    _quotaAt.remove(k);
+    await p.remove('cloud_${k.id}_quota_used');
+    await p.remove('cloud_${k.id}_quota_total');
+    await p.remove('cloud_${k.id}_quota_at');
+  }
+
+  /// 多账号实例凭据槽位切换用（library_instances.dart）：
+  /// 导出/换入当前单例凭据。凭据只在本机槽位间移动，
+  /// 不写日志、不进备份。换入空凭据 = 该账号未登录状态。
+  static String exportCredential(CloudKind k) => _cookies[k] ?? '';
+
+  static Future<void> importCredential(CloudKind k, String cred) async {
+    await load();
+    if (cred.isEmpty) {
+      await logout(k);
+      return;
+    }
+    // 换账号后旧容量缓存作废，避免卡片串账号显示
+    _quotaCache.remove(k);
+    _quotaAt.remove(k);
+    final p = await SharedPreferences.getInstance();
+    await p.remove('cloud_${k.id}_quota_used');
+    await p.remove('cloud_${k.id}_quota_total');
+    await p.remove('cloud_${k.id}_quota_at');
+    await _saveCookie(k, cred);
   }
 
   /// 规范化粘贴的 Cookie：容忍整段请求头、Cookie: 前缀、JSON、

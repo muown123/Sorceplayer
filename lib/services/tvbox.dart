@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
 import 'encrypted_source.dart';
@@ -89,15 +90,24 @@ class TvBox {
       LocalFiles.resolvePath(ref);
 
   static Future<dynamic> _getJson(String url,
-      {Duration timeout = const Duration(seconds: 15)}) async {
+      {Duration timeout = const Duration(seconds: 15),
+      DateTime? deadline}) async {
+    // 检测传入 deadline：每步超时按剩余预算封顶，重试也
+    // 不破单站 15 秒（旧版单次 15 秒+重试一次最坏 30 秒）。
+    Duration budget() {
+      if (deadline == null) return timeout;
+      final r = deadline.difference(DateTime.now());
+      if (r <= Duration.zero) return const Duration(milliseconds: 1);
+      return r < timeout ? r : timeout;
+    }
     // 流式读 + 16MB 上限：旧实现整包 bodyBytes 无界进内存，
     // 批量检测 10 路 CMS 并发时源站回巨型/异常响应叠加 OOM。
     Future<({int status, List<int> bytes})> fetchOnce() async {
       final req = http.Request('GET', Uri.parse(normalizeUrl(url)))
         ..headers['User-Agent'] = _ua;
-      final streamed = await _client.send(req).timeout(timeout);
+      final streamed = await _client.send(req).timeout(budget());
       final buf = <int>[];
-      await for (final chunk in streamed.stream.timeout(timeout)) {
+      await for (final chunk in streamed.stream.timeout(budget())) {
         buf.addAll(chunk);
         if (buf.length > 16 * 1024 * 1024) {
           throw Exception('响应过大（>16MB），已中止');
@@ -111,8 +121,11 @@ class TvBox {
       resp = await fetchOnce();
     } catch (e) {
       if ('$e'.contains('响应过大')) rethrow;
-      // 幂等 GET：连接被重置/偶发超时重试一次，慢站不叠加等待
-      // （第二次仍用同一超时上限，最坏 2×timeout）。
+      // 幂等 GET：连接被重置/偶发失败重试一次；检测有
+      // deadline 时预算耗尽不重试，日常最坏 2×timeout。
+      if (deadline != null && !DateTime.now().isBefore(deadline)) {
+        rethrow;
+      }
       resp = await fetchOnce();
     }
     if (resp.status != 200) {
@@ -291,6 +304,28 @@ class TvBox {
       <String, ({List<Site> sites, DateTime at})>{};
   static final _refreshing = <String>{};
 
+  /// 已删除的单个源过滤（左滑删除，2026-12-21）：删除记录
+  /// 存 SharedPreferences `deleted_sites`（键 = 订阅链接|
+  /// 站点key|api，与 Store.sitePrefKey 同形；这里直读避免
+  /// tvbox 反向依赖 store）。缓存里存原始列表，返回前过滤，
+  /// 刷新订阅拉回的源也不会复活；搜索/选源/计数走同一
+  /// 出口，数字一致。
+  static Future<List<Site>> _withoutDeleted(
+      String url, List<Site> sites) async {
+    if (sites.isEmpty) return sites;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final deleted =
+          (prefs.getStringList('deleted_sites') ?? const []).toSet();
+      if (deleted.isEmpty) return sites;
+      return sites
+          .where((s) => !deleted.contains('$url|${s.key}|${s.api}'))
+          .toList();
+    } catch (_) {
+      return sites;
+    }
+  }
+
   static Future<File> _cacheFile(String url) async {
     final dir = await getApplicationDocumentsDirectory();
     final name = sha256.convert(utf8.encode(url)).toString();
@@ -316,7 +351,9 @@ class TvBox {
   /// 时间戳保留磁盘上的，后台刷新判定不受影响。
   static Future<List<Site>?> cachedSites(String url) async {
     final hit = _sitesCache[url];
-    if (hit != null && hit.sites.isNotEmpty) return hit.sites;
+    if (hit != null && hit.sites.isNotEmpty) {
+      return _withoutDeleted(url, hit.sites);
+    }
     try {
       final f = await _cacheFile(url);
       if (!await f.exists()) return null;
@@ -369,7 +406,7 @@ class TvBox {
       }
       if (sites.isEmpty) return null;
       _sitesCache[url] = (sites: sites, at: at);
-      return sites;
+      return _withoutDeleted(url, sites);
     } catch (_) {
       return null;
     }
@@ -425,14 +462,16 @@ class TvBox {
       if (hit != null &&
           DateTime.now().difference(hit.at) <
               const Duration(minutes: 10)) {
-        return hit.sites;
+        return _withoutDeleted(subscriptionUrl, hit.sites);
       }
     }
     // 在途去重：选源展开/分区解析/后台刷新并发拉同一
     // 订阅时共用一个请求，不重复下载大 JSON。
     if (depth == 0) {
       final flight = _fetchFlights[subscriptionUrl];
-      if (flight != null) return flight;
+      if (flight != null) {
+        return _withoutDeleted(subscriptionUrl, await flight);
+      }
       late final Future<List<Site>> fut;
       fut = _fetchAndCache(subscriptionUrl).whenComplete(() {
         if (identical(_fetchFlights[subscriptionUrl], fut)) {
@@ -440,7 +479,7 @@ class TvBox {
         }
       });
       _fetchFlights[subscriptionUrl] = fut;
-      return fut;
+      return _withoutDeleted(subscriptionUrl, await fut);
     }
     return _fetchSitesRaw(subscriptionUrl, depth: depth);
   }
@@ -1024,13 +1063,15 @@ class TvBox {
   /// 不少 CMS 的 ac=list 只回分类不回 list，旧实现首页直接
   /// 「暂无内容」。任一失败用另一路结果兜底，两路都失败才抛。
   static Future<(List<Category>, List<Vod>)> home(Site site,
-      {void Function(List<Category>? cats, List<Vod>? vods)? onPartial}) async {
+      {void Function(List<Category>? cats, List<Vod>? vods)? onPartial,
+      DateTime? deadline}) async {
     List<Category>? cats;
     List<Vod>? vods;
     Object? firstError;
     Future<void> loadCats() async {
       try {
-        final data = await _getJson(_api(site, {'ac': 'list'}));
+        final data =
+            await _getJson(_api(site, {'ac': 'list'}), deadline: deadline);
         cats = <Category>[];
         for (final c in (data['class'] as List?) ?? []) {
           if (c is Map<String, dynamic>) {
@@ -1055,7 +1096,8 @@ class TvBox {
     Future<void> loadLatest() async {
       try {
         final data =
-            await _getJson(_api(site, {'ac': 'videolist', 'pg': '1'}));
+            await _getJson(_api(site, {'ac': 'videolist', 'pg': '1'}),
+                deadline: deadline);
         final list = _vods(site, data);
         if (list.isNotEmpty || vods == null) {
           vods = list;
@@ -1074,17 +1116,21 @@ class TvBox {
   }
 
   /// 分类列表。CMS: ?ac=videolist&t=<分类>&pg=<页>
-  static Future<List<Vod>> category(Site site, String typeId, int page) async {
+  static Future<List<Vod>> category(Site site, String typeId, int page,
+      {DateTime? deadline}) async {
     final data = await _getJson(
-        _api(site, {'ac': 'videolist', 't': typeId, 'pg': '$page'}));
+        _api(site, {'ac': 'videolist', 't': typeId, 'pg': '$page'}),
+        deadline: deadline);
     return _vods(site, data);
   }
 
   /// 详情（含选集）。CMS: ?ac=detail&ids=<id>，部分站用 ac=videolist。
-  static Future<Vod?> detail(Site site, String id) async {
+  static Future<Vod?> detail(Site site, String id,
+      {DateTime? deadline}) async {
     for (final ac in ['detail', 'videolist']) {
       try {
-        final data = await _getJson(_api(site, {'ac': ac, 'ids': id}));
+        final data =
+            await _getJson(_api(site, {'ac': ac, 'ids': id}), deadline: deadline);
         final list = _vods(site, data);
         if (list.isNotEmpty && (list.first.playUrl ?? '').isNotEmpty) {
           return list.first;

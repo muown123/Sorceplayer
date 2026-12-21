@@ -42,9 +42,19 @@ class PySpider implements Spider {
     _ensureLifecycleObserver();
   }
 
-  /// 检测模式：首页/分类超时保持 30 秒（单站检测 15 秒封顶），
-  /// 日常打开 20 秒封顶。
+  /// 检测模式：单站全程 15 秒封顶，内层按 probeDeadline
+  /// 剩余预算封顶；日常打开 20 秒封顶。
   bool freshProbe = false;
+  /// 检测单站总截止（source_check 注入，开始+14 秒）：
+  /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
+  DateTime? probeDeadline;
+  Duration _probeCap(Duration d) {
+    if (!freshProbe || probeDeadline == null) return d;
+    final r = probeDeadline!.difference(DateTime.now());
+    if (r <= Duration.zero) return const Duration(milliseconds: 1);
+    return r < d ? r : d;
+  }
+
 
   static const _ua =
       'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Chrome/130 Mobile Safari/537.36';
@@ -329,7 +339,7 @@ class PySpider implements Spider {
     await _post(
       '/load',
       {'name': name, 'code': code, 'ext': _ext ?? '', 'key': _key},
-      timeout: const Duration(seconds: 30),
+      timeout: _probeCap(const Duration(seconds: 30)),
       what: '加载 py 源「$name」',
     );
     _loadedKey = _key;
@@ -352,7 +362,7 @@ class PySpider implements Spider {
       try {
         resp = await http
             .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
-            .timeout(const Duration(seconds: 20));
+            .timeout(_probeCap(const Duration(seconds: 20)));
       } on TimeoutException {
         throw PySpiderException('下载 py 源「$name」超时：脚本源响应太慢，请检查网络/代理后重试。');
       } catch (e) {
@@ -384,12 +394,12 @@ class PySpider implements Spider {
     return _serialized(() async {
       await _ensureLoaded();
       try {
-        return await _post(path, body, timeout: timeout, what: what);
+        return await _post(path, body, timeout: _probeCap(timeout), what: what);
       } on PySpiderException catch (e) {
         if (!e.message.contains('尚未加载')) rethrow;
         _loadedKey = null;
         await _ensureLoaded();
-        return _post(path, body, timeout: timeout, what: what);
+        return _post(path, body, timeout: _probeCap(timeout), what: what);
       }
     });
   }
@@ -457,7 +467,7 @@ class PySpider implements Spider {
   Future<(List<Category>, List<Vod>)> home() async {
     final data = await _call('/home', {},
         what: 'py 源「$name」加载首页',
-        timeout: Duration(seconds: freshProbe ? 30 : 20));
+        timeout: Duration(seconds: freshProbe ? 15 : 20));
     final cats = <Category>[];
     for (final c in (data['class'] as List?) ?? []) {
       if (c is Map) {
@@ -477,7 +487,7 @@ class PySpider implements Spider {
       '/category',
       {'tid': typeId, 'pg': page},
       what: 'py 源「$name」加载分类',
-      timeout: Duration(seconds: freshProbe ? 30 : 20),
+      timeout: Duration(seconds: freshProbe ? 15 : 20),
     );
     return _vodList(data);
   }

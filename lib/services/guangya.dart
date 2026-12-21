@@ -97,6 +97,41 @@ class Guangya {
     await p.remove(_kPhone);
   }
 
+  /// 多账号实例凭据槽位切换（library_instances.dart）：
+  /// 导出/换入令牌（JSON 字符串）。换入只动本机，
+  /// 绝不调 logout 的服务端撤销，旧账号令牌保持有效。
+  static String exportCredential() => jsonEncode({
+        'access': _access,
+        'refresh': _refresh,
+        'phone': phoneMasked,
+      });
+
+  static Future<void> importCredential(String cred) async {
+    await load();
+    var access = '', refresh = '', phone = '';
+    if (cred.isNotEmpty) {
+      try {
+        final j = (jsonDecode(cred) as Map).cast<String, dynamic>();
+        access = '${j['access'] ?? ''}';
+        refresh = '${j['refresh'] ?? ''}';
+        phone = '${j['phone'] ?? ''}';
+      } catch (_) {}
+    }
+    _access = access;
+    _refresh = refresh;
+    phoneMasked = phone;
+    final p = await SharedPreferences.getInstance();
+    if (access.isEmpty && refresh.isEmpty) {
+      await p.remove(_kAccess);
+      await p.remove(_kRefresh);
+      await p.remove(_kPhone);
+    } else {
+      await p.setString(_kAccess, _access);
+      await p.setString(_kRefresh, _refresh);
+      await p.setString(_kPhone, phoneMasked);
+    }
+  }
+
   static Map<String, String> _headers({bool account = false}) => {
         'Accept': 'application/json, text/plain, */*',
         'Content-Type': 'application/json',

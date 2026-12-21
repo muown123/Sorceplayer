@@ -30,9 +30,19 @@ class JarSpider implements Spider {
   static const _channel = MethodChannel('sorce/jar_spider');
   bool _inited = false;
 
-  /// 检测模式：列表超时保持 45 秒（单站 20 秒封顶），
-  /// 日常打开首页/分类/搜索 20 秒封顶。
+  /// 检测模式：单站全程 15 秒封顶，内层按 probeDeadline
+  /// 剩余预算封顶；日常打开首页/分类/搜索 20 秒封顶。
   bool freshProbe = false;
+  /// 检测单站总截止（source_check 注入，开始+14 秒）：
+  /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
+  DateTime? probeDeadline;
+  Duration _probeCap(Duration d) {
+    if (!freshProbe || probeDeadline == null) return d;
+    final r = probeDeadline!.difference(DateTime.now());
+    if (r <= Duration.zero) return const Duration(milliseconds: 1);
+    return r < d ? r : d;
+  }
+
 
   static bool get supported => Platform.isAndroid;
 
@@ -60,7 +70,7 @@ class JarSpider implements Spider {
     }
     final resp = await http
         .get(Uri.parse(url), headers: {'User-Agent': 'okhttp/4.9.0'})
-        .timeout(const Duration(seconds: 60));
+        .timeout(_probeCap(const Duration(seconds: 60)));
     if (resp.statusCode != 200 || resp.bodyBytes.length < 1024) {
       throw Exception('jar 爬虫包下载失败（HTTP ${resp.statusCode}）：$url');
     }
@@ -86,7 +96,7 @@ class JarSpider implements Spider {
           'jarPath': path,
           'className': _className,
           'ext': ext ?? '',
-        }).timeout(const Duration(seconds: 30));
+        }).timeout(_probeCap(const Duration(seconds: 30)));
       } on MissingPluginException {
         throw Exception('安卓 jar 引擎未注入本包，无法运行 jar 爬虫');
       } on PlatformException catch (e) {
@@ -102,11 +112,12 @@ class JarSpider implements Spider {
             'className': _className,
             ...args,
           })
-          .timeout(Duration(
-              seconds: freshProbe ||
-                      !const ['home', 'category', 'search'].contains(method)
-                  ? 45
-                  : 20));
+          .timeout(_probeCap(Duration(
+              seconds: freshProbe
+                  ? 15
+                  : !const ['home', 'category', 'search'].contains(method)
+                      ? 45
+                      : 20)));
     } on PlatformException catch (e) {
       throw Exception('jar 爬虫「$name」执行失败：${e.message ?? e.code}');
     }

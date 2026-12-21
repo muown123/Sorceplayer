@@ -119,7 +119,7 @@ class _CoverImageState extends State<CoverImage> {
     final c = HttpClient()
       ..connectionTimeout = const Duration(seconds: 6)
       ..idleTimeout = const Duration(seconds: 45)
-      ..maxConnectionsPerHost = 8
+      ..maxConnectionsPerHost = 12
       ..autoUncompress = true;
     if (insecure) {
       c.badCertificateCallback = (_, __, ___) => true;
@@ -135,12 +135,12 @@ class _CoverImageState extends State<CoverImage> {
   static final _inflight = <String, Future<File?>>{};
   static final _prunedDirs = <String>{};
 
-  /// 网络并发上限 8 路；可见图（高优先）插队到预载前面，
+  /// 网络并发上限 12 路；可见图（高优先）插队到预载前面，
   /// 预载不再把首屏封面堵在队列后。
   static int _netActive = 0;
   static final _netWaiters = <(Completer<void>, bool)>[]; // (等待者, 高优先)
   static Future<void> _acquireNet({required bool high}) async {
-    if (_netActive < 8) {
+    if (_netActive < 12) {
       _netActive++;
       return;
     }
@@ -419,7 +419,8 @@ class _CoverImageState extends State<CoverImage> {
     // 且有播放直链：直接截帧，不先白等一轮图片 404。
     if ((!_cacheable || VideoCover.isKnownFakePic(_url)) &&
         widget.videoUrl.isNotEmpty) {
-      final thumb = await VideoCover.thumb(widget.videoUrl);
+      final thumb = await VideoCover.thumb(widget.videoUrl,
+          isCancelled: () => !mounted);
       final aspect = await _aspectOf(thumb);
       if (!mounted) return;
       setState(() {
@@ -462,7 +463,8 @@ class _CoverImageState extends State<CoverImage> {
     // 封面图下载失败（假地址 404 等）且有播放直链：截帧兜底。
     var result = f;
     if (result == null && widget.videoUrl.isNotEmpty) {
-      result = await VideoCover.thumb(widget.videoUrl);
+      result = await VideoCover.thumb(widget.videoUrl,
+          isCancelled: () => !mounted);
       if (!mounted) return;
     }
     final aspect = await _aspectOf(result);
@@ -696,6 +698,37 @@ class _CoverImageState extends State<CoverImage> {
     });
   }
 
+  void _showCoverDiag() {
+    final picHost = Uri.tryParse(_url)?.host ?? _url;
+    final vidHost = Uri.tryParse(widget.videoUrl)?.host ?? widget.videoUrl;
+    final reason = VideoCover.lastErrorOf(widget.videoUrl);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('封面诊断'),
+        content: Text('封面图：$picHost'
+            '${VideoCover.isKnownFakePic(_url) ? '（已知假地址，直接截帧）' : ''}\n'
+            '截帧直链：$vidHost\n'
+            '截帧结果：${reason.isEmpty ? '未记录（可能还在排队/负缓存中）' : reason}'),
+        actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(ctx);
+              VideoCover.clearFailure(widget.videoUrl);
+              setState(() => _failed = false);
+              _load(force: true);
+            },
+            child: const Text('重新截帧'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildImage(int decodeW) {
     // 截帧封面已落盘时优先显示（无封面地址/假地址走这条）。
     if (!_cacheable && _file == null && widget.videoUrl.isEmpty) {
@@ -728,7 +761,7 @@ class _CoverImageState extends State<CoverImage> {
           ),
         );
       }
-      return SizedBox(
+      final body = SizedBox(
         width: widget.width,
         height: widget.height,
         child: widget.showProgress && !_failed
@@ -737,6 +770,30 @@ class _CoverImageState extends State<CoverImage> {
                 child: Center(child: CircularProgressIndicator()))
             : widget.placeholder,
       );
+      // 截帧兜底也失败：占位右下角给个 ⓘ，点开看失败原因
+      // （封面假地址源专用诊断，正常封面不出现）。
+      if (_failed && widget.videoUrl.isNotEmpty) {
+        return Stack(
+          fit: StackFit.passthrough,
+          children: [
+            body,
+            Positioned(
+              right: 2,
+              bottom: 2,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: _showCoverDiag,
+                child: const Padding(
+                  padding: EdgeInsets.all(4),
+                  child: Icon(Icons.info_outline,
+                      size: 16, color: Colors.white54),
+                ),
+              ),
+            ),
+          ],
+        );
+      }
+      return body;
     }
     return Image.file(
       f,

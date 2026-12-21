@@ -116,7 +116,7 @@ class JsBridge {
   Future<void> _queue = Future.value();
 
   // 全桥 JS 执行闸：evaluate 是主线程同步执行，并发多开只会
-  // 轮流冻 UI。更危险的是超时放弃：检测单站 20 秒超时后 worker
+  // 轮流冻 UI。更危险的是超时放弃：检测单站 15 秒超时后 worker
   // 立刻派下一个，内层 JS/抓站还在跑（fetch 上限 60 秒、桥
   // 超时 90 秒），yw.json 这类 35 个 drpy 订阅检测时并发无界
   // 堆积，内存/CPU 爆掉被 iOS 杀进程（检测闪退）。闸限 2 个
@@ -450,13 +450,12 @@ $pluginCode
     final alreadyLoaded = canReuse &&
         _reusedRuntime != null &&
         _reusedKey == reuseKey;
-    if (canReuse && !alreadyLoaded && _reusedRuntime != null) {
-      try {
-        _reusedRuntime!.dispose();
-      } catch (_) {}
-      _reusedRuntime = null;
-      _reusedKey = null;
-    }
+    // reuse runtime 永不 dispose：插件 async 回调（Promise/
+    // setTimeout 微任务）可能在 dispose 后打进已释放的 JSCore
+    // 上下文原生闪退（点 JS 插件源闪退嫌疑，fresh 模式早已
+    // 因此常驻）。代码变更/失败后靠 IIFE 作用域重跑源码隔离，
+    // 不靠销毁 runtime（全局 evaluate 重跑会撞 const/let 重声明）。
+    if (canReuse && !alreadyLoaded) _reusedKey = null;
     final sharedRt = freshRuntimePerRound
         ? (_keptRuntime ??= getJavascriptRuntime())
         : canReuse
@@ -465,7 +464,31 @@ $pluginCode
     var succeeded = false;
     try {
       if (!freshRuntimePerRound && !alreadyLoaded) {
-        final initRes = sharedRt.evaluate(initCode(const []));
+        final initRes = sharedRt.evaluate(canReuse
+            ? '(function () {\n${initCode(const [])}\n'
+                'globalThis.__bridgeInvoke = function (method, args, snap) {'
+                ' __seq = 0; __pendingNeed = null; __storage = snap;'
+                ' __out = null; __err = null; __done = false;'
+                ' try { var __r = __call(method, args);'
+                ' if (__r && typeof __r.then === \'function\') {'
+                ' __r.then(function (v) { __out = v; __done = true; },'
+                ' function (e) { __err = e; __done = true; });'
+                ' } else { __out = __r; __done = true; }'
+                ' } catch (e) { __err = e; __done = true; } };\n'
+                'globalThis.__bridgeState = function () {'
+                ' return JSON.stringify({done: __done,'
+                ' out: (__out === undefined ? null : __out),'
+                ' storage: (__done && !__pendingNeed && !(__err && __err.__need)) ? __storage : null,'
+                ' need: __pendingNeed || (__err && __err.__need) || null,'
+                ' error: (__err && !__err.__need && !__pendingNeed)'
+                ' ? String(__err.message || __err) : null}); };\n'
+                'globalThis.__bridgePush = function (v) {'
+                ' __cacheList.push(v); return __cacheList.length; };\n'
+                'globalThis.__bridgeReset = function () {'
+                ' __cacheList = []; __seq = 0; __pendingNeed = null; };\n'
+                'globalThis.__bridgeDone = function () { return __done; };\n'
+                '})();'
+            : initCode(const []));
         if (initRes.isError) {
           throw Exception('JS 插件加载失败: ${initRes.stringResult}');
         }
@@ -474,8 +497,7 @@ $pluginCode
       if (alreadyLoaded) {
         // 复用 runtime：清上一 call 的重放缓存/序号，storage 由
         // invoke 脚本按本轮快照重置。
-        sharedRt.evaluate(
-            '__cacheList = []; __seq = 0; __pendingNeed = null;');
+        sharedRt.evaluate('__bridgeReset();');
       }
 
       var expensiveRounds = 0;
@@ -507,8 +529,11 @@ $pluginCode
             }
           }
           // 重放一轮：只重置序号/storage，cache 已在 runtime 里。
-          final invoke = freshRuntimePerRound
-              ? '''
+          final invoke = canReuse
+              ? '__bridgeInvoke(${jsonEncode(method)}, '
+                  '${jsonEncode(args)}, ${jsonEncode(snapshot)});'
+              : freshRuntimePerRound
+                  ? '''
 __resetRound(${jsonEncode(snapshot)});
 globalThis.__out = null; globalThis.__err = null; globalThis.__done = false;
 try {
@@ -539,7 +564,7 @@ try {
           // 泵微任务（WeBox async 函数）。JSCore 上 executePendingJob
           // 可能无事可做或抛错，包 try 且限次，绝不无限泵。
           for (var i = 0; i < _maxPump; i++) {
-            final doneRes = rt.evaluate(freshRuntimePerRound ? 'globalThis.__done' : '__done');
+            final doneRes = rt.evaluate(canReuse ? '__bridgeDone()' : freshRuntimePerRound ? 'globalThis.__done' : '__done');
             if (doneRes.isError || doneRes.stringResult == 'true') break;
             try {
               rt.executePendingJob();
@@ -547,8 +572,10 @@ try {
               break;
             }
           }
-          final payload = rt.evaluate(freshRuntimePerRound
-              ? '__readState()'
+          final payload = rt.evaluate(canReuse
+              ? '__bridgeState()'
+              : freshRuntimePerRound
+                  ? '__readState()'
               : 'JSON.stringify({done:__done, out:(__out===undefined?null:__out), '
                   'storage:(__done&&!__pendingNeed&&!(__err&&__err.__need))?__storage:null, '
                   'need:__pendingNeed||(__err&&__err.__need)||null, '
@@ -611,7 +638,7 @@ try {
             if (!freshRuntimePerRound) {
               // 增量注入新结果，不整包重嵌 cache。
               final pushRes =
-                  rt.evaluate('__cacheList.push($encoded); __cacheList.length');
+                  rt.evaluate(canReuse ? '__bridgePush($encoded)' : '__cacheList.push($encoded); __cacheList.length');
               if (pushRes.isError) {
                 throw Exception('JS 缓存注入失败: ${pushRes.stringResult}');
               }
@@ -635,18 +662,12 @@ try {
       }
       throw Exception('插件宿主请求过多（>${maxRounds + _maxCheapRounds} 次），已中止');
     } finally {
-      // fresh 模式 runtime 常驻复用，永不 dispose（见 _keptRuntime）。
-      // reuse 模式成功才保留；失败销毁防状态污染下一次 call。
+      // fresh/reuse 模式 runtime 常驻复用，永不 dispose
+      // （见 _keptRuntime 与上方 IIFE 说明）。reuse 失败只清
+      // key，下次 call 在同一 runtime 里 IIFE 重跑源码，
+      // 状态污染不带过去，也不冒 dispose 后回调闪退的风险。
       if (canReuse) {
-        if (!succeeded) {
-          try {
-            sharedRt.dispose();
-          } catch (_) {}
-          if (identical(_reusedRuntime, sharedRt)) {
-            _reusedRuntime = null;
-            _reusedKey = null;
-          }
-        }
+        if (!succeeded) _reusedKey = null;
       } else if (!freshRuntimePerRound) {
         try {
           sharedRt.dispose();

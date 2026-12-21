@@ -4,11 +4,17 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
+import '../screens/audiobook_page.dart';
+import '../screens/emby_page.dart';
 import '../screens/group_picker.dart';
+import '../screens/live_page.dart';
+import '../screens/media_pages.dart';
 import '../screens/site_page.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/option_sheet.dart';
+import '../widgets/swipe_delete.dart';
 import 'cloud_drives.dart';
+import 'media_sources.dart';
 import 'site_cache.dart';
 import 'store.dart';
 import 'tvbox.dart';
@@ -24,12 +30,83 @@ import 'tvbox.dart';
 /// （sub_site_counts）、更新状态（sub_update_status）、最近使用
 /// （sub_recent_used）、源检测结果（source_check_results）。
 /// 没统计到的明确写「未统计/未检测」，不拿订阅数冒充源总数。
+/// 该订阅引用到的、且本机已登录的网盘（删订阅时一并清授权）。
+List<CloudKind> cloudKindsReferencedBy(Subscription sub, List<Site> sites) {
+  final hay = [
+    sub.url,
+    sub.name,
+    for (final s in sites) ...[s.api, s.name, s.ext ?? ''],
+  ].join('\n').toLowerCase();
+  bool has(List<String> keys) => keys.any(hay.contains);
+  final kinds = <CloudKind>[
+    if (has(['cloud://115', '115.com', '115网盘'])) CloudKind.pan115,
+    if (has(['cloud://quark', 'quark.cn', '夸克'])) CloudKind.quark,
+    if (has(['cloud://uc', 'drive-pc.uc.cn', 'uc网盘'])) CloudKind.uc,
+    if (has(['cloud://baidu', 'pan.baidu', '百度网盘'])) CloudKind.baidu,
+    if (has(['cloud://tianyi', 'cloud.189', '天翼'])) CloudKind.tianyi,
+    if (has(['cloud://pikpak', 'pikpak'])) CloudKind.pikpak,
+    if (has(['cloud://ali', 'aliyundrive', '阿里云盘'])) CloudKind.ali,
+    if (has(['cloud://pan123', '123pan', '123云盘'])) CloudKind.pan123,
+    if (has(['cloud://xunlei', 'xunlei.com', '迅雷'])) CloudKind.xunlei,
+    if (has(['cloud://yidong', 'yun.139', '移动云盘'])) CloudKind.yidong,
+  ];
+  return kinds.where(CloudDrives.loggedIn).toList();
+}
+
+/// 删除订阅的统一入口（概览菜单/左滑、点播源列表菜单/左滑
+/// 共用）：弹二次确认写清连带清理，确认后走级联删除并清
+/// 站点缓存。取消返回 null，什么都不删。
+Future<SubscriptionCleanupReport?> confirmAndDeleteSubscription(
+    BuildContext context, Subscription sub) async {
+  final sites = await TvBox.cachedSites(sub.url) ?? const <Site>[];
+  final cloudKinds = cloudKindsReferencedBy(sub, sites);
+  if (!context.mounted) return null;
+  final ok = await confirmDelete(
+    context,
+    title: '删除订阅',
+    content: '删除「${sub.name}」？将一并清理：站点偏好、搜索勾选、'
+        '分组成员、检测结果、插件登记，以及该订阅源的变量/Cookie/账号'
+        '${sites.isEmpty ? '（未缓存站点列表，只能清订阅本身那份配置）' : ''}'
+        '${cloudKinds.isEmpty ? '' : '；并退出${cloudKinds.map((k) => k.label).join('、')}登录（网盘登录是全局一份，退出后资源库里也要重新登录）'}'
+        '。之后需重新添加。',
+  );
+  if (!ok) return null;
+  final report = await Store.deleteSubscriptionCascade(sub,
+      sites: sites, cloudKinds: cloudKinds);
+  await TvBox.invalidateCache(sub.url);
+  for (final site in sites) {
+    await SiteCache.invalidateSite(site);
+  }
+  return report;
+}
+
+/// 删除订阅内单个源的统一入口（左滑/菜单共用）：二次确认
+/// 写清语义——源来自订阅，删除是记入已删名单，刷新订阅
+/// 不会回来；同时清它的分组引用/搜索勾选/检测结果。
+/// 取消返回 false。
+Future<bool> confirmAndDeleteSite(
+    BuildContext context, Subscription sub, Site site,
+    {String displayName = ''}) async {
+  final name = displayName.isEmpty ? site.name : displayName;
+  final ok = await confirmDelete(
+    context,
+    title: '删除源',
+    content: '删除「$name」？它来自订阅「${sub.name}」，删除后记入'
+        '已删名单，刷新订阅也不会回来；它的分组引用、搜索勾选、'
+        '检测结果一并清掉。想恢复只能删掉整个订阅后重新添加。',
+  );
+  if (!ok) return false;
+  await Store.deleteSite(sub.url, site);
+  await SiteCache.invalidateSite(site);
+  return true;
+}
+
 class SourceOverviewSection extends StatefulWidget {
   /// 数据变化（开启/关闭/删除/刷新）后通知宿主页刷新自己的列表。
   final VoidCallback? onChanged;
 
   /// 资料库卡片点击（资源库/直播/媒体源/网盘的实际跳转由宿主
-  /// 页决定）；为 null 时只展示计数并提示入口位置。
+  /// 页决定）；为 null 时直接跳对应页，不弹提示。
   final void Function(String section)? onOpenLibrary;
 
   const SourceOverviewSection({super.key, this.onChanged, this.onOpenLibrary});
@@ -50,6 +127,10 @@ class _OverviewData {
   Map<String, int> recent = {};
   List<SourceGroup> groups = [];
   List<GroupMember> members = [];
+
+  /// 统一分组计数（订阅/直播/媒体源/单源引用/旧单字段全计入，
+  /// 与下方订阅文件夹行同一口径，见 Store.loadGroupCounts）。
+  Map<String, int> groupCounts = {};
   int checkedOk = 0;
   int checkedTotal = 0;
 
@@ -126,6 +207,7 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
       d.recent = await Store.loadSubRecentUsed();
       d.groups = await Store.loadGroups();
       d.members = await Store.loadGroupMembers();
+      d.groupCounts = await Store.loadGroupCounts();
     } catch (_) {}
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -363,49 +445,9 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
         '${ok < targets.length ? '，失败的已在卡片上标明原因' : ''}');
   }
 
-  /// 该订阅引用到的、且本机已登录的网盘（删订阅时一并清授权）。
-  List<CloudKind> _cloudKindsOf(Subscription sub, List<Site> sites) {
-    final hay = [
-      sub.url,
-      sub.name,
-      for (final s in sites) ...[s.api, s.name, s.ext ?? ''],
-    ].join('\n').toLowerCase();
-    bool has(List<String> keys) => keys.any(hay.contains);
-    final kinds = <CloudKind>[
-      if (has(['cloud://115', '115.com', '115网盘'])) CloudKind.pan115,
-      if (has(['cloud://quark', 'quark.cn', '夸克'])) CloudKind.quark,
-      if (has(['cloud://uc', 'drive-pc.uc.cn', 'uc网盘'])) CloudKind.uc,
-      if (has(['cloud://baidu', 'pan.baidu', '百度网盘'])) CloudKind.baidu,
-      if (has(['cloud://tianyi', 'cloud.189', '天翼'])) CloudKind.tianyi,
-      if (has(['cloud://pikpak', 'pikpak'])) CloudKind.pikpak,
-      if (has(['cloud://ali', 'aliyundrive', '阿里云盘'])) CloudKind.ali,
-      if (has(['cloud://pan123', '123pan', '123云盘'])) CloudKind.pan123,
-      if (has(['cloud://xunlei', 'xunlei.com', '迅雷'])) CloudKind.xunlei,
-      if (has(['cloud://yidong', 'yun.139', '移动云盘'])) CloudKind.yidong,
-    ];
-    return kinds.where(CloudDrives.loggedIn).toList();
-  }
-
   Future<void> _deleteSubscription(Subscription sub) async {
-    final sites = await TvBox.cachedSites(sub.url) ?? const <Site>[];
-    final cloudKinds = _cloudKindsOf(sub, sites);
-    if (!mounted) return;
-    final ok = await confirmDelete(
-      context,
-      title: '删除订阅',
-      content: '删除「${sub.name}」？将一并清理：站点偏好、搜索勾选、'
-          '分组成员、检测结果、插件登记，以及该订阅源的变量/Cookie/账号'
-          '${sites.isEmpty ? '（未缓存站点列表，只能清订阅本身那份配置）' : ''}'
-          '${cloudKinds.isEmpty ? '' : '；并退出${cloudKinds.map((k) => k.label).join('、')}登录（网盘登录是全局一份，退出后资源库里也要重新登录）'}'
-          '。之后需重新添加。',
-    );
-    if (!ok || !mounted) return;
-    final report = await Store.deleteSubscriptionCascade(sub,
-        sites: sites, cloudKinds: cloudKinds);
-    await TvBox.invalidateCache(sub.url);
-    for (final site in sites) {
-      await SiteCache.invalidateSite(site);
-    }
+    final report = await confirmAndDeleteSubscription(context, sub);
+    if (report == null || !mounted) return;
     _changed();
     _toast('已删除「${sub.name}」（清理：${report.summary}）');
   }
@@ -470,9 +512,20 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
           onMenu: _subMenu,
           onSetEnabled: _setEnabled,
           subtitleOf: _subSubtitle,
+          onChanged: _changed,
         ),
       ),
     ).then((_) => _load());
+  }
+
+  Future<void> _createGroup() async {
+    final name = await askGroupName(context, title: '新建分组');
+    if (name == null || name.isEmpty || !mounted) return;
+    final created = await Store.addGroup(name);
+    if (!mounted) return;
+    _toast(created ? '已新建分组「$name」' : '分组「$name」已存在');
+    await _load();
+    _changed();
   }
 
   void _openGroup(SourceGroup group) {
@@ -488,10 +541,23 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 24),
-        child: Center(child: CircularProgressIndicator()),
-      );
+      // 预留与加载完成接近的高度（汇总卡+横滑栏+分组+资料库
+      // 网格，网格按宽算三行）：旧占位只有约84高，数据回来
+      // 撑到约750，用户正上滑时下方内容被顶走、页面跳位。
+      return LayoutBuilder(builder: (ctx, c) {
+        final cellW = (c.maxWidth - 20) / 3;
+        final gridH = cellW / 1.15 * 3 + 20;
+        return SizedBox(
+          height: 478 + gridH,
+          child: const Padding(
+            padding: EdgeInsets.only(top: 24),
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: CircularProgressIndicator(),
+            ),
+          ),
+        );
+      });
     }
     final d = _data;
     final rail = _ordered.take(8).toList();
@@ -664,14 +730,20 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
           const Text('分组',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
           const SizedBox(width: 8),
-          Expanded(
-            child: Text('像歌单：加入分组后源仍留在原订阅',
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+          const Spacer(),
+          FilledButton.tonalIcon(
+            onPressed: _createGroup,
+            icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+            label: const Text('新建分组'),
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            ),
           ),
         ]),
         const SizedBox(height: 8),
         if (d.groups.isEmpty)
-          Text('还没有分组。进某个订阅的源列表，点源的菜单「加入分组」即可建组。',
+          Text('还没有分组。点右上角「新建分组」，或进订阅源列表点源菜单「加入分组」。',
               style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13))
         else
           Wrap(
@@ -680,11 +752,17 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
             children: [
               for (final g in d.groups)
                 ActionChip(
-                  avatar: const Icon(Icons.queue_music, size: 18),
-                  label: Text(
-                      '${g.name} · ${d.members.where((m) => m.group == g.name).length} 个源'),
+                  avatar: const Icon(Icons.folder_outlined, size: 18),
+                  // 与下方订阅文件夹行同一数字：组内全部条目数
+                  // （订阅/直播/媒体源/单源），不再只数单源引用。
+                  label: Text('${g.name} · ${d.groupCounts[g.name] ?? 0}'),
                   onPressed: () => _openGroup(g),
                 ),
+              ActionChip(
+                avatar: const Icon(Icons.add, size: 18),
+                label: const Text('新建分组'),
+                onPressed: _createGroup,
+              ),
             ],
           ),
         const SizedBox(height: 16),
@@ -788,6 +866,24 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
     );
   }
 
+  /// 资料库卡直接跳对应页（2026-12-21：点了不要提示，直接跳转）。
+  /// 资源库/网盘都进资源库页（网盘卡就在该页上方）；
+  /// 直播进直播列表页；音乐/漫画/小说进对应媒体主页；听书进听书页。
+  void _openLibrarySection(String section) {
+    final page = switch (section) {
+      'library' || 'cloud' => const EmbyPage(),
+      'live' => const _OverviewLiveListPage(),
+      '音乐' => const MediaHomePage(kind: MediaKind.music),
+      '漫画' => const MediaHomePage(kind: MediaKind.comic),
+      '小说' => const MediaHomePage(kind: MediaKind.novel),
+      '听书' => const AudiobookPage(),
+      _ => null,
+    };
+    if (page == null) return;
+    Navigator.push(context, MaterialPageRoute(builder: (_) => page))
+        .then((_) => _load());
+  }
+
   Widget _libraryCard(ColorScheme cs, IconData icon, String title,
       String subtitle, String section,
       {bool alert = false}) {
@@ -800,12 +896,7 @@ class _SourceOverviewSectionState extends State<SourceOverviewSection> {
           if (widget.onOpenLibrary != null) {
             widget.onOpenLibrary!(section);
           } else {
-            _toast(switch (section) {
-              'library' => '资源库在底栏「资源库」页',
-              'cloud' => '网盘在资源库页上方，点对应网盘进入',
-              'live' => '直播源在点播源页「直播」分区',
-              _ => '$title源在点播源页「$title」分区',
-            });
+            _openLibrarySection(section);
           }
         },
         child: Padding(
@@ -848,6 +939,91 @@ class SourceOverviewPage extends StatelessWidget {
   }
 }
 
+/// 直播列表页（资料库「直播」卡直达）：点列表进直播页。
+class _OverviewLiveListPage extends StatefulWidget {
+  const _OverviewLiveListPage();
+
+  @override
+  State<_OverviewLiveListPage> createState() => _OverviewLiveListPageState();
+}
+
+class _OverviewLiveListPageState extends State<_OverviewLiveListPage> {
+  List<Subscription> _lives = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    Store.loadLiveSources().then((lives) {
+      if (!mounted) return;
+      setState(() {
+        _lives = lives;
+        _loading = false;
+      });
+    }).catchError((_) {
+      if (mounted) setState(() => _loading = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: const Text('直播')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _lives.isEmpty
+              ? Center(
+                  child: Text('还没有直播列表，回点播源页添加',
+                      style: TextStyle(color: cs.onSurfaceVariant)))
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
+                  itemCount: _lives.length,
+                  itemBuilder: (ctx, i) {
+                    final live = _lives[i];
+                    return SwipeDelete(
+                      key: ValueKey('live-${live.url}'),
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      onDelete: () async {
+                        final ok = await confirmDelete(ctx,
+                            title: '删除直播源',
+                            content:
+                                '删除「${live.name}」？该直播源将从列表移除，之后需重新添加。');
+                        if (!ok) return;
+                        final lives = await Store.loadLiveSources()
+                          ..removeWhere((x) => x.url == live.url);
+                        await Store.saveLiveSources(lives);
+                        if (mounted) setState(() => _lives = lives);
+                      },
+                      child: Card(
+                        margin: EdgeInsets.zero,
+                        child: ListTile(
+                        leading: Icon(Icons.sensors,
+                            color: live.enabled
+                                ? cs.primary
+                                : cs.onSurfaceVariant),
+                        title: Text(live.name,
+                            maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text(live.enabled ? '直播列表' : '已关闭'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: live.enabled
+                            ? () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) =>
+                                          LivePage(source: live)),
+                                )
+                            : null,
+                        ),
+                      ),
+                    );
+                  },
+                ),
+    );
+  }
+}
+
 /// 查看全部 / 已关闭订阅列表（懒加载）。
 class _AllSubscriptionsPage extends StatefulWidget {
   final bool closedOnly;
@@ -855,12 +1031,14 @@ class _AllSubscriptionsPage extends StatefulWidget {
   final Future<void> Function(Subscription) onMenu;
   final Future<Subscription?> Function(Subscription, bool) onSetEnabled;
   final String Function(Subscription) subtitleOf;
+  final VoidCallback? onChanged;
   const _AllSubscriptionsPage({
     required this.closedOnly,
     required this.onOpen,
     required this.onMenu,
     required this.onSetEnabled,
     required this.subtitleOf,
+    this.onChanged,
   });
 
   @override
@@ -917,8 +1095,26 @@ class _AllSubscriptionsPageState extends State<_AllSubscriptionsPage> {
                   itemBuilder: (ctx, i) {
                     final sub = _subs[i];
                     final used = (_recent[sub.url] ?? 0) > 0;
-                    return Card(
-                      child: ListTile(
+                    return SwipeDelete(
+                      key: ValueKey('sub-${sub.url}'),
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      onDelete: () async {
+                        final report =
+                            await confirmAndDeleteSubscription(ctx, sub);
+                        if (report == null) return;
+                        widget.onChanged?.call();
+                        await _load();
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                  content: Text(
+                                      '已删除「${sub.name}」（清理：${report.summary}）')));
+                        }
+                      },
+                      child: Card(
+                        margin: EdgeInsets.zero,
+                        child: ListTile(
                         leading: Icon(Icons.movie_filter,
                             color: sub.enabled
                                 ? cs.primary
@@ -951,6 +1147,7 @@ class _AllSubscriptionsPageState extends State<_AllSubscriptionsPage> {
                           await widget.onMenu(sub);
                           _load();
                         },
+                        ),
                       ),
                     );
                   },
@@ -959,8 +1156,11 @@ class _AllSubscriptionsPageState extends State<_AllSubscriptionsPage> {
   }
 }
 
-/// 分组歌单页：成员引用列表。点成员回到原订阅里打开该源；
-/// 移出分组只删引用，原订阅里的源不受影响。
+/// 分组页：同名分组全 app 一个实体，这里列全组内全部条目——
+/// 订阅、直播、媒体源（条目 group 字段）+ 单源引用
+/// （source_group_members）+ 旧单字段站点偏好 group，
+/// 与概览 chip 计数（Store.loadGroupCounts）同一口径，
+/// 列表条数与 chip 数字一致。移出分组不删源本身。
 class _GroupPlaylistPage extends StatefulWidget {
   final SourceGroup group;
   final VoidCallback? onChanged;
@@ -971,13 +1171,19 @@ class _GroupPlaylistPage extends StatefulWidget {
 }
 
 class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
+  List<Subscription> _subs = [];
+  List<Subscription> _lives = [];
+  List<MediaSourceEntry> _media = [];
   List<GroupMember> _members = [];
 
-  /// 旧单字段分组（站点偏好 group）的成员：从已缓存订阅里扫出，
-  /// 与歌单成员合并展示（去重）。未缓存的订阅扫不到，页内说明。
+  /// 旧单字段分组（站点偏好 group）的成员：直接从偏好键
+  /// subUrl|siteKey|api 解析，不依赖订阅缓存，
+  /// 与单源引用同一源去重。
   List<GroupMember> _legacy = [];
   Map<String, Subscription> _subsByUrl = {};
   bool _loading = true;
+
+  String get _name => widget.group.name;
 
   @override
   void initState() {
@@ -987,36 +1193,103 @@ class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
 
   Future<void> _load() async {
     final subs = await Store.loadSubscriptions();
+    final lives = await Store.loadLiveSources();
+    final media = <MediaSourceEntry>[];
+    for (final kind in MediaKind.values) {
+      media.addAll((await MediaSources.load(kind))
+          .where((e) => e.group == _name));
+    }
     final members = (await Store.loadGroupMembers())
-        .where((m) => m.group == widget.group.name)
+        .where((m) => m.group == _name)
         .toList();
     final prefs = await Store.loadSitePrefs();
     final legacy = <GroupMember>[];
     final seen = {
       for (final m in members) '${m.subUrl}|${m.siteKey}|${m.api}'
     };
-    for (final sub in subs) {
-      final sites = await TvBox.cachedSites(sub.url);
-      if (sites == null) continue;
-      for (final site in sites) {
-        final pref = prefs[Store.sitePrefKey(sub.url, site)];
-        if (pref?.group != widget.group.name) continue;
-        final m = GroupMember(
-            group: widget.group.name,
-            subUrl: sub.url,
-            siteKey: site.key,
-            api: site.api,
-            name: pref!.name.isEmpty ? site.name : pref.name);
-        if (seen.add('${m.subUrl}|${m.siteKey}|${m.api}')) legacy.add(m);
-      }
+    for (final e in prefs.entries) {
+      if (e.value.group != _name) continue;
+      final parts = e.key.split('|');
+      if (parts.length < 3) continue;
+      final api = parts.last;
+      final siteKey = parts[parts.length - 2];
+      final subUrl = parts.sublist(0, parts.length - 2).join('|');
+      if (!seen.add('$subUrl|$siteKey|$api')) continue;
+      legacy.add(GroupMember(
+          group: _name,
+          subUrl: subUrl,
+          siteKey: siteKey,
+          api: api,
+          name: e.value.name));
     }
     if (!mounted) return;
     setState(() {
+      _subs = subs.where((s) => s.group == _name).toList();
+      _lives = lives.where((s) => s.group == _name).toList();
+      _media = media;
       _members = members;
       _legacy = legacy;
       _subsByUrl = {for (final s in subs) s.url: s};
       _loading = false;
     });
+  }
+
+  int get _total =>
+      _subs.length + _lives.length + _media.length + _members.length +
+      _legacy.length;
+
+  void _afterChange(String msg) {
+    widget.onChanged?.call();
+    _toast(msg);
+    _load();
+  }
+
+  Future<void> _openSub(Subscription sub) async {
+    if (!sub.enabled) {
+      _toast('订阅「${sub.name}」已关闭，先开启再打开');
+      return;
+    }
+    await Store.touchSubscription(sub.url);
+    var sites = await TvBox.cachedSites(sub.url);
+    sites ??= await TvBox.fetchSites(sub.url).catchError((_) => <Site>[]);
+    if (!mounted) return;
+    if (sites.isEmpty) {
+      _toast('订阅「${sub.name}」暂时拉不到源，稍后再试');
+      return;
+    }
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+          builder: (_) => _OverviewSiteListPage(
+              sub: sub, sites: sites!, onChanged: widget.onChanged)),
+    );
+    _load();
+  }
+
+  Future<void> _removeSub(Subscription sub, {required bool live}) async {
+    if (live) {
+      final lives = await Store.loadLiveSources();
+      await Store.saveLiveSources([
+        for (final s in lives) s.url == sub.url ? s.copyWith(group: '') : s
+      ]);
+    } else {
+      final subs = await Store.loadSubscriptions();
+      await Store.saveSubscriptions([
+        for (final s in subs) s.url == sub.url ? s.copyWith(group: '') : s
+      ]);
+    }
+    _afterChange('已移出分组，${live ? '直播' : '订阅'}本身不受影响');
+  }
+
+  Future<void> _removeMedia(MediaSourceEntry entry) async {
+    final list = await MediaSources.load(entry.kind);
+    await MediaSources.save(entry.kind, [
+      for (final e in list)
+        e.origin == entry.origin && e.name == entry.name
+            ? e.copyWith(group: '')
+            : e
+    ]);
+    _afterChange('已移出分组，源本身不受影响');
   }
 
   Future<void> _openMember(GroupMember m) async {
@@ -1064,9 +1337,7 @@ class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
     } else {
       await Store.removeGroupMember(m);
     }
-    widget.onChanged?.call();
-    _toast('已移出分组，原订阅里的源不受影响');
-    _load();
+    _afterChange('已移出分组，原订阅里的源不受影响');
   }
 
   void _toast(String msg) {
@@ -1076,59 +1347,129 @@ class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
     }
   }
 
+  Widget _row({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required VoidCallback onTap,
+    required VoidCallback onRemove,
+  }) {
+    return Card(
+      child: ListTile(
+        leading: Icon(icon),
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+        trailing: IconButton(
+          icon: const Icon(Icons.playlist_remove),
+          tooltip: '移出分组',
+          onPressed: onRemove,
+        ),
+        onTap: onTap,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final all = [..._members, ..._legacy];
     return Scaffold(
-      appBar: AppBar(title: Text(widget.group.name)),
+      appBar: AppBar(title: Text(_name)),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : Column(children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
                 child: Text(
-                  '分组像歌单：这里是引用，源仍留在各自的原订阅里；'
-                  '移出分组不会删源。旧版单字段分组的源只从已缓存的'
-                  '订阅里扫出，没打开过的订阅先打开一次再看。',
+                  '共 $_total 项：加入本分组的订阅、直播、媒体源和单个源都在这里，'
+                  '源仍留在各自的原处；移出分组不会删源。',
                   style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                 ),
               ),
               Expanded(
-                child: all.isEmpty
+                child: _total == 0
                     ? Center(
-                        child: Text('这个分组还没有源\n进订阅源列表，点源菜单「加入分组」',
+                        child: Text('这个分组还没有内容\n把订阅或源加入分组后会显示在这里',
                             textAlign: TextAlign.center,
                             style: TextStyle(color: cs.onSurfaceVariant)))
-                    : ListView.builder(
+                    : ListView(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-                        itemCount: all.length,
-                        itemBuilder: (ctx, i) {
-                          final m = all[i];
-                          final legacy = i >= _members.length;
-                          final sub = _subsByUrl[m.subUrl];
-                          return Card(
-                            child: ListTile(
-                              leading: const Icon(Icons.queue_music),
-                              title: Text(m.name.isEmpty ? m.siteKey : m.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
-                              subtitle: Text(sub == null
-                                  ? '原订阅已删除'
-                                  : '来自订阅「${sub.name}」${sub.enabled ? '' : '（已关闭）'}'),
-                              trailing: IconButton(
-                                icon: const Icon(Icons.playlist_remove),
-                                tooltip: '移出分组',
-                                onPressed: () =>
-                                    _removeMember(m, legacy: legacy),
-                              ),
-                              onTap: () => _openMember(m),
+                        children: [
+                          for (final sub in _subs)
+                            _row(
+                              icon: Icons.movie_filter_outlined,
+                              title: sub.name,
+                              subtitle:
+                                  '订阅${sub.enabled ? '' : '（已关闭）'}',
+                              onTap: () => _openSub(sub),
+                              onRemove: () => _removeSub(sub, live: false),
                             ),
-                          );
-                        },
+                          for (final live in _lives)
+                            _row(
+                              icon: Icons.sensors,
+                              title: live.name,
+                              subtitle:
+                                  '直播${live.enabled ? '' : '（已关闭）'}',
+                              onTap: () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) =>
+                                          LivePage(source: live))),
+                              onRemove: () => _removeSub(live, live: true),
+                            ),
+                          for (final e in _media)
+                            _row(
+                              icon: switch (e.kind) {
+                                MediaKind.music => Icons.music_note,
+                                MediaKind.comic => Icons.menu_book,
+                                MediaKind.novel => Icons.book,
+                                MediaKind.audiobook => Icons.headphones,
+                              },
+                              title: e.name,
+                              subtitle:
+                                  '${e.kind.label}源${e.enabled ? '' : '（已关闭）'}',
+                              onTap: () {
+                                if (!e.enabled) {
+                                  _toast('这个源已关闭，先开启再打开');
+                                  return;
+                                }
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) =>
+                                          e.kind == MediaKind.audiobook
+                                              ? AudiobookPage(initialEntry: e)
+                                              : e.isRepo
+                                                  ? RepoSourceListPage(
+                                                      kind: e.kind, entry: e)
+                                                  : MediaHomePage(
+                                                      kind: e.kind,
+                                                      initialEntry: e,
+                                                      onlyEntry: e)),
+                                );
+                              },
+                              onRemove: () => _removeMedia(e),
+                            ),
+                          for (final m in _members)
+                            _memberRow(m, legacy: false),
+                          for (final m in _legacy)
+                            _memberRow(m, legacy: true),
+                        ],
                       ),
               ),
             ]),
+    );
+  }
+
+  Widget _memberRow(GroupMember m, {required bool legacy}) {
+    final sub = _subsByUrl[m.subUrl];
+    return _row(
+      icon: Icons.queue_music,
+      title: m.name.isEmpty ? m.siteKey : m.name,
+      subtitle: sub == null
+          ? '原订阅已删除'
+          : '来自订阅「${sub.name}」${sub.enabled ? '' : '（已关闭）'}',
+      onTap: () => _openMember(m),
+      onRemove: () => _removeMember(m, legacy: legacy),
     );
   }
 }
@@ -1295,6 +1636,24 @@ class _OverviewSiteListPageState extends State<_OverviewSiteListPage> {
             : '已经在分组「$picked」里了')));
   }
 
+  Future<void> _deleteSite(Site site) async {
+    final deleted = await confirmAndDeleteSite(context, widget.sub, site,
+        displayName: _pref(site).name);
+    if (!deleted || !mounted) return;
+    setState(() {
+      _sites = _sites.where((x) => x != site).toList();
+      _recomputeOrder();
+    });
+    await _loadPrefs();
+    // 站点数缓存同步减一，概览/点播源计数立即对上。
+    await Store.saveSubSiteCount(widget.sub.url, _sites.length);
+    widget.onChanged?.call();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已删除源「${site.name}」，刷新订阅不会回来')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -1361,12 +1720,7 @@ class _OverviewSiteListPageState extends State<_OverviewSiteListPage> {
                 child: Row(children: [
                   Text('共 ${_sites.length} 个源',
                       style: const TextStyle(fontWeight: FontWeight.w700)),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text('加入分组像加歌单，源仍留在这里',
-                        style: TextStyle(
-                            fontSize: 12, color: cs.onSurfaceVariant)),
-                  ),
+
                 ]),
               ),
               Expanded(
@@ -1377,8 +1731,14 @@ class _OverviewSiteListPageState extends State<_OverviewSiteListPage> {
                     final site = _sites[_order[pos]];
                     final pref = _pref(site);
                     final groups = _groupsOf(site);
-                    return Card(
-                      child: ListTile(
+                    return SwipeDelete(
+                      key: ValueKey('site-${site.key}|${site.api}'),
+                      borderRadius: 12,
+                      margin: const EdgeInsets.only(bottom: 8),
+                      onDelete: () => _deleteSite(site),
+                      child: Card(
+                        margin: EdgeInsets.zero,
+                        child: ListTile(
                         leading: Icon(
                           pref.pinned
                               ? Icons.push_pin
@@ -1417,14 +1777,17 @@ class _OverviewSiteListPageState extends State<_OverviewSiteListPage> {
                               if (v == 'toggle') {
                                 _toggleSite(site, !pref.enabled);
                               }
+                              if (v == 'delete') _deleteSite(site);
                             },
                             itemBuilder: (_) => [
                               const PopupMenuItem(
                                   value: 'group',
-                                  child: Text('加入分组（歌单式）')),
+                                  child: Text('加入分组')),
                               PopupMenuItem(
                                   value: 'toggle',
                                   child: Text(pref.enabled ? '禁用' : '启用')),
+                              const PopupMenuItem(
+                                  value: 'delete', child: Text('删除源')),
                             ],
                           ),
                         ]),
@@ -1443,6 +1806,7 @@ class _OverviewSiteListPageState extends State<_OverviewSiteListPage> {
                                 builder: (_) => SitePage(site: site)),
                           );
                         },
+                        ),
                       ),
                     );
                   },

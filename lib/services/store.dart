@@ -491,6 +491,86 @@ class Store {
             }))));
   }
 
+  // ---- 已删除的单个源（左滑删除，2026-12-21）----
+  // 源来自订阅，刷新订阅会把源重新拉回来，所以删除不是
+  // 删本地条目，而是记入已删名单（键 = sitePrefKey）：
+  // TvBox 拉取/读缓存时统一过滤，刷新、重启、搜索、选源
+  // 都不再出现。删订阅级联时该订阅的已删记录一并清掉
+  // （重新添加同一订阅后源完整回来）。
+  static const _deletedSitesKey = 'deleted_sites';
+
+  static Future<Set<String>> loadDeletedSiteKeys() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_deletedSitesKey) ?? []).toSet();
+  }
+
+  /// 删除订阅内的单个源：记入已删名单（刷新不复活），并清掉
+  /// 它的站点偏好、分组成员引用、搜索范围/固定分组勾选、
+  /// 检测结果。返回清掉的分组成员数（给 UI 说清）。
+  static Future<int> deleteSite(String subUrl, Site site) async {
+    final key = sitePrefKey(subUrl, site);
+    final prefs = await SharedPreferences.getInstance();
+    final deleted = await loadDeletedSiteKeys()..add(key);
+    await prefs.setStringList(_deletedSitesKey, deleted.toList());
+
+    // 站点偏好（置顶/禁用/改名/备注/旧单字段分组）
+    final sitePrefs = await loadSitePrefs();
+    if (sitePrefs.remove(key) != null) {
+      await prefs.setString(
+          _sitePrefsKey,
+          jsonEncode(sitePrefs.map((k, v) => MapEntry(k, {
+                'pinned': v.pinned,
+                'enabled': v.enabled,
+                'name': v.name,
+                'remark': v.remark,
+                'group': v.group,
+              }))));
+    }
+
+    // 分组成员引用
+    final members = await loadGroupMembers();
+    final removedMembers = members
+        .where((m) =>
+            m.subUrl == subUrl && m.siteKey == site.key && m.api == site.api)
+        .length;
+    if (removedMembers > 0) {
+      await _saveGroupMembers(members
+          .where((m) => !(m.subUrl == subUrl &&
+              m.siteKey == site.key &&
+              m.api == site.api))
+          .toList());
+    }
+
+    // 搜索范围 + 固定分组勾选
+    final scope = await loadSearchScope();
+    if (scope.sites.contains(key)) {
+      await saveSearchScope(
+          scope.custom, scope.sites.where((k) => k != key).toSet());
+    }
+    final presets = await loadSearchPresets();
+    var presetsChanged = false;
+    for (var i = 0; i < presets.length; i++) {
+      if (presets[i].sites.contains(key)) {
+        presetsChanged = true;
+        presets[i] = presets[i]
+            .copyWith(sites: presets[i].sites.where((k) => k != key).toSet());
+      }
+    }
+    if (presetsChanged) await _saveSearchPresets(presets);
+
+    // 源检测结果（键与 sitePrefKey 同形）
+    final rawChecks = prefs.getString('source_check_results');
+    if (rawChecks != null && rawChecks.isNotEmpty) {
+      try {
+        final j = jsonDecode(rawChecks) as Map<String, dynamic>;
+        if (j.remove(key) != null) {
+          await prefs.setString('source_check_results', jsonEncode(j));
+        }
+      } catch (_) {}
+    }
+    return removedMembers;
+  }
+
   // ---- 「隐藏失效」开关按订阅持久化：检测失效源被隐藏后，
   // 重进订阅仍隐藏；设置→源管理可恢复显示（清失效标记）。----
   static const _hideFailedKey = 'hide_failed_subs';
@@ -625,7 +705,7 @@ class Store {
       ]);
     }
     // 媒体源条目是 JSON 列表，直接改 group 字段（避免与 media_sources 循环依赖）
-    for (final kind in ['music', 'comic', 'novel']) {
+    for (final kind in ['music', 'comic', 'novel', 'audiobook']) {
       final key = 'media_sources_$kind';
       final list = await loadJsonList(key);
       if (list.any((e) => '${e['group'] ?? ''}' == from)) {
@@ -888,6 +968,53 @@ class Store {
     await _saveGroupMembers(members);
   }
 
+  /// 全 app 统一的分组计数口径：同名分组是一个实体，成员来自
+  /// 五处存储，全部计入——订阅 group、直播 group、媒体源
+  /// （音乐/漫画/小说/听书）group、歌单式单源引用
+  /// （source_group_members）、旧单字段站点偏好 group
+  /// （与单源引用同一源同一组时去重，只算一次）。
+  /// 概览 chips、分组页列表都以此为准，避免同名组两处数字
+  /// 对不上（如订阅文件夹 py18 显示 3、概览 chip 显示 0）。
+  static Future<Map<String, int>> loadGroupCounts() async {
+    final counts = <String, int>{};
+    void bump(String group) {
+      if (group.isNotEmpty) counts[group] = (counts[group] ?? 0) + 1;
+    }
+
+    for (final s in await loadSubscriptions()) {
+      bump(s.group);
+    }
+    for (final s in await loadLiveSources()) {
+      bump(s.group);
+    }
+    for (final kind in ['music', 'comic', 'novel', 'audiobook']) {
+      for (final e in await loadJsonList('media_sources_$kind')) {
+        bump('${e['group'] ?? ''}');
+      }
+    }
+    final members = await loadGroupMembers();
+    final memberKeys = <String>{};
+    for (final m in members) {
+      bump(m.group);
+      memberKeys.add('${m.group}|${m.subUrl}|${m.siteKey}|${m.api}');
+    }
+    // 旧单字段分组：键为 subUrl|siteKey|api（siteKey/api 取
+    // 最后两段，subUrl 本身含 | 也不影响解析）。
+    final prefs = await loadSitePrefs();
+    for (final e in prefs.entries) {
+      final group = e.value.group;
+      if (group.isEmpty) continue;
+      final parts = e.key.split('|');
+      if (parts.length < 3) continue;
+      final api = parts.last;
+      final siteKey = parts[parts.length - 2];
+      final subUrl = parts.sublist(0, parts.length - 2).join('|');
+      if (memberKeys.contains('$group|$subUrl|$siteKey|$api')) continue;
+      bump(group);
+    }
+    return counts;
+  }
+
   // ---- 删除订阅级联清理（store/cloud 范围内能清的都清）----
   /// 删除一个订阅并清理它的附属数据：
   /// - 订阅本身、站点偏好（置顶/禁用/改名/分组）、隐藏失效标记
@@ -934,6 +1061,14 @@ class Store {
     }
 
     await saveHideFailed(url, false);
+
+    // 已删单个源记录：随订阅一起清，重新添加同一订阅后
+    // 源完整回来，不被旧删除记录挡住。
+    final deletedSites = await loadDeletedSiteKeys();
+    if (deletedSites.any((k) => k.startsWith(prefix))) {
+      await prefs.setStringList(_deletedSitesKey,
+          deletedSites.where((k) => !k.startsWith(prefix)).toList());
+    }
 
     // 搜索范围 + 固定分组勾选
     final scope = await loadSearchScope();

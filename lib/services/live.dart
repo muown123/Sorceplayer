@@ -116,9 +116,13 @@ class LiveParser {
   }
 
   /// 播放解析：video://<网页> 需嗅探（如虎牙房间页），其余直链原样。
-  /// 虎牙：移动 UA 拉房间页，取 sHlsUrl+sStreamName+sHlsAntiCode 拼 HLS
-  /// （2026-12-20 实测房间 11602077 清单 200）；通用网页正则兜底
-  /// m3u8/mp4/flv。失败抛中文原因，不假装。
+  /// 虎牙：拉房间页取 sHlsUrl+sStreamName+sHlsAntiCode 拼 HLS。
+  /// 2026-12-21 实测放映厅房间 11602077：移动 UA 的 anti-code
+  /// （ctype=tars_mobile）tx 清单 403、hs 清单 200 但分片 404，
+  /// 只探清单会选到播不了的 hs；桌面 UA 的 anti-code
+  /// （ctype=huya_live）tx 清单+分片均 200。故桌面 UA 优先，
+  /// 且每个 CDN 必须清单与分片都探活通过才采用。通用网页正则
+  /// 兜底 m3u8/mp4/flv。失败抛中文原因，不假装。
   static Future<({String url, Map<String, String> headers})> resolvePlay(
       String raw) async {
     if (!raw.startsWith('video://')) {
@@ -127,45 +131,99 @@ class LiveParser {
     final page = raw.substring('video://'.length).trim();
     const ua =
         'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15';
+    const desktopUa =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+        '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 12);
-    try {
-      final req = await client.getUrl(Uri.parse(page));
-      req.headers.set('User-Agent', ua);
-      req.headers.set('Referer', page);
-      final resp = await req.close().timeout(const Duration(seconds: 18));
-      final html = await resp.transform(utf8.decoder).join();
-      String unesc(String v) => v
-          .replaceAll(r'\u002F', '/')
-          .replaceAll(r'\u0026', '&')
-          .replaceAll(r'\/', '/')
-          .replaceAll('&amp;', '&');
-      // 虎牙结构化字段优先（多 CDN 取第一个非空 sHlsUrl）
-      final stream = RegExp(r'"sStreamName":"([^"]+)"').firstMatch(html);
-      if (stream != null) {
-        for (final m
-            in RegExp(r'"sHlsUrl":"([^"]*)","sHlsUrlSuffix":"([^"]*)","sHlsAntiCode":"([^"]*)"')
-                .allMatches(html)) {
-          final base = unesc(m.group(1)!);
-          if (base.isEmpty) continue;
-          final anti = unesc(m.group(3)!);
-          var url =
-              '$base/${stream.group(1)}.${m.group(2)}${anti.isEmpty ? '' : '?$anti'}';
-          // http 清单 AVPlayer 报 unsafe URL，虎牙 CDN 支持 https 直接升。
-          if (url.startsWith('http://')) url = 'https://${url.substring(7)}';
-          // 首个 CDN 可能 403（实测 al 403、tx/hs 200）：逐个探活取可用。
-          try {
-            final r = await client.getUrl(Uri.parse(url));
-            r.headers.set('User-Agent', ua);
-            r.headers.set('Referer', page);
-            final pr = await r.close().timeout(const Duration(seconds: 8));
-            await pr.drain<void>();
-            if (pr.statusCode == 200) {
-              return (url: url, headers: {'User-Agent': ua, 'Referer': page});
-            }
-          } catch (_) {}
+    String unesc(String v) => v
+        .replaceAll(r'\u002F', '/')
+        .replaceAll(r'\u0026', '&')
+        .replaceAll(r'\/', '/')
+        .replaceAll('&amp;', '&');
+    Future<String?> fetchHtml(String agent) async {
+      try {
+        final req = await client.getUrl(Uri.parse(page));
+        req.headers.set('User-Agent', agent);
+        req.headers.set('Referer', page);
+        final resp = await req.close().timeout(const Duration(seconds: 18));
+        if (resp.statusCode != 200) {
+          await resp.drain<void>();
+          return null;
         }
+        return await resp.transform(utf8.decoder).join();
+      } catch (_) {
+        return null;
       }
+    }
+
+    // 探活：清单 200 且清单内最后一个分片可取（Range 首字节）才算可用。
+    Future<bool> probeHls(String url, String agent) async {
+      try {
+        final r = await client.getUrl(Uri.parse(url));
+        r.headers.set('User-Agent', agent);
+        r.headers.set('Referer', page);
+        final pr = await r.close().timeout(const Duration(seconds: 8));
+        if (pr.statusCode != 200) {
+          await pr.drain<void>();
+          return false;
+        }
+        final playlist = await pr.transform(utf8.decoder).join();
+        final segs = playlist
+            .split('\n')
+            .map((l) => l.trim())
+            .where((l) => l.isNotEmpty && !l.startsWith('#'))
+            .toList();
+        if (segs.isEmpty) return false;
+        final seg = segs.last;
+        final segUrl = seg.startsWith('http')
+            ? seg
+            : '${url.substring(0, url.lastIndexOf('/'))}/$seg';
+        final sr = await client.getUrl(Uri.parse(segUrl));
+        sr.headers.set('User-Agent', agent);
+        sr.headers.set('Referer', page);
+        sr.headers.set('Range', 'bytes=0-1023');
+        final sp = await sr.close().timeout(const Duration(seconds: 8));
+        await sp.drain<void>();
+        return sp.statusCode == 200 || sp.statusCode == 206;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    try {
+      String? html;
+      for (final agent in [desktopUa, ua]) {
+        html = await fetchHtml(agent);
+        if (html == null) continue;
+        // 虎牙结构化字段优先（多 CDN 逐个探活）
+        final stream = RegExp(r'"sStreamName":"([^"]+)"').firstMatch(html);
+        if (stream != null) {
+          for (final m in RegExp(
+                  r'"sHlsUrl":"([^"]*)","sHlsUrlSuffix":"([^"]*)","sHlsAntiCode":"([^"]*)"')
+              .allMatches(html)) {
+            final base = unesc(m.group(1)!);
+            if (base.isEmpty) continue;
+            final anti = unesc(m.group(3)!);
+            var url =
+                '$base/${stream.group(1)}.${m.group(2)}${anti.isEmpty ? '' : '?$anti'}';
+            // http 清单 AVPlayer 报 unsafe URL，虎牙 CDN 支持 https 直接升。
+            if (url.startsWith('http://')) {
+              url = 'https://${url.substring(7)}';
+            }
+            if (await probeHls(url, agent)) {
+              return (
+                url: url,
+                headers: {'User-Agent': agent, 'Referer': page}
+              );
+            }
+          }
+        }
+        // 本 UA 拿到结构化字段但全 CDN 不可用时换下一 UA 再试；
+        // 无结构化字段（非虎牙页）直接走通用嗅探，不重复拉页。
+        if (stream == null) break;
+      }
+      html ??= '';
       // 通用嗅探：页面内直链（m3u8 优先，其次 mp4/flv）
       final text = unesc(html);
       for (final ext in ['m3u8', 'mp4', 'flv']) {

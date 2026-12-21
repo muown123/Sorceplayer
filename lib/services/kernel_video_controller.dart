@@ -164,11 +164,27 @@ class KernelVideoController extends ChangeNotifier {
       await platform.setProperty('hwdec', 'auto-safe');
       await platform.setProperty('cache', 'yes');
       await platform.setProperty('demuxer-max-bytes', '67108864');
+      // .cas 云盘冷启动：不等缓存填满才出帧/报时长，
+      // paused 打开时 cache-pause-initial 会让 duration
+      // 一直不来、初始化干等到超时（2026-12-21 Emby 截图）。
+      await platform.setProperty('cache-pause-initial', 'no');
+      await platform.setProperty('cache-secs', '10');
+      await platform.setProperty('demuxer-readahead-secs', '5');
+      await platform.setProperty('network-timeout', '20');
     }
     final ready = Completer<void>();
     void maybeReady() {
+      // 就绪不只认 duration/playing：paused 打开 + 云盘
+      // moov 在尾部时 duration 很晚才来，但轨道/尺寸已
+      // 解析出就说明链路通了，先上屏让播放器自己缓冲。
+      final st = player.state;
+      final hasVideoTrack =
+          st.tracks.video.any((t) => t.id != 'auto' && t.id != 'no');
       if (!ready.isCompleted &&
-          (_value.duration > Duration.zero || _value.isPlaying)) {
+          (_value.duration > Duration.zero ||
+              _value.isPlaying ||
+              hasVideoTrack ||
+              ((st.width ?? 0) > 0 && (st.height ?? 0) > 0))) {
         ready.complete();
       }
     }
@@ -189,8 +205,14 @@ class KernelVideoController extends ChangeNotifier {
       player.stream.buffering.listen((b) => _patch(isBuffering: b)),
       player.stream.buffer.listen((b) => _patch(
           buffered: [DurationRange(Duration.zero, b)])),
-      player.stream.width.listen((_) => _syncMpvSize(player)),
-      player.stream.height.listen((_) => _syncMpvSize(player)),
+      player.stream.width.listen((_) {
+        _syncMpvSize(player);
+        maybeReady();
+      }),
+      player.stream.height.listen((_) {
+        _syncMpvSize(player);
+        maybeReady();
+      }),
       player.stream.error.listen((e) {
         if (e.isEmpty) return;
         _patch(errorDescription: e);
@@ -198,6 +220,7 @@ class KernelVideoController extends ChangeNotifier {
       }),
       // 音轨列表/当前轨变化通知 UI（音轨按钮菜单刷新勾选）
       player.stream.tracks.listen((_) {
+        maybeReady();
         if (!_disposed) notifyListeners();
       }),
       player.stream.subtitle.listen((lines) {
@@ -220,7 +243,14 @@ class KernelVideoController extends ChangeNotifier {
       }),
     ]);
     await player.open(
-      mk.Media(url, httpHeaders: headers.isEmpty ? null : headers),
+      mk.Media(url,
+          httpHeaders: {
+            if (!headers.keys
+                .any((k) => k.toLowerCase() == 'user-agent'))
+              'User-Agent':
+                  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+            ...headers,
+          }),
       play: false,
     );
     // 直播无时长：等到 playing 也算就绪（maybeReady 已处理）
@@ -446,12 +476,18 @@ class KernelVideoController extends ChangeNotifier {
                 controls: mkv.NoVideoControls,
                 subtitleViewConfiguration: mkv.SubtitleViewConfiguration(
                   visible: subtitleRenderVisible,
+                  // 基数 24 在真机显小（截图字幕近乎看不清），
+                  // 提到 32 并加粗+描影；已存 subtitleScale 不受影响。
                   style: TextStyle(
-                    height: 1.4,
-                    fontSize: 24.0 * subtitleScale,
+                    height: 1.35,
+                    fontSize: 32.0 * subtitleScale,
+                    fontWeight: FontWeight.w600,
                     color: Colors.white.withValues(alpha: subtitleOpacity),
                     backgroundColor:
-                        Colors.black.withValues(alpha: 0.55 * subtitleOpacity),
+                        Colors.black.withValues(alpha: 0.45 * subtitleOpacity),
+                    shadows: const [
+                      Shadow(color: Colors.black, blurRadius: 4),
+                    ],
                   ),
                   textAlign: TextAlign.center,
                   padding: EdgeInsets.fromLTRB(
@@ -459,9 +495,9 @@ class KernelVideoController extends ChangeNotifier {
                       subtitlePosition == 'top' ? 24 : 0,
                       24,
                       switch (subtitlePosition) {
-                        'lower' => 110.0,
+                        'lower' => 130.0,
                         'top' => 320,
-                        _ => 24.0,
+                        _ => 84.0,
                       }),
                 ),
               );
