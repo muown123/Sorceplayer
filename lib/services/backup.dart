@@ -57,6 +57,7 @@ class BackupService {
       'media_sources_audiobook',
       'source_groups',
       'site_prefs',
+      'deleted_sites',
       'local_source_embedded_v1',
       'icon_libraries_v1',
     ],
@@ -109,6 +110,8 @@ class BackupService {
       key.startsWith('danmaku_keyword_') ||
       key.startsWith('danmaku_manual_') ||
       key.startsWith('tmdb_cache_') ||
+      key.startsWith('cloud_') ||
+      key.startsWith('guangya_') ||
       key.startsWith('js_bridge_storage:');
 
   static bool _keyAllowed(String section, String key) {
