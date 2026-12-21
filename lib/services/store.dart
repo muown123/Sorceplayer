@@ -5,6 +5,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import 'local_files.dart';
 import 'ad_block.dart';
+import 'cloud_drives.dart';
+import 'source_config.dart';
 
 /// 本地存储：订阅列表、直播源列表。
 class Store {
@@ -610,6 +612,18 @@ class Store {
                 'group': v.group == from ? to : v.group,
               }))));
     }
+    // 歌单式分组成员（source_group_members）同步改名/移除：
+    // 成员只是引用，源本体始终留在原订阅里。
+    final members = await loadGroupMembers();
+    if (members.any((m) => m.group == from)) {
+      await _saveGroupMembers([
+        for (final m in members)
+          if (m.group != from)
+            m
+          else if (to.isNotEmpty)
+            m.copyWith(group: to),
+      ]);
+    }
     // 媒体源条目是 JSON 列表，直接改 group 字段（避免与 media_sources 循环依赖）
     for (final kind in ['music', 'comic', 'novel']) {
       final key = 'media_sources_$kind';
@@ -699,7 +713,467 @@ class Store {
     await prefs.setString(_skipProfilesKey,
         jsonEncode(all.map((k, v) => MapEntry(k, v.toJson()))));
   }
+  // ---- 搜索范围固定分组（预设）：带名字保存一组勾选源，一键切换。
+  // 与当前生效范围（loadSearchScope）分开存：切预设 = 把预设
+  // 写进当前范围并记 active 名；手动改勾选后 active 清空
+  // （见 saveSearchScope 的调用方 search_page）。----
+  static const _searchPresetsKey = 'search_scope_presets';
+  static const _searchActivePresetKey = 'search_scope_active_preset';
+
+  static Future<List<SearchScopePreset>> loadSearchPresets() async {
+    final list = <SearchScopePreset>[];
+    for (final j in await loadJsonList(_searchPresetsKey)) {
+      final p = SearchScopePreset.fromJson(j);
+      if (p.name.isNotEmpty && !list.any((e) => e.name == p.name)) {
+        list.add(p);
+      }
+    }
+    return list;
+  }
+
+  static Future<void> _saveSearchPresets(
+      List<SearchScopePreset> presets) async {
+    await saveJsonList(
+        _searchPresetsKey, presets.map((p) => p.toJson()).toList());
+  }
+
+  /// 保存/覆盖同名预设，并把它设为当前生效范围。
+  static Future<List<SearchScopePreset>> saveSearchPreset(
+      SearchScopePreset preset) async {
+    final presets = await loadSearchPresets();
+    final i = presets.indexWhere((p) => p.name == preset.name);
+    if (i >= 0) {
+      presets[i] = preset;
+    } else {
+      presets.add(preset);
+    }
+    await _saveSearchPresets(presets);
+    await applySearchPreset(preset);
+    return presets;
+  }
+
+  /// 一键切换到某个预设：写当前范围 + 记 active 名。
+  static Future<void> applySearchPreset(SearchScopePreset preset) async {
+    await saveSearchScope(preset.custom, preset.sites);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_searchActivePresetKey, preset.name);
+  }
+
+  static Future<String> loadActiveSearchPreset() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_searchActivePresetKey) ?? '';
+  }
+
+  /// 手动改勾选后调用：当前范围不再等于某个固定分组。
+  static Future<void> clearActiveSearchPreset() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_searchActivePresetKey);
+  }
+
+  static Future<List<SearchScopePreset>> deleteSearchPreset(
+      String name) async {
+    final presets = await loadSearchPresets()
+      ..removeWhere((p) => p.name == name);
+    await _saveSearchPresets(presets);
+    if (await loadActiveSearchPreset() == name) {
+      await clearActiveSearchPreset();
+    }
+    return presets;
+  }
+
+  // ---- 订阅最近使用（点播源概览横滑栏排序：最近用过的在前）----
+  static const _subRecentKey = 'sub_recent_used';
+
+  static Future<Map<String, int>> loadSubRecentUsed() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_subRecentKey);
+    if (raw == null || raw.isEmpty) return {};
+    try {
+      final j = jsonDecode(raw) as Map<String, dynamic>;
+      return j.map((k, v) => MapEntry(k, (v as num?)?.toInt() ?? 0));
+    } catch (_) {
+      return {};
+    }
+  }
+
+  static Future<void> touchSubscription(String url) async {
+    if (url.isEmpty) return;
+    final all = await loadSubRecentUsed();
+    all[url] = DateTime.now().millisecondsSinceEpoch;
+    // 只留最近 64 条，防无限膨胀。
+    if (all.length > 64) {
+      final sorted = all.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      all
+        ..clear()
+        ..addEntries(sorted.take(64));
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_subRecentKey, jsonEncode(all));
+  }
+
+  // ---- 订阅更新状态（概览页说明「更新失败/无源」原因）----
+  static const _subStatusKey = 'sub_update_status';
+
+  static Future<Map<String, SubUpdateStatus>> loadSubStatuses() async {
+    final out = <String, SubUpdateStatus>{};
+    for (final j in await loadJsonList(_subStatusKey)) {
+      final s = SubUpdateStatus.fromJson(j);
+      if (s.url.isNotEmpty) out[s.url] = s;
+    }
+    return out;
+  }
+
+  static Future<void> saveSubStatus(SubUpdateStatus status) async {
+    final all = await loadSubStatuses();
+    all[status.url] = status;
+    await saveJsonList(
+        _subStatusKey, all.values.map((s) => s.toJson()).toList());
+    if (status.siteCount >= 0) {
+      await saveSubSiteCount(status.url, status.siteCount);
+    }
+  }
+
+  // ---- 订阅站点数缓存（与 home_page 共用 sub_site_counts 键）----
+  static Future<Map<String, int>> loadSubSiteCounts() async {
+    final counts = await loadJsonList('sub_site_counts');
+    return {
+      for (final c in counts)
+        '${c['url']}': (c['count'] as num?)?.toInt() ?? 0
+    }..remove('');
+  }
+
+  static Future<void> saveSubSiteCount(String url, int count) async {
+    final all = await loadSubSiteCounts();
+    all[url] = count;
+    await saveJsonList('sub_site_counts', [
+      for (final e in all.entries) {'url': e.key, 'count': e.value}
+    ]);
+  }
+
+  // ---- 歌单式分组成员：加入分组只是多一条引用，
+  // 源仍留在原订阅的源列表里（不搬走、不从原处消失）。
+  // 旧的单字段分组（订阅 group / 站点偏好 group）继续兼容，
+  // 概览页把两者合并展示；新加入只写成员表，可多组共存。----
+  static const _groupMembersKey = 'source_group_members';
+
+  static Future<List<GroupMember>> loadGroupMembers() async {
+    final list = <GroupMember>[];
+    for (final j in await loadJsonList(_groupMembersKey)) {
+      final m = GroupMember.fromJson(j);
+      if (m.group.isNotEmpty && m.subUrl.isNotEmpty) list.add(m);
+    }
+    return list;
+  }
+
+  static Future<void> _saveGroupMembers(List<GroupMember> members) async {
+    await saveJsonList(
+        _groupMembersKey, members.map((m) => m.toJson()).toList());
+  }
+
+  /// 把某订阅内的一个源加入分组（歌单式引用）。已在组内返回 false。
+  static Future<bool> addGroupMember(GroupMember member) async {
+    await addGroup(member.group);
+    final members = await loadGroupMembers();
+    if (members.any((m) => m.sameAs(member))) return false;
+    members.add(member);
+    await _saveGroupMembers(members);
+    return true;
+  }
+
+  /// 从分组移出（只删引用，原订阅里的源不受影响）。
+  static Future<void> removeGroupMember(GroupMember member) async {
+    final members = await loadGroupMembers()
+      ..removeWhere((m) => m.sameAs(member));
+    await _saveGroupMembers(members);
+  }
+
+  // ---- 删除订阅级联清理（store/cloud 范围内能清的都清）----
+  /// 删除一个订阅并清理它的附属数据：
+  /// - 订阅本身、站点偏好（置顶/禁用/改名/分组）、隐藏失效标记
+  /// - 搜索范围与固定分组里该订阅的勾选、最近使用、更新状态、站点数
+  /// - 歌单分组成员引用、源检测结果
+  /// - 插件源变量/Cookie/账号：source_configs 里以订阅链接或
+  ///   其站点 api 为键的配置（sites 传缓存到的站点列表，
+  ///   没缓存时只能清订阅链接本身那条）
+  /// - 插件注册表里来源为该订阅的行
+  /// - 网盘授权：cloudKinds 为调用方确认该订阅引用到的网盘，
+  ///   逐个退出登录清凭据（网盘登录是全局一份，不引用就不动）
+  /// 注意：SourceConfigs 有内存缓存（source_config.dart 不在本
+  /// 组可改范围），若它已加载且之后又保存配置，磁盘上删掉的
+  /// 条目可能被旧缓存写回——需在 source_config.dart 加删除
+  /// API 后改走它，见报告。
+  static Future<SubscriptionCleanupReport> deleteSubscriptionCascade(
+    Subscription sub, {
+    List<Site> sites = const [],
+    List<CloudKind> cloudKinds = const [],
+  }) async {
+    final url = sub.url;
+    final prefix = '$url|';
+    final prefs = await SharedPreferences.getInstance();
+
+    final subs = await loadSubscriptions()
+      ..removeWhere((s) => s.url == url);
+    await saveSubscriptions(subs);
+
+    // 站点偏好
+    final sitePrefs = await loadSitePrefs();
+    final removedPrefs =
+        sitePrefs.keys.where((k) => k.startsWith(prefix)).length;
+    if (removedPrefs > 0) {
+      sitePrefs.removeWhere((k, _) => k.startsWith(prefix));
+      await prefs.setString(
+          _sitePrefsKey,
+          jsonEncode(sitePrefs.map((k, v) => MapEntry(k, {
+                'pinned': v.pinned,
+                'enabled': v.enabled,
+                'name': v.name,
+                'remark': v.remark,
+                'group': v.group,
+              }))));
+    }
+
+    await saveHideFailed(url, false);
+
+    // 搜索范围 + 固定分组勾选
+    final scope = await loadSearchScope();
+    final removedScope =
+        scope.sites.where((k) => k.startsWith(prefix)).length;
+    if (removedScope > 0) {
+      await saveSearchScope(
+          scope.custom,
+          scope.sites.where((k) => !k.startsWith(prefix)).toSet());
+    }
+    final presets = await loadSearchPresets();
+    var presetsChanged = false;
+    for (var i = 0; i < presets.length; i++) {
+      if (presets[i].sites.any((k) => k.startsWith(prefix))) {
+        presetsChanged = true;
+        presets[i] = presets[i].copyWith(
+            sites:
+                presets[i].sites.where((k) => !k.startsWith(prefix)).toSet());
+      }
+    }
+    if (presetsChanged) await _saveSearchPresets(presets);
+
+    // 最近使用 / 更新状态 / 站点数
+    final recent = await loadSubRecentUsed()..remove(url);
+    await prefs.setString(_subRecentKey, jsonEncode(recent));
+    final statuses = await loadSubStatuses()..remove(url);
+    await saveJsonList(
+        _subStatusKey, statuses.values.map((s) => s.toJson()).toList());
+    final counts = await loadSubSiteCounts()..remove(url);
+    await saveJsonList('sub_site_counts', [
+      for (final e in counts.entries) {'url': e.key, 'count': e.value}
+    ]);
+
+    // 歌单分组成员
+    final members = await loadGroupMembers();
+    final removedMembers = members.where((m) => m.subUrl == url).length;
+    if (removedMembers > 0) {
+      await _saveGroupMembers(
+          members.where((m) => m.subUrl != url).toList());
+    }
+
+    // 源检测结果（键 = 订阅链接|站点key|api）
+    var removedChecks = 0;
+    final rawChecks = prefs.getString('source_check_results');
+    if (rawChecks != null && rawChecks.isNotEmpty) {
+      try {
+        final j = jsonDecode(rawChecks) as Map<String, dynamic>;
+        removedChecks = j.keys.where((k) => k.startsWith(prefix)).length;
+        if (removedChecks > 0) {
+          j.removeWhere((k, _) => k.startsWith(prefix));
+          await prefs.setString('source_check_results', jsonEncode(j));
+        }
+      } catch (_) {}
+    }
+
+    // 插件源变量/Cookie/账号（source_configs，键 = 源 URL）
+    final configKeys = <String>{
+      url,
+      for (final s in sites) s.api,
+    }..remove('');
+    final removedConfigs = await SourceConfigs.removeKeys(configKeys);
+
+    // 插件注册表（来源为该订阅的行）+ 插件订阅记录
+    final plugins = await loadJsonList('plugin_registry');
+    final keptPlugins = plugins
+        .where((p) =>
+            '${p['sourceOrigin'] ?? ''}' != url &&
+            !'${p['id'] ?? ''}'.startsWith(prefix))
+        .toList();
+    final removedPlugins = plugins.length - keptPlugins.length;
+    if (removedPlugins > 0) {
+      await saveJsonList('plugin_registry', keptPlugins);
+    }
+    final pluginSubs = await loadJsonList('plugin_subscriptions');
+    final keptPluginSubs =
+        pluginSubs.where((p) => '${p['origin'] ?? ''}' != url).toList();
+    if (keptPluginSubs.length != pluginSubs.length) {
+      await saveJsonList('plugin_subscriptions', keptPluginSubs);
+    }
+
+    // 网盘授权（只清调用方确认被该订阅引用到的）
+    final clearedCloud = <String>[];
+    for (final kind in cloudKinds) {
+      await CloudDrives.logout(kind);
+      clearedCloud.add(kind.label);
+    }
+
+    return SubscriptionCleanupReport(
+      removedSitePrefs: removedPrefs,
+      removedScopeSites: removedScope,
+      removedGroupMembers: removedMembers,
+      removedCheckResults: removedChecks,
+      removedSourceConfigs: removedConfigs,
+      removedPlugins: removedPlugins,
+      clearedCloudKinds: clearedCloud,
+    );
+  }
 }
+
+/// 搜索范围固定分组：名字 + 是否自定义 + 勾选的源键集合。
+class SearchScopePreset {
+  final String name;
+  final bool custom;
+  final Set<String> sites;
+  const SearchScopePreset(
+      {required this.name, required this.custom, required this.sites});
+
+  SearchScopePreset copyWith({bool? custom, Set<String>? sites}) =>
+      SearchScopePreset(
+          name: name,
+          custom: custom ?? this.custom,
+          sites: sites ?? this.sites);
+
+  Map<String, dynamic> toJson() =>
+      {'name': name, 'custom': custom, 'sites': sites.toList()};
+
+  factory SearchScopePreset.fromJson(Map<String, dynamic> j) =>
+      SearchScopePreset(
+        name: '${j['name'] ?? ''}'.trim(),
+        custom: j['custom'] == true,
+        sites: {
+          for (final e in (j['sites'] as List?) ?? []) '$e',
+        }..remove(''),
+      );
+}
+
+/// 订阅最近一次更新结果（概览页展示失败原因用）。
+class SubUpdateStatus {
+  final String url;
+  final bool ok;
+  final String error; // ok 时为空；无源时写明原因
+  final int atMs;
+  final int siteCount; // -1 = 未知（拉取失败）
+  const SubUpdateStatus({
+    required this.url,
+    required this.ok,
+    this.error = '',
+    this.atMs = 0,
+    this.siteCount = -1,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        'ok': ok,
+        'error': error,
+        'atMs': atMs,
+        'siteCount': siteCount,
+      };
+
+  factory SubUpdateStatus.fromJson(Map<String, dynamic> j) =>
+      SubUpdateStatus(
+        url: '${j['url'] ?? ''}',
+        ok: j['ok'] == true,
+        error: '${j['error'] ?? ''}',
+        atMs: (j['atMs'] as num?)?.toInt() ?? 0,
+        siteCount: (j['siteCount'] as num?)?.toInt() ?? -1,
+      );
+}
+
+/// 歌单式分组成员引用：指向某订阅内的一个源。
+/// 源本体仍在原订阅里，成员只是分组里的一条引用。
+class GroupMember {
+  final String group;
+  final String subUrl;
+  final String siteKey;
+  final String api;
+  final String name; // 加入时的源名（展示兜底，源改名后以订阅内为准）
+  const GroupMember({
+    required this.group,
+    required this.subUrl,
+    required this.siteKey,
+    required this.api,
+    this.name = '',
+  });
+
+  bool sameAs(GroupMember other) =>
+      group == other.group &&
+      subUrl == other.subUrl &&
+      siteKey == other.siteKey &&
+      api == other.api;
+
+  GroupMember copyWith({String? group}) => GroupMember(
+        group: group ?? this.group,
+        subUrl: subUrl,
+        siteKey: siteKey,
+        api: api,
+        name: name,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'group': group,
+        'subUrl': subUrl,
+        'siteKey': siteKey,
+        'api': api,
+        'name': name,
+      };
+
+  factory GroupMember.fromJson(Map<String, dynamic> j) => GroupMember(
+        group: '${j['group'] ?? ''}',
+        subUrl: '${j['subUrl'] ?? ''}',
+        siteKey: '${j['siteKey'] ?? ''}',
+        api: '${j['api'] ?? ''}',
+        name: '${j['name'] ?? ''}',
+      );
+}
+
+/// 删订阅级联清理的实际清理计数（给 UI/报告说清清了什么）。
+class SubscriptionCleanupReport {
+  final int removedSitePrefs;
+  final int removedScopeSites;
+  final int removedGroupMembers;
+  final int removedCheckResults;
+  final int removedSourceConfigs;
+  final int removedPlugins;
+  final List<String> clearedCloudKinds;
+  const SubscriptionCleanupReport({
+    this.removedSitePrefs = 0,
+    this.removedScopeSites = 0,
+    this.removedGroupMembers = 0,
+    this.removedCheckResults = 0,
+    this.removedSourceConfigs = 0,
+    this.removedPlugins = 0,
+    this.clearedCloudKinds = const [],
+  });
+
+  String get summary {
+    final parts = <String>[
+      if (removedSitePrefs > 0) '站点偏好 $removedSitePrefs 条',
+      if (removedScopeSites > 0) '搜索勾选 $removedScopeSites 个',
+      if (removedGroupMembers > 0) '分组成员 $removedGroupMembers 条',
+      if (removedCheckResults > 0) '检测结果 $removedCheckResults 条',
+      if (removedSourceConfigs > 0) '源变量/Cookie $removedSourceConfigs 份',
+      if (removedPlugins > 0) '插件登记 $removedPlugins 条',
+      if (clearedCloudKinds.isNotEmpty)
+        '网盘授权 ${clearedCloudKinds.join('、')}',
+    ];
+    return parts.isEmpty ? '无附属数据' : parts.join(' · ');
+  }
+}
+
 
 /// 一部剧的跳过记忆（同剧各集共用；位置为秒）。
 class SkipProfile {

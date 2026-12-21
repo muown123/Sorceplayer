@@ -824,13 +824,29 @@ function __vItems(result) {
     };
   }).filter(function(i) { return i.id && i.title; });
 }
+// 章节日期：源给了才带（date/updateTime/updatedAt/publishTime），
+// 没给留空串，宿主不编日期。值可能是字符串或时间戳数字。
+function __vChapterDate(v) {
+  if (!v || typeof v !== 'object') return '';
+  var d = v.date != null ? v.date
+        : v.updateTime != null ? v.updateTime
+        : v.updatedAt != null ? v.updatedAt
+        : v.publishTime != null ? v.publishTime
+        : v.time != null ? v.time : '';
+  return __vStr(d);
+}
+function __vChapterName(v) {
+  if (v && typeof v === 'object') return __vStr(v.name || v.title);
+  return __vStr(v);
+}
 function __vChapters(chapters) {
   var out = [];
   if (!chapters) return out;
   if (Array.isArray(chapters)) {
     chapters.forEach(function(c) {
       if (c && typeof c === 'object') {
-        out.push({id: __vStr(c.id), name: __vStr(c.name || c.title)});
+        out.push({id: __vStr(c.id), name: __vChapterName(c),
+                  date: __vChapterDate(c)});
       }
     });
     return out;
@@ -840,10 +856,13 @@ function __vChapters(chapters) {
     : Object.entries(chapters);
   // 扁平形状 {章节id: 章节名}（无分组）直接展开
   if (groups.length && groups.every(function(e) {
-        return typeof e[1] === 'string' || typeof e[1] === 'number';
+        return typeof e[1] === 'string' || typeof e[1] === 'number' ||
+               (e[1] && typeof e[1] === 'object' &&
+                (e[1].name != null || e[1].title != null));
       })) {
     return groups.map(function(e) {
-      return {id: __vStr(e[0]), name: __vStr(e[1])};
+      return {id: __vStr(e[0]), name: __vChapterName(e[1]),
+              date: __vChapterDate(e[1])};
     });
   }
   var multi = groups.length > 1;
@@ -853,8 +872,40 @@ function __vChapters(chapters) {
                : (eps && typeof eps === 'object' ? Object.entries(eps) : []);
     list.forEach(function(ep) {
       out.push({id: __vStr(ep[0]),
-        name: (multi ? groupName + ' · ' : '') + __vStr(ep[1])});
+        name: (multi ? groupName + ' · ' : '') + __vChapterName(ep[1]),
+        date: __vChapterDate(ep[1])});
     });
+  });
+  return out;
+}
+// 详情标签：Venera ComicDetails.tags 常见形状是
+// Map/对象 {分组名: [标签...]}（如 作者/标签/状态），
+// 个别源给字符串数组。统一拍平成 {group, name} 列表，
+// 宿主按分组挑作者/画师/状态，其余作题材标签展示。
+function __vDetailTags(d) {
+  var out = [];
+  var tags = d && d.tags;
+  if (!tags) return out;
+  function push(group, v) {
+    if (Array.isArray(v)) { v.forEach(function(x) { push(group, x); }); return; }
+    var s = __vStr(v && typeof v === 'object' ? (v.name || v.title) : v).trim();
+    if (s) out.push({group: __vStr(group), name: s});
+  }
+  if (Array.isArray(tags)) {
+    tags.forEach(function(t) { push('', t); });
+  } else {
+    var entries = tags instanceof Map
+      ? Array.from(tags.entries()) : Object.entries(tags);
+    entries.forEach(function(e) { push(e[0], e[1]); });
+  }
+  return out;
+}
+function __vTagValues(tags, groups) {
+  var out = [];
+  tags.forEach(function(t) {
+    if (groups.indexOf(t.group) >= 0 && out.indexOf(t.name) < 0) {
+      out.push(t.name);
+    }
   });
   return out;
 }
@@ -901,11 +952,29 @@ async function __call(method, args) {
       throw new Error('该源不支持详情');
     }
     var d = await src.comic.loadInfo(__vStr(args.id));
+    var detailTags = __vDetailTags(d);
+    // 作者/画师：优先源的显式字段，其次 tags 分组（作者/画师/
+    // Author/Artist 等），再退 subTitle（旧行为）。没有就留空，
+    // 不拿标签/简介冒充作者。
+    var authors = __vTagValues(detailTags,
+      ['作者', '原作', 'Author', 'author', 'Authors']);
+    var artists = __vTagValues(detailTags,
+      ['画师', '绘者', '作画', 'Artist', 'artist', 'Artists', 'Illustrator']);
+    var statusVals = __vTagValues(detailTags,
+      ['状态', '连载状态', 'Status', 'status']);
+    var updateRaw = d.updateTime != null ? d.updateTime
+      : d.updatedAt != null ? d.updatedAt
+      : d.lastUpdate != null ? d.lastUpdate
+      : d.update != null ? d.update : '';
     return {
       title: __vStr(d.title),
       cover: __vStr(d.cover),
       desc: __vStr(d.description),
-      author: __vStr(d.subTitle),
+      author: __vStr(d.author) || authors.join(' / ') || __vStr(d.subTitle),
+      artist: __vStr(d.artist) || artists.join(' / '),
+      status: __vStr(d.status) || statusVals.join(' / '),
+      updateTime: __vStr(updateRaw),
+      tags: detailTags,
       chapters: __vChapters(d.chapters)
     };
   }

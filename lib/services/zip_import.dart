@@ -6,12 +6,13 @@ import 'package:archive/archive_io.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// zip 源包解压与识别：听书插件（ShunSources，manifest.json+scripts）、
-/// 猫源（CatVod dist，index.js+index.config.js）、普通源文件打包。
+/// 猫源（CatVod dist，index.js+index.config.js）、OPML 订阅包、
+/// 普通源文件打包。
 class ZipImport {
   /// 解压目录（App 文档 imported/<包名>/，同名覆盖）。
   final String dir;
 
-  /// ctts / cat / sqlite / generic
+  /// ctts / cat / sqlite / vod / opml / generic
   final String format;
 
   /// 包内 .db/.sqlite/.sqlite3 解压后的绝对路径（sqlite 格式时非空）。
@@ -19,7 +20,8 @@ class ZipImport {
   final String name;
   final String version;
 
-  /// vod 包入口 json 相对路径（format=vod 时非空）。
+  /// 入口文件相对路径（format=vod 的入口 json /
+  /// format=opml 的 OPML 文件，非空时有效）。
   final String entry;
 
   /// 包内文件相对路径列表。
@@ -40,6 +42,7 @@ class ZipImport {
         'cat' => '猫源',
         'sqlite' => 'SQLite 本地源库',
         'vod' => 'TVBox 源包',
+        'opml' => 'OPML 订阅',
         _ => 'zip 源包',
       };
 
@@ -173,6 +176,38 @@ class ZipImport {
           files: files,
         );
       }
+    }
+
+    // OPML 订阅包：包内 .opml/.xml 含 <opml> 与 outline xmlUrl。
+    // 现有通用 zip 导入只按 py/js/json/m3u/txt/xml/sjs 挑内层
+    // 文件，.opml 挑不到——给它一份同内容 .xml 副本并排到
+    // 文件列表最前，通用导入挑中后按内容识别为 OPML 分流
+    // （播客进音乐>播客、文章进 RSS）。
+    for (final rel in files.where((e) =>
+        e.toLowerCase().endsWith('.opml') ||
+        e.toLowerCase().endsWith('.xml'))) {
+      try {
+        final content = await readRel(rel);
+        final lower = content.toLowerCase();
+        if (!lower.contains('<opml') || !lower.contains('xmlurl')) {
+          continue;
+        }
+        var entryRel = rel;
+        if (rel.toLowerCase().endsWith('.opml')) {
+          entryRel = '${rel.substring(0, rel.length - 5)}.xml';
+          await File('${dir.path}/$entryRel')
+              .writeAsString(content, flush: true);
+        }
+        files.remove(entryRel);
+        files.insert(0, entryRel);
+        return ZipImport(
+            dir: dir.path,
+            format: 'opml',
+            name: base,
+            version: '',
+            files: files,
+            entry: entryRel);
+      } catch (_) {}
     }
 
     // TVBox 源包：包内 json 含 sites[]（如 vod.json + 同目录
