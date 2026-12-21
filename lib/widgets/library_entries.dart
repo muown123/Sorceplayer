@@ -12,6 +12,7 @@ import '../screens/site_page.dart';
 import '../services/cloud_drives.dart';
 import '../services/store.dart';
 import 'cloud_icons.dart';
+import 'option_sheet.dart';
 
 /// 资源库统一卡片网格（2026-12-20 23:58 Fujii 定版）：
 /// 默认顺序 = 上方 4 卡（本地文件/相册视频/网络链接/媒体库），
@@ -356,35 +357,25 @@ class _LibraryCardState extends State<_LibraryCard> {
   Future<void> showMenu() async {
     final action = await showModalBottomSheet<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 4),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(_name.isEmpty ? widget.title : _name,
-                  style: const TextStyle(
-                      fontSize: 17, fontWeight: FontWeight.w700)),
-            ),
-          ),
-          ListTile(
-              leading: const Icon(Icons.edit_outlined),
-              title: const Text('编辑名称'),
-              onTap: () => Navigator.pop(ctx, 'rename')),
-          ListTile(
-              leading: const Icon(Icons.account_circle_outlined),
-              title: const Text('修改图标'),
-              subtitle: const Text('从相册选择图片'),
-              onTap: () => Navigator.pop(ctx, 'icon')),
-          if (_name.isNotEmpty || _iconB64.isNotEmpty)
-            ListTile(
-                leading: const Icon(Icons.restart_alt),
-                title: const Text('恢复默认'),
-                subtitle: const Text('名称与图标都恢复'),
-                onTap: () => Navigator.pop(ctx, 'reset')),
-          const SizedBox(height: 8),
-        ]),
-      ),
+      builder: (ctx) => OptionSheetBody(
+          title: _name.isEmpty ? widget.title : _name,
+          children: [
+            OptionTile(
+                icon: Icons.edit_outlined,
+                title: '编辑名称',
+                onTap: () => Navigator.pop(ctx, 'rename')),
+            OptionTile(
+                icon: Icons.account_circle_outlined,
+                title: '修改图标',
+                subtitle: '从相册选择图片',
+                onTap: () => Navigator.pop(ctx, 'icon')),
+            if (_name.isNotEmpty || _iconB64.isNotEmpty)
+              OptionTile(
+                  icon: Icons.restart_alt,
+                  title: '恢复默认',
+                  subtitle: '名称与图标都恢复',
+                  onTap: () => Navigator.pop(ctx, 'reset')),
+          ]),
     );
     if (action == null || !mounted) return;
     if (action == 'rename') {
