@@ -141,8 +141,8 @@ class SourceDetect {
       final lower = t.toLowerCase();
       final podcast = lower.contains('itunes:') ||
           lower.contains('podcast') ||
-          RegExp(r'<enclosure[^>]+type\s*=\s*["\']audio/', caseSensitive: false).hasMatch(t) ||
-          RegExp(r'<link[^>]+rel\s*=\s*["\']enclosure["\'][^>]+type\s*=\s*["\']audio/', caseSensitive: false).hasMatch(t);
+          RegExp(r"""<enclosure[^>]+type\s*=\s*["']audio/""", caseSensitive: false).hasMatch(t) ||
+          RegExp(r"""<link[^>]+rel\s*=\s*["']enclosure["'][^>]+type\s*=\s*["']audio/""", caseSensitive: false).hasMatch(t);
       return podcast
           ? const DetectedSource('podcast', 'audiobook')
           : const DetectedSource('rss', 'video');
