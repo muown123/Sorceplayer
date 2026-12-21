@@ -31,6 +31,7 @@ import 'html_page.dart';
 import 'library_pages.dart';
 import 'live_page.dart';
 import 'media_pages.dart';
+import 'my_page.dart';
 import 'offline_page.dart';
 import 'plugin_page.dart';
 import 'player_page.dart';
@@ -42,6 +43,10 @@ import 'site_page.dart';
 /// 首页（左上选源+轮播+分类+分区编排，融合 Rex 首页）/ 点播源 /
 /// 资源库（Emby/Jellyfin 独立分类，不进点播源）/ 搜索 / 更多。
 /// 原「现在观看」「发现」已并入首页（继续观看是首页分区之一）。
+/// 路由观察：从详情/播放等页面返回外壳时恢复底栏显示。
+/// main.dart 把它挂到 MaterialApp.navigatorObservers。
+final shellRouteObserver = RouteObserver<PageRoute<dynamic>>();
+
 class ShellPage extends StatefulWidget {
   const ShellPage({super.key});
 
@@ -49,7 +54,8 @@ class ShellPage extends StatefulWidget {
   State<ShellPage> createState() => _ShellPageState();
 }
 
-class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
+class _ShellPageState extends State<ShellPage>
+    with WidgetsBindingObserver, RouteAware {
   // 当前栏 id（自定义底栏可隐藏/排序，页面本体仍按固定顺序放 IndexedStack，
   // 保住各页状态不因改底栏重建）。
   // 初始先按已加载的配置（热重启/二次进入时 notifier 已有值），
@@ -82,7 +88,40 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    if (route is PageRoute<dynamic>) {
+      shellRouteObserver.subscribe(this, route);
+    }
+  }
+
+  /// 底栏恢复显示并取消待收计时（返回页面/切栏/回前台共用）。
+  void _showBar() {
+    _collapseTimer?.cancel();
+    _collapseTimer = null;
+    if (mounted && _barCollapsed) {
+      setState(() => _barCollapsed = false);
+    }
+  }
+
+  @override
+  void didPushNext() {
+    // 进了别的页面：取消待收计时，别在详情页里把底栏收掉，
+    // 否则返回时没上滑底栏却已收起。
+    _collapseTimer?.cancel();
+    _collapseTimer = null;
+  }
+
+  @override
+  void didPopNext() {
+    // 从别的页面返回：底栏默认不收起，保持显示。
+    _showBar();
+  }
+
+  @override
   void dispose() {
+    shellRouteObserver.unsubscribe(this);
     _collapseTimer?.cancel();
     BottomBarSettings.notifier.removeListener(_onBarConfigChanged);
     WidgetsBinding.instance.removeObserver(this);
@@ -93,6 +132,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       PluginRegistry.maybeAutoCheck();
+      _showBar(); // 回前台底栏默认显示
     }
   }
   // 各栏重置计数：底栏点哪个就把哪栏的 key 换掉重建，
@@ -120,6 +160,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
     'sources': (Icons.grid_view_rounded, '点播源'),
     'library': (Icons.dns_rounded, '资源库'),
     'search': (Icons.search, '搜索'),
+    'mine': (Icons.account_circle, '我的'),
     'more': (Icons.more_horiz, '更多'),
   };
 
@@ -154,13 +195,21 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
           if (n.metrics.axis == Axis.vertical &&
               n is ScrollUpdateNotification) {
             final d = n.scrollDelta ?? 0;
-            if (d > 6 && n.metrics.pixels > 80 && !_barCollapsed) {
+            // 只有手指真上滑（dragDetails 非空）才收起；
+            // 程序滚动/位置恢复/列表重建的位移不算上滑，不收。
+            if (n.dragDetails != null &&
+                d > 6 &&
+                n.metrics.pixels > 80 &&
+                !_barCollapsed) {
               // 上滑延迟 0.3 秒再收：短滑/误触后下滑可取消，
               // 持续上滑不重置计时，到点照常收起。
               _collapseTimer ??= Timer(
                   const Duration(milliseconds: 300), () {
                 _collapseTimer = null;
-                if (mounted && !_barCollapsed) {
+                // 已进别的页面（路由非当前）就不收，返回时保持显示。
+                if (mounted &&
+                    !_barCollapsed &&
+                    (ModalRoute.of(context)?.isCurrent ?? true)) {
                   setState(() => _barCollapsed = true);
                 }
               });
@@ -190,6 +239,7 @@ class _ShellPageState extends State<ShellPage> with WidgetsBindingObserver {
               active: _index == 2,
               embedded: true),
           SearchPage(key: ValueKey('search-${_tabTicks['search'] ?? 0}')),
+          MyPage(key: ValueKey('mine-${_tabTicks['mine'] ?? 0}')),
           _MorePage(
             key: ValueKey('more-${_tabTicks['more'] ?? 0}'),
             // i 是固定顺序下标（1 点播源 / 2 资源库）；该栏被用户隐藏时
@@ -603,8 +653,8 @@ class _HomePageState extends State<_HomePage> {
       if (n < 2) return;
       final next = ((_carousel.page ?? 0).round() + 1) % n;
       _carousel.animateToPage(next,
-          duration: const Duration(milliseconds: 450),
-          curve: Curves.easeOutCubic);
+          duration: const Duration(milliseconds: 700),
+          curve: Curves.easeInOutCubic);
     });
     _load();
   }
@@ -1647,9 +1697,10 @@ class _HomePageState extends State<_HomePage> {
         onLongPress: onLongPress,
         child: Padding(
         // 标题与下方网格紧贴（2026-12-21 截图红标大空）：
-        // 上 20→12、下 10→2，且「更多」按钮压到 32 高，
+        // 上 20→12、下 8（10:35 截图：2 太贴，已加大；共享标题行，
+        // 继续观看/收藏/最新视频等同类分区一起生效），「更多」按钮 32 高，
         // 否则按钮默认 48 高把标题行撑高、上下各多出一截空。
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 2),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
         child: Row(
           children: [
             Expanded(
@@ -1979,7 +2030,7 @@ class _HomePageState extends State<_HomePage> {
               child: Row(
                 children: [
                   for (var i = 0; i < entries.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 8),
+                    if (i > 0) const SizedBox(width: 14),
                     Expanded(
                       child: _mediaEntryCard(
                           entries[i].$1, entries[i].$2, entries[i].$3),
@@ -2007,7 +2058,7 @@ class _HomePageState extends State<_HomePage> {
                     const SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: 4,
                   mainAxisSpacing: 8,
-                  crossAxisSpacing: 8,
+                  crossAxisSpacing: 14,
                   childAspectRatio: 0.85,
                 ),
                 itemCount: entries.length,
@@ -2301,32 +2352,56 @@ class _HomePageState extends State<_HomePage> {
             controller: _carousel,
             itemCount: items.length,
             itemBuilder: (ctx, i) {
-              final delta = (i - _carouselPage).clamp(-1.0, 1.0);
-              final scale = 1 - delta.abs() * 0.16;
+              final raw = (i - _carouselPage).clamp(-1.0, 1.0);
+              // 缓动后的偏移：靠近中心变化慢、柔和，立体感更强
+              final delta = raw.sign * Curves.easeOutCubic.transform(raw.abs());
+              final ad = delta.abs();
+              final scale = 1 - ad * 0.24;
               final item = items[i];
               return GestureDetector(
                 onTap: item.onTap,
                 child: Transform(
                   alignment: Alignment.center,
                   transform: Matrix4.identity()
-                    ..setEntry(3, 2, 0.0012)
-                    ..rotateY(-delta * 0.45)
+                    ..setEntry(3, 2, 0.0019)
+                    ..translateByDouble(0, ad * 14, -ad * 60, 1)
+                    ..rotateY(-delta * 0.65)
                     ..scaleByDouble(scale, scale, 1, 1),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                         horizontal: 6, vertical: 10),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(22),
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          _itemPoster(item, badge: item.fav),
-                          if (delta.abs() > 0.05)
-                            ColoredBox(
-                              color: Colors.black
-                                  .withValues(alpha: delta.abs() * 0.35),
-                            ),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(22),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black
+                                .withValues(alpha: 0.32 - ad * 0.14),
+                            blurRadius: 28 - ad * 10,
+                            offset: Offset(-delta * 10, 14 - ad * 4),
+                          ),
                         ],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(22),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            // 视差：海报随偏移反向微移，景深感
+                            Transform.translate(
+                              offset: Offset(delta * 18, 0),
+                              child: Transform.scale(
+                                scale: 1.08,
+                                child: _itemPoster(item, badge: item.fav),
+                              ),
+                            ),
+                            if (ad > 0.03)
+                              ColoredBox(
+                                color: Colors.black
+                                    .withValues(alpha: ad * 0.42),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -2337,12 +2412,12 @@ class _HomePageState extends State<_HomePage> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: Text(items[current].title,
+          child: AnimatedSwitcher(duration: const Duration(milliseconds: 350), child: Text(items[current].title, key: ValueKey(current),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
               style:
-                  const TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
+                  const TextStyle(fontSize: 19, fontWeight: FontWeight.w700))),
         ),
         const SizedBox(height: 10),
         Row(
