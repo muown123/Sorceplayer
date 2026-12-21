@@ -223,6 +223,19 @@ class SourceConfigs {
   static Future<SourceConfig> load(String configKey) async =>
       (await _all())[configKey] ?? const SourceConfig();
 
+  static Future<int> removeKeys(Set<String> keys) async {
+    final all = await _all();
+    final before = all.length;
+    all.removeWhere((k, _) => keys.contains(k));
+    final removed = before - all.length;
+    if (removed > 0) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          _key, jsonEncode(all.map((k, v) => MapEntry(k, v.toJson()))));
+    }
+    return removed;
+  }
+
   static Future<void> save(String configKey, SourceConfig cfg) async {
     final all = await _all();
     if (cfg.isEmpty) {

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Directory, File, Platform, Socket, SocketException;
 
+import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:serious_python/serious_python.dart';
@@ -37,9 +38,11 @@ class PySpider implements Spider {
   String? _ext;
 
   PySpider({required this.name, required this.apiUrl, String? ext})
-      : _ext = ext;
+      : _ext = ext {
+    _ensureLifecycleObserver();
+  }
 
-  /// 检测模式：首页/分类超时保持 30 秒（单站 20 秒封顶），
+  /// 检测模式：首页/分类超时保持 30 秒（单站检测 15 秒封顶），
   /// 日常打开 20 秒封顶。
   bool freshProbe = false;
 
@@ -53,17 +56,108 @@ class PySpider implements Spider {
 
   static Future<void> _tail = Future<void>.value();
 
-  static Future<T> _serialized<T>(Future<T> Function() task) {
+  /// 在途宿主调用数（排队+执行中）：后台释放内存前先看它，
+  /// 有调用在跑绝不卸载源，免得把正在解析/播放代理的源抽掉。
+  static int _activeCalls = 0;
+
+  static Future<T> _serialized<T>(Future<T> Function() task,
+      {bool countActive = true}) {
+    if (countActive) _activeCalls++;
     final completer = Completer<T>();
     _tail = _tail.then((_) async {
       try {
         completer.complete(await task());
       } catch (e, s) {
         completer.completeError(e, s);
+      } finally {
+        if (countActive) _activeCalls--;
       }
     });
     return completer.future;
   }
+
+  // ---------- 后台闲置释放（离开 App 约 10 秒且未播放） ----------
+
+  /// 播放页维护：正在播放（含 PiP 小窗）时为 true。
+  /// py 源可能正给播放器供 localProxy 解密流，播放中绝不释放。
+  static bool playbackActive = false;
+
+  static bool _appInBackground = false;
+  static Timer? _releaseTimer;
+  static _PyLifecycleObserver? _lifecycleObserver;
+
+  /// 生命周期监听自注册（首次建 PySpider 或 prewarm 时），
+  /// 不依赖任何页面记得挂监听；全程只注册一次。
+  static void _ensureLifecycleObserver() {
+    if (_lifecycleObserver != null) return;
+    final observer = _PyLifecycleObserver();
+    _lifecycleObserver = observer;
+    try {
+      WidgetsBinding.instance.addObserver(observer);
+    } catch (_) {
+      // 绑定尚未初始化（极早期构造）：下次构造/prewarm 再注册
+      _lifecycleObserver = null;
+    }
+  }
+
+  static void _onAppBackground() {
+    _appInBackground = true;
+    _scheduleRelease();
+  }
+
+  static void _onAppForeground() {
+    _appInBackground = false;
+    _releaseTimer?.cancel();
+    _releaseTimer = null;
+  }
+
+  static void _scheduleRelease() {
+    _releaseTimer?.cancel();
+    _releaseTimer = Timer(const Duration(seconds: 10), () {
+      // 异步释放，不阻塞 UI；失败静默，下次进后台再试。
+      releaseIdleMemory().then((_) {}, onError: (_) {});
+    });
+  }
+
+  /// 卸载当前 py 源释放内存：清 Dart 侧源码缓存，并往宿主
+  /// /load 一个空壳 Spider 顶掉当前源实例（宿主无 shutdown
+  /// 接口、main.py 不在本组可改范围，换空壳后旧源对象及其
+  /// 缓存失去引用可被 GC；Python 解释器与本地服务本身仍在，
+  /// 下次用 py 源重新 /load 真源即可，不用重启运行时）。
+  /// 正在播放或有调用在途时顺延 10 秒再看；已回前台直接放弃。
+  static Future<void> releaseIdleMemory() async {
+    if (!_appInBackground) return;
+    if (playbackActive || _activeCalls > 0) {
+      _scheduleRelease();
+      return;
+    }
+    if (_loadedKey == null && _codeCache.isEmpty) return;
+    await _serialized(() async {
+      // 排队期间回了前台或开始播放：放弃释放，不抽正在用的源。
+      if (!_appInBackground || playbackActive) return;
+      _codeCache.clear();
+      _loadedKey = null;
+      if (!_runtimeReady) return;
+      try {
+        await _rawHttp(
+          'POST',
+          '/load',
+          jsonEncode({'name': '', 'code': _stubCode, 'ext': '', 'key': ''}),
+          timeout: const Duration(seconds: 3),
+        );
+      } catch (_) {
+        // 宿主无响应（已被系统回收等）：Dart 侧已清缓存，
+        // 下次调用走 _ensureRuntime 重新拉起/重新 load。
+      }
+    }, countActive: false);
+  }
+
+  /// 空壳源：只满足宿主 load 的 init/getName 约定。
+  static const _stubCode = 'class Spider:\n'
+      '    def init(self, ext=""):\n'
+      '        pass\n'
+      '    def getName(self):\n'
+      '        return ""\n';
 
   // ---------- Python 运行时懒启动（单例） ----------
 
@@ -75,6 +169,7 @@ class PySpider implements Spider {
   /// 可选预热：在 main 里首帧后调用可让首次打开 py 源少等几秒。
   /// 失败静默（真正使用 py 源时还会再试并给出明确报错）。
   static void prewarm() {
+    _ensureLifecycleObserver();
     _ensureRuntime().then((_) {}, onError: (_) {});
   }
 
@@ -259,7 +354,7 @@ class PySpider implements Spider {
             .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
             .timeout(const Duration(seconds: 20));
       } on TimeoutException {
-        throw PySpiderException('下载 py 源「$name」超时，请检查网络/代理后重试。');
+        throw PySpiderException('下载 py 源「$name」超时：脚本源响应太慢，请检查网络/代理后重试。');
       } catch (e) {
         throw PySpiderException('下载 py 源「$name」失败：$e');
       }
@@ -309,7 +404,7 @@ class PySpider implements Spider {
     try {
       resp = await _rawHttp('POST', path, jsonEncode(body), timeout: timeout);
     } on TimeoutException {
-      throw PySpiderException('$what超时（${timeout.inSeconds} 秒），源站可能较慢或需要代理。');
+      throw PySpiderException('$what超时（${timeout.inSeconds} 秒）：脚本源响应太慢（源站慢/需要代理/源本身卡住），请稍后重试或换一个源。');
     } on SocketException {
       // 运行时进程没了（被系统回收/崩溃），下次调用重新拉起
       _runtimeReady = false;
@@ -495,5 +590,24 @@ class PySpider implements Spider {
       return headers;
     }
     return const {};
+  }
+}
+
+/// py 宿主生命周期监听：切后台（paused/hidden）起 10 秒
+/// 计时释放闲置源内存，回前台取消。inactive（控制中心/
+/// 来电/PiP 过渡）不算离开 App，不触发。
+class _PyLifecycleObserver with WidgetsBindingObserver {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+        PySpider._onAppBackground();
+      case AppLifecycleState.resumed:
+        PySpider._onAppForeground();
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.detached:
+        break;
+    }
   }
 }

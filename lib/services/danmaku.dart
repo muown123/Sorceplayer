@@ -482,24 +482,41 @@ return decoded is Map<String, dynamic>? decoded: null;
     var m = RegExp(r'第\s*([0-9]+|[一二三四五六七八九十]+)\s*季')
         .firstMatch(s);
     if (m != null) return _parseNum(m.group(1)!);
+    // S02E03：季号后紧跟 E，旧正则要求词边界认不出，
+    // 集名带季号时整季串到第一季弹幕，必须先认这种。
+    m = RegExp(r'(?:^|[^A-Za-z0-9])S([0-9]{1,2})E[0-9]{1,4}(?![0-9])',
+            caseSensitive: false)
+        .firstMatch(s);
+    if (m != null) return int.tryParse(m.group(1)!);
     m = RegExp(r'\b(?:Season|S)\s*([0-9]{1,2})\b', caseSensitive: false)
         .firstMatch(s);
     return m == null ? null : int.tryParse(m.group(1)!);
   }
 
-  static String _manualKey(String title) =>
-      'danmaku_manual_${_norm(title)}_s${_seasonOf(title) ?? 0}';
+  /// 本集所属季：集名季号优先（第2季第3集/S02E03），
+  /// 集名没有再看标题（源把每季列单独作品时标题带季号）。
+  /// 匹配/手动映射/搜索词/本地弹幕的键都以它为准，不串季。
+  static int? seasonOfTitleEpisode(String title, String episode) =>
+      _seasonOf(episode) ?? _seasonOf(title);
+
+  static String _manualKey(String title, [String episode = '']) =>
+      'danmaku_manual_${_norm(title)}'
+      '_s${seasonOfTitleEpisode(title, episode) ?? 0}';
 
   /// 记住手动选择，下次同名同季直接用，不再猜。
-  static Future<void> saveManual(String title, DanmakuCandidate c) async {
+  /// 季号以标题+集名为准：第2季手动选的不会套到第1季。
+  static Future<void> saveManual(String title, DanmakuCandidate c,
+      {String episode = ''}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_manualKey(title), '${c.apiId}|${c.animeId}');
+      await prefs.setString(
+          _manualKey(title, episode), '${c.apiId}|${c.animeId}');
     } catch (_) {}
   }
 
   static double _score(String rawTitle, String keyword, int? epNum,
-      Map<String, dynamic> a, String name) {
+      Map<String, dynamic> a, String name,
+      {int? wantSeason}) {
     var score = _similarity(keyword, name);
     final wantYear = _yearOf(rawTitle);
     final candYear = _yearOf(
@@ -507,12 +524,16 @@ return decoded is Map<String, dynamic>? decoded: null;
     if (wantYear != null && candYear != null) {
       score += wantYear == candYear ? 0.08 : -0.28;
     }
-    final wantSeason = _seasonOf(rawTitle);
+    final season = wantSeason ?? _seasonOf(rawTitle);
     final candSeason = _seasonOf(name);
-    if (wantSeason != null && candSeason != null) {
-      score += wantSeason == candSeason ? 0.08 : -0.32;
-    } else if (wantSeason != null && wantSeason > 1 && candSeason == null) {
-      score -= 0.10;
+    if (season != null && candSeason != null) {
+      // 明确不同季：扣到自动匹配门槛之下，宁可手动选不串季
+      // （旧 -0.32 时同名满分仍能过 0.72 自动套错季）。
+      score += season == candSeason ? 0.08 : -0.55;
+    } else if (season != null && season > 1 && candSeason == null) {
+      // 要第2季+、候选没季号：弹弹play 口径多半是第一季，
+      // 重扣防自动套上；真只有合集条目时走手动选择。
+      score -= 0.30;
     }
     final count = a['episodeCount'] is num
         ? (a['episodeCount'] as num).toInt()
@@ -616,26 +637,36 @@ return decoded is Map<String, dynamic>? decoded: null;
       DanmakuApiStatus(api.id, api.name, status);
 
   /// 每部片单独配置的弹幕搜索词（播放页弹幕面板里改，记住）。
-  static String _keywordKey(String title) =>
-      'danmaku_keyword_${_norm(title)}_s${_seasonOf(title) ?? 0}';
+  static String _keywordKey(String title, [String episode = '']) =>
+      'danmaku_keyword_${_norm(title)}'
+      '_s${seasonOfTitleEpisode(title, episode) ?? 0}';
 
-  static Future<String> loadKeyword(String title) async {
+  static Future<String> loadKeyword(String title,
+      {String episode = ''}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      return prefs.getString(_keywordKey(title)) ?? '';
+      final hit = prefs.getString(_keywordKey(title, episode));
+      if (hit != null && hit.isNotEmpty) return hit;
+      // 旧版键只带标题季号：集名带季号时回退读一次旧词，
+      // 不让已配好的搜索词凭空消失（新保存写新键）。
+      if (episode.isNotEmpty) {
+        return prefs.getString(_keywordKey(title)) ?? '';
+      }
+      return '';
     } catch (_) {
       return '';
     }
   }
 
-  static Future<void> saveKeyword(String title, String keyword) async {
+  static Future<void> saveKeyword(String title, String keyword,
+      {String episode = ''}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final kw = keyword.trim();
       if (kw.isEmpty || kw == cleanTitle(title)) {
-        await prefs.remove(_keywordKey(title));
+        await prefs.remove(_keywordKey(title, episode));
       } else {
-        await prefs.setString(_keywordKey(title), kw);
+        await prefs.setString(_keywordKey(title, episode), kw);
       }
     } catch (_) {}
   }
@@ -664,7 +695,7 @@ return decoded is Map<String, dynamic>? decoded: null;
         api, candidate.animeId,
         episodeNumber(episode) ?? episodeNumber(title), durationSec);
     if (r.items.isNotEmpty) {
-      await saveManual(title, candidate);
+      await saveManual(title, candidate, episode: episode);
       await recordSearch(title, episode, candidate.title);
     }
     return (
@@ -690,10 +721,19 @@ return decoded is Map<String, dynamic>? decoded: null;
     required String keyword,
     required int? epNum,
     required double durationSec,
+    int? season,
   }) async {
     try {
-      // 搜番：原关键词不行再试去年份的变体
+      // 搜番变体：带季号的先搜（第2季只搜片名，接口常只回
+      // 第一季条目，靠扣分防串不如直接把对季搜出来），
+      // 再试原关键词、去年份变体。
+      final seasonKw = season != null &&
+              season > 1 &&
+              _seasonOf(keyword) == null
+          ? '$keyword 第$season季'
+          : '';
       final variants = <String>{
+        if (seasonKw.isNotEmpty) seasonKw,
         keyword,
         keyword.replaceAll(RegExp(r'(19|20)[0-9]{2}'), '').trim(),
       }.where((v) => v.isNotEmpty).toList();
@@ -717,7 +757,7 @@ return decoded is Map<String, dynamic>? decoded: null;
           list.add(DanmakuCandidate(
             animeId: id as Object,
             title: name,
-            score: _score(title, keyword, epNum, map, name),
+            score: _score(title, keyword, epNum, map, name, wantSeason: season),
             year: _yearOf('${map['startDate'] ?? map['year'] ?? name}'),
             episodeCount: map['episodeCount'] is num
                 ? (map['episodeCount'] as num).toInt()
@@ -805,7 +845,9 @@ return decoded is Map<String, dynamic>? decoded: null;
       final settings = await DanmakuSettings.load();
       // 面板里配置的搜索词优先；没配再用记住的/自动清洗标题
       var keyword = keywordOverride.trim();
-      if (keyword.isEmpty) keyword = await loadKeyword(title);
+      if (keyword.isEmpty) {
+        keyword = await loadKeyword(title, episode: episode);
+      }
       final customKeyword = keyword.isNotEmpty;
       if (keyword.isEmpty) keyword = cleanTitle(title);
       if (keyword.isEmpty) return _emptyResult;
@@ -817,14 +859,19 @@ return decoded is Map<String, dynamic>? decoded: null;
       }
       // 集数：集名优先，集名没有再从标题里认（文件名式标题）
       final epNum = episodeNumber(episode) ?? episodeNumber(title);
+      // 季号：集名优先、标题兜底，匹配全程带季不串季
+      final season = seasonOfTitleEpisode(title, episode);
       final apis = settings.activeApis;
 
       // 手动映射优先（存的是 apiId|animeId；旧版只有 animeId
       // 时逐条 API 试，拉到为止）
       try {
         final prefs = await SharedPreferences.getInstance();
-        final saved =
-            customKeyword ? null : prefs.getString(_manualKey(title));
+        final saved = customKeyword
+            ? null
+            : prefs.getString(_manualKey(title, episode)) ??
+                // 旧版键只带标题季号，回退读一次
+                prefs.getString(_manualKey(title));
         if (saved != null && saved.isNotEmpty) {
           final sep = saved.indexOf('|');
           final savedApiId = sep > 0 ? saved.substring(0, sep) : '';
@@ -862,7 +909,7 @@ return decoded is Map<String, dynamic>? decoded: null;
         for (final api in apis) {
           final r = await _fetchFromApi(api,
               title: title, keyword: keyword,
-              epNum: epNum, durationSec: durationSec);
+              epNum: epNum, durationSec: durationSec, season: season);
           statuses.addAll(r.apiStatuses);
           if (r.items.isNotEmpty) {
             await recordSearch(title, episode, r.matchedTitle);
@@ -897,7 +944,7 @@ return decoded is Map<String, dynamic>? decoded: null;
         for (final api in apis)
           _fetchFromApi(api,
               title: title, keyword: keyword,
-              epNum: epNum, durationSec: durationSec),
+              epNum: epNum, durationSec: durationSec, season: season),
       ]);
       final hits = results.where((r) => r.items.isNotEmpty).toList()
         ..sort((a, b) => b.confidence.compareTo(a.confidence));
@@ -1126,8 +1173,20 @@ class DanmakuLocal {
     return d;
   }
 
-  static String _key(String title) =>
-      DanmakuService.cleanTitle(title).replaceAll(RegExp(r'[^\w\u4e00-\u9fff]+'), '_');
+  /// 本地弹幕键带季号：cleanTitle 会把季号洗掉，旧键各季
+  /// 共用一个文件、第2季套第1季导入弹幕。季号取标题+集名。
+  static String _key(String title, [String episode = '']) {
+    final base = DanmakuService.cleanTitle(title)
+        .replaceAll(RegExp(r'[^\w\u4e00-\u9fff]+'), '_');
+    final season =
+        DanmakuService.seasonOfTitleEpisode(title, episode);
+    return season == null ? base : '${base}_s$season';
+  }
+
+  /// 旧版无季号键（兼容已导入文件读取）。
+  static String _legacyKey(String title) =>
+      DanmakuService.cleanTitle(title)
+          .replaceAll(RegExp(r'[^\w\u4e00-\u9fff]+'), '_');
 
   /// 解析弹幕文件内容（B站 xml / 弹弹play json / ass），失败返回空。
   static List<DanmakuItem> parse(String content, String fileName) {
@@ -1238,11 +1297,12 @@ class DanmakuLocal {
 
   /// 导入弹幕文件并绑定标题，返回条数（0=解析失败）。
   static Future<int> importForTitle(
-      String title, String fileName, String content) async {
+      String title, String fileName, String content,
+      {String episode = ''}) async {
     final items = parse(content, fileName);
     if (items.isEmpty) return 0;
     final d = await _dir();
-    final f = File('${d.path}/${_key(title)}.json');
+    final f = File('${d.path}/${_key(title, episode)}.json');
     await f.writeAsString(jsonEncode({
       'title': title,
       'fileName': fileName,
@@ -1277,20 +1337,33 @@ class DanmakuLocal {
     }
   }
 
-  static Future<void> deleteImported(String title) async {
+  static Future<void> deleteImported(String title,
+      {String episode = ''}) async {
     try {
       final d = await _dir();
-      final f = File('${d.path}/${_key(title)}.json');
-      if (await f.exists()) await f.delete();
+      // 带季键与旧无季键都删，免得删了又被旧文件读回来
+      for (final key in {_key(title, episode), _legacyKey(title)}) {
+        final f = File('${d.path}/$key.json');
+        if (await f.exists()) await f.delete();
+      }
     } catch (_) {}
   }
 
   /// 按标题取已导入弹幕，没有返回空。
-  static Future<List<DanmakuItem>> forTitle(String title) async {
+  static Future<List<DanmakuItem>> forTitle(String title,
+      {String episode = ''}) async {
     try {
       final d = await _dir();
-      final f = File('${d.path}/${_key(title)}.json');
-      if (!await f.exists()) return const [];
+      var f = File('${d.path}/${_key(title, episode)}.json');
+      if (!await f.exists()) {
+        // 旧版无季文件只给无季/第一季兜底：第2季+读旧文件
+        // 就是串季，宁可没有本地弹幕走在线匹配。
+        final season =
+            DanmakuService.seasonOfTitleEpisode(title, episode);
+        if (season != null && season > 1) return const [];
+        f = File('${d.path}/${_legacyKey(title)}.json');
+        if (!await f.exists()) return const [];
+      }
       final j = jsonDecode(await f.readAsString()) as Map;
       return [
         for (final e in (j['items'] as List? ?? const []))

@@ -232,25 +232,52 @@ class EmbyServerIcon extends StatelessWidget {
 
   bool get _isImage =>
       server.icon.startsWith('http://') || server.icon.startsWith('https://');
+  bool get _isData => server.icon.startsWith('data:image');
 
-  Widget _default() => Container(
+  // Emby 绿色菱形播放标（参考图左上绿标）
+  Widget _default() => SizedBox(
         width: size,
         height: size,
-        alignment: Alignment.center,
-        decoration: const BoxDecoration(
-          shape: BoxShape.circle,
-          color: Color(0xE61FA855), // 默认 Emby 绿
-        ),
-        child: Icon(Icons.play_arrow, color: Colors.white, size: size * 0.57),
+        child: Stack(alignment: Alignment.center, children: [
+          Transform.rotate(
+            angle: 0.7853981633974483,
+            child: Container(
+              width: size * 0.72,
+              height: size * 0.72,
+              decoration: BoxDecoration(
+                color: const Color(0xFF1FA855),
+                borderRadius: BorderRadius.circular(size * 0.16),
+              ),
+            ),
+          ),
+          Icon(Icons.play_arrow, color: Colors.white, size: size * 0.52),
+        ]),
       );
 
   @override
   Widget build(BuildContext context) {
+    if (_isData) {
+      try {
+        final bytes = base64Decode(server.icon.split(',').last);
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: Image.memory(bytes,
+              width: size, height: size, fit: BoxFit.cover),
+        );
+      } catch (_) {
+        return _default();
+      }
+    }
     if (_isImage) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(10),
         child: CoverImage(
           url: server.icon,
+          headers: const {
+            'User-Agent':
+                'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
+          },
+          hdUpgrade: false,
           width: size * 1.5,
           height: size,
           fit: BoxFit.contain,

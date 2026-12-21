@@ -69,6 +69,7 @@ class PlayerControls {
   bool promptNetLimit; // 网盘/网络限速提示（缓冲过久）
 
   // ---- OSD 信息显示（控制栏隐藏时常驻小字）----
+  bool osdEnabled; // 左上角信息总开关，默认关：点击显示控件也不显示，设置里打开才显示
   bool osdTime;
   bool osdFps; // 源帧率（内核不提供渲染帧率）
   bool osdNetSpeed;
@@ -78,6 +79,7 @@ class PlayerControls {
   bool osdTextBackground;
   String osdTextSize; // small/standard/large
   bool osdOnlyLandscape;
+  bool osdPersistent; // 控制栏隐藏时左上角常驻（默认关，点击显示控件时才显）
 
   // ---- 播放设置面板（仿参考播放器，全部真接线）----
   String videoFit; // contain 适应/cover 填满/stretch 拉伸
@@ -159,6 +161,7 @@ class PlayerControls {
     this.promptSkip = true,
     this.promptSeek = true,
     this.promptNetLimit = true,
+    this.osdEnabled = false,
     this.osdTime = true,
     this.osdFps = false,
     this.osdNetSpeed = true,
@@ -168,6 +171,7 @@ class PlayerControls {
     this.osdTextBackground = true,
     this.osdTextSize = 'standard',
     this.osdOnlyLandscape = false,
+    this.osdPersistent = false,
     this.videoFit = 'contain',
     this.videoAspectMode = 'original',
     this.smartFrame = false,
@@ -184,9 +188,9 @@ class PlayerControls {
     this.badgeAudioCodec = true,
     this.badgeChannels = true,
     this.badgeHdr = true,
-    this.badgeFps = false,
-    this.badgeBitrate = false,
-    this.badgeSampleRate = false,
+    this.badgeFps = true,
+    this.badgeBitrate = true,
+    this.badgeSampleRate = true,
     List<String>? buttonOrder,
     List<String>? hiddenButtons,
   })  : buttonOrder = buttonOrder ?? List.of(defaultButtonOrder),
@@ -287,6 +291,7 @@ class PlayerControls {
         'promptSkip': promptSkip,
         'promptSeek': promptSeek,
         'promptNetLimit': promptNetLimit,
+        'osdEnabled': osdEnabled,
         'osdTime': osdTime,
         'osdFps': osdFps,
         'osdNetSpeed': osdNetSpeed,
@@ -296,6 +301,7 @@ class PlayerControls {
         'osdTextBackground': osdTextBackground,
         'osdTextSize': osdTextSize,
         'osdOnlyLandscape': osdOnlyLandscape,
+        'osdPersistent': osdPersistent,
         'videoFit': videoFit,
         'videoAspectMode': videoAspectMode,
         'smartFrame': smartFrame,
@@ -315,6 +321,7 @@ class PlayerControls {
         'badgeFps': badgeFps,
         'badgeBitrate': badgeBitrate,
         'badgeSampleRate': badgeSampleRate,
+        'badgeAllV2': true,
         'buttonOrder': buttonOrder,
         'hiddenButtons': hiddenButtons,
       };
@@ -418,6 +425,7 @@ class PlayerControls {
     c.promptSkip = b('promptSkip', c.promptSkip);
     c.promptSeek = b('promptSeek', c.promptSeek);
     c.promptNetLimit = b('promptNetLimit', c.promptNetLimit);
+    c.osdEnabled = b('osdEnabled', c.osdEnabled);
     c.osdTime = b('osdTime', c.osdTime);
     c.osdFps = b('osdFps', c.osdFps);
     c.osdNetSpeed = b('osdNetSpeed', c.osdNetSpeed);
@@ -428,6 +436,7 @@ class PlayerControls {
     c.osdTextSize = pick('osdTextSize', c.osdTextSize,
         const ['small', 'standard', 'large']);
     c.osdOnlyLandscape = b('osdOnlyLandscape', c.osdOnlyLandscape);
+    c.osdPersistent = b('osdPersistent', c.osdPersistent);
     c.videoFit = pick('videoFit', c.videoFit,
         const ['contain', 'cover', 'stretch']);
     c.videoAspectMode = pick('videoAspectMode', c.videoAspectMode,
@@ -454,6 +463,13 @@ class PlayerControls {
     c.badgeFps = b('badgeFps', c.badgeFps);
     c.badgeBitrate = b('badgeBitrate', c.badgeBitrate);
     c.badgeSampleRate = b('badgeSampleRate', c.badgeSampleRate);
+    // 徽标齐全（2026-12-21）：老存档 fps/码率/采样率是旧默认关，
+    // 一次性全开，之后用户在设置里关的以存档为准。
+    if (j['badgeAllV2'] != true) {
+      c.badgeFps = true;
+      c.badgeBitrate = true;
+      c.badgeSampleRate = true;
+    }
     final order = (j['buttonOrder'] as List?)?.map((e) => '$e').toList();
     if (order != null && order.isNotEmpty) {
       // 新版本新增的按钮补到末尾，老顺序保留

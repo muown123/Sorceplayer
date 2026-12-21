@@ -182,8 +182,44 @@ class RssSpider implements Spider {
     'mp3', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'flac',
   };
 
+  /// 内容是否像播客 feed：iTunes 命名空间，或条目带音频
+  /// enclosure / media:content。OPML 分流与源识别共用同一
+  /// 判定（文章 RSS 带图片 enclosure 不算播客）。
+  static bool looksLikePodcast(String xml) {
+    final lower = xml.toLowerCase();
+    if (lower.contains('itunes:') ||
+        lower.contains('xmlns:itunes') ||
+        lower.contains('itunes.com/dtds/podcast') ||
+        lower.contains('podcast:')) {
+      return true;
+    }
+    if (RegExp(r"""<enclosure[^>]+type\s*=\s*["']audio/""",
+            caseSensitive: false)
+        .hasMatch(xml)) {
+      return true;
+    }
+    if (RegExp(
+            r"""<link[^>]+rel\s*=\s*["']enclosure["'][^>]*type\s*=\s*["']audio/""",
+            caseSensitive: false)
+        .hasMatch(xml)) {
+      return true;
+    }
+    if (RegExp(r"""<media:content[^>]+type\s*=\s*["']audio/""",
+            caseSensitive: false)
+        .hasMatch(xml)) {
+      return true;
+    }
+    // enclosure 无 type 时按音频扩展名兜底
+    return RegExp(
+            r"""<enclosure[^>]+url\s*=\s*["'][^"']+\.(mp3|m4a|aac|ogg|opus|wav|flac)(\?[^"']*)?["']""",
+            caseSensitive: false)
+        .hasMatch(xml);
+  }
+
   /// 解析 RSS 2.0 / Atom 全文。baseUrl 用于补全相对链接。
-  static ({String title, List<RssEntry> entries}) parseFeed(String xml,
+  /// image 为频道封面（itunes:image / image>url / Atom logo）。
+  static ({String title, String image, List<RssEntry> entries}) parseFeed(
+      String xml,
       {String baseUrl = ''}) {
     final text = xml.replaceAll('\r\n', '\n');
     final itemRe = RegExp(r'<item[\s>][\s\S]*?</item>', caseSensitive: false);
@@ -199,6 +235,16 @@ class RssSpider implements Spider {
     final headEnd = text.indexOf(isAtom ? '<entry' : '<item');
     final head = headEnd > 0 ? text.substring(0, headEnd) : text;
     final channelTitle = _cleanText(_tag(head, ['title']));
+    // 频道封面：itunes:image href > image>url > Atom logo/icon
+    var channelImage = _attrsOf(head, 'itunes:image')?['href'] ?? '';
+    if (channelImage.isEmpty) {
+      final imgBlock = _tag(head, ['image']);
+      channelImage = _cleanText(_tag(imgBlock, ['url']));
+    }
+    if (channelImage.isEmpty) {
+      channelImage = _cleanText(_tag(head, ['logo', 'icon']));
+    }
+    channelImage = _resolve(channelImage, baseUrl);
 
     final entries = <RssEntry>[];
     for (var i = 0; i < blocks.length; i++) {
@@ -283,7 +329,7 @@ class RssSpider implements Spider {
         image: _resolve(image, baseUrl),
       ));
     }
-    return (title: channelTitle, entries: entries);
+    return (title: channelTitle, image: channelImage, entries: entries);
   }
 
   static bool _isMedia(String url, String type) {

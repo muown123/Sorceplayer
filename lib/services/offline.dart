@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
+import '../models/models.dart';
 import 'hd_image.dart';
 import 'hls_proxy.dart';
 import 'store.dart';
@@ -20,6 +21,14 @@ class OfflineEntry {
   final String cover; // 本地封面路径（可空）
   final String episode;
   final String sourceName;
+
+  /// 下载时的原始在线地址（视频/音乐）：源被删/链接失效后，
+  /// 继续观看靠它对上缓存、播放页靠它判定优先播缓存。
+  /// 旧数据为空，按标题+集名匹配兜底。
+  final String originUrl;
+
+  /// 下载时的封面在线地址（继续观看条目补图用，可空）。
+  final String coverUrl;
   final String localPath; // 文件或目录（漫画/小说为目录）
   final int createdAtMs;
   final int sizeBytes;
@@ -37,6 +46,8 @@ class OfflineEntry {
     this.cover = '',
     this.episode = '',
     this.sourceName = '',
+    this.originUrl = '',
+    this.coverUrl = '',
     required this.localPath,
     required this.createdAtMs,
     required this.sizeBytes,
@@ -79,6 +90,8 @@ class OfflineEntry {
         cover: cover,
         episode: episode,
         sourceName: sourceName,
+        originUrl: originUrl,
+        coverUrl: coverUrl,
         localPath: localPath,
         createdAtMs: createdAtMs,
         sizeBytes: sizeBytes,
@@ -102,6 +115,8 @@ class OfflineEntry {
         'cover': cover,
         'episode': episode,
         'sourceName': sourceName,
+        'originUrl': originUrl,
+        'coverUrl': coverUrl,
         'localPath': localPath,
         'createdAtMs': createdAtMs,
         'sizeBytes': sizeBytes,
@@ -117,6 +132,8 @@ class OfflineEntry {
         cover: '${j['cover'] ?? ''}',
         episode: '${j['episode'] ?? ''}',
         sourceName: '${j['sourceName'] ?? ''}',
+        originUrl: '${j['originUrl'] ?? ''}',
+        coverUrl: '${j['coverUrl'] ?? ''}',
         localPath: '${j['localPath'] ?? ''}',
         createdAtMs: (j['createdAtMs'] as num?)?.toInt() ?? 0,
         sizeBytes: (j['sizeBytes'] as num?)?.toInt() ?? 0,
@@ -165,11 +182,18 @@ class Offline {
     return list;
   }
 
+  /// 列表内存缓存：播放页每集解析都要查缓存命中，
+  /// 不能每集全量读盘+漫画合并。增删条目时失效。
+  static List<OfflineEntry>? _loadCache;
+
   /// 读取离线列表，并把旧版「章节 · 第N张」单张条目
   /// 自动合并成同章一条（保留原张号）；整章已下载的单张直接吸收。
   static Future<List<OfflineEntry>> load() async {
+    final cached = _loadCache;
+    if (cached != null) return List.of(cached);
     final list = await _mergeLegacyComicImages(await _loadRaw());
     list.sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+    _loadCache = List.of(list);
     return list;
   }
 
@@ -312,6 +336,7 @@ class Offline {
       (await load()).any((e) => e.id == id);
 
   static Future<void> _add(OfflineEntry entry) async {
+    _loadCache = null;
     final list = await _loadRaw()
       ..removeWhere((e) => e.id == entry.id)
       ..insert(0, entry);
@@ -319,6 +344,7 @@ class Offline {
   }
 
   static Future<void> delete(OfflineEntry entry) async {
+    _loadCache = null;
     final dir = Directory(
         '${(await _root()).path}/${entry.id}');
     if (await dir.exists()) await dir.delete(recursive: true);
@@ -476,15 +502,87 @@ class Offline {
         cover: cover,
         episode: episode,
         sourceName: sourceName,
+        originUrl: url,
+        coverUrl: coverUrl,
         localPath: localPath,
         createdAtMs: DateTime.now().millisecondsSinceEpoch,
         sizeBytes: await _dirSize(dir),
       );
       await _add(entry);
+      // 视频缓存后保一条继续观看：之后源被删、在线地址失效，
+      // 继续观看里仍有这集且能从缓存播（播放页判定）。
+      if (kind == 'video') await ensureContinueWatching(entry);
       return entry;
     } catch (e) {
       if (await dir.exists()) await dir.delete(recursive: true);
       rethrow;
+    }
+  }
+
+  /// 按标题+集名（或原始地址精确对上）找可播的视频缓存。
+  /// 文件已丢失的条目不算，免得播放页切过去播空气。
+  /// [originUrl] 精确命中优先，其次标题+集名。
+  static Future<OfflineEntry?> videoEntryFor({
+    required String title,
+    String episode = '',
+    String originUrl = '',
+  }) async {
+    OfflineEntry? byName;
+    for (final e in await load()) {
+      if (e.kind != 'video') continue;
+      if (!await File(e.localPath).exists()) continue;
+      if (originUrl.isNotEmpty && e.originUrl == originUrl) return e;
+      if (byName == null &&
+          e.title == title &&
+          e.episode == episode) {
+        byName = e;
+      }
+    }
+    return byName;
+  }
+
+  /// 缓存条目的本地播放地址（file://，HLS 为本地 playlist）。
+  static String playableUri(OfflineEntry entry) =>
+      Uri.file(entry.localPath).toString();
+
+  /// 保继续观看条目：已有同集历史（原始地址或标题+集名对上）
+  /// 就保留其进度/封面/源名只刷新时间；没有就新建一条指向
+  /// 原始地址（无原始地址指向本地文件）。历史本身不依赖源
+  /// 是否还存在，源被删后条目仍在，点开由播放页改播缓存。
+  static Future<void> ensureContinueWatching(OfflineEntry entry) async {
+    if (entry.kind != 'video') return;
+    try {
+      WatchHistory? existing;
+      for (final h in await Store.loadHistory()) {
+        if (h.kind == 'live') continue;
+        if ((entry.originUrl.isNotEmpty && h.url == entry.originUrl) ||
+            (h.title == entry.title && h.episode == entry.episode)) {
+          existing = h;
+          break;
+        }
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await Store.upsertHistory(WatchHistory(
+        title: entry.title,
+        episode: entry.episode,
+        url: existing?.url ??
+            (entry.originUrl.isNotEmpty
+                ? entry.originUrl
+                : playableUri(entry)),
+        pic: (existing?.pic.isNotEmpty ?? false)
+            ? existing!.pic
+            : entry.coverUrl,
+        positionSec: existing?.positionSec ?? 0,
+        durationSec: existing?.durationSec ?? 0,
+        updatedAtMs: now,
+        kind: 'video',
+        sourceName: (existing?.sourceName.isNotEmpty ?? false)
+            ? existing!.sourceName
+            : entry.sourceName,
+        adsStrippedSec: existing?.adsStrippedSec ?? -1,
+      ));
+    } catch (_) {
+      // 历史写入失败不影响缓存本身已下载成功。
     }
   }
 

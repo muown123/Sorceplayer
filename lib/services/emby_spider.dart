@@ -781,8 +781,10 @@ class EmbySpider implements Spider {
   /// - HEVC 10bit/HDR/Main10/4K（mp4/mov）：AVPlayer 原生解，
   ///   直放优先，黑屏看门狗兜底切转码；仅 RExt/4:2:2/8K 等
   ///   真播不了的规格转码优先。
-  /// - .cas/.strm 占位、不兼容音视频编码：直放注定播不了，
-  ///   不进候选拖超时，只给 [转码, 低码率转码]
+  /// - .cas/.strm 占位（云盘 strm）：static 直链优先（播放页
+  ///   MPV 内核解内层文件），[直链, 转码, 低码率转码]；
+  ///   旧版排除直放只剩转码，冷启动超时全灭（2026-12-21）。
+  /// - 不兼容编码：[转码, 低码率转码, 直链垫底]
   /// 全部 MediaSources 都评估，选最兼容的一条（多版本时
   /// 不再无条件挑第一个 Supports* 的）。
   Future<List<({String url, Map<String, String> headers})>>
@@ -934,6 +936,7 @@ class EmbySpider implements Spider {
         String vCodec,
         String aCodec,
         bool placeholder,
+        String innerExt,
         bool hevcRisk,
         bool dolbyVision,
         String remuxExt,
@@ -949,6 +952,26 @@ class EmbySpider implements Spider {
             path.endsWith('.strm') ||
             containers.contains('cas') ||
             containers.contains('strm');
+        // 占位源内层真实容器：xxx.mp4.cas / xxx.mkv.strm 的
+        // 内层扩展名，或 Container 里 cas/strm 之外的那个。
+        // static 直链要带 stream.<内层>，播放页据此选内核。
+        var innerExt = '';
+        if (placeholder) {
+          var stem = path;
+          for (final suf in const ['.cas', '.strm']) {
+            if (stem.endsWith(suf)) stem = stem.substring(0, stem.length - suf.length);
+          }
+          final dot = stem.lastIndexOf('.');
+          if (dot > 0 && dot < stem.length - 1) {
+            final e = stem.substring(dot + 1);
+            if (RegExp(r'^[a-z0-9]{2,5}$').hasMatch(e)) innerExt = e;
+          }
+          if (innerExt.isEmpty) {
+            innerExt = containers.firstWhere(
+                (c) => c != 'cas' && c != 'strm' && c.isNotEmpty,
+                orElse: () => '');
+          }
+        }
         var vCodec = '', aCodec = '', vProfile = '';
         var videoRange = '', videoRangeType = '';
         var bitDepth = 0, width = 0, height = 0;
@@ -1032,15 +1055,24 @@ class EmbySpider implements Spider {
         // 安卓 ExoPlayer 原生认 mkv/ts/m2ts，不必重封装/转码
         final androidDirectContainer =
             Platform.isAndroid && remuxExt.isNotEmpty;
-        final directPossible = !placeholder &&
-            (containerOk || androidDirectContainer) &&
-            videoOk &&
-            audioOk &&
-            !h264TenBit &&
+        // .cas/.strm 占位源（云盘 strm）不再排除直放：旧版
+        // 硬排除后只剩转码两条，云盘转码冷启动 25 秒超时
+        // 全灭。服务器 static 直链会 302/透传到云盘真实文件，
+        // 播放页对 Emby 直链优先 MPV（libmpv 认内层容器/编码，
+        // 含 DTS/AV1），转码只作兜底。占位源不看容器/音频
+        // 兼容性（MPV 全解），只要求有视频轨信息或服务器支持。
+        final placeholderDirect = placeholder &&
+            (hasVideo || supportsDirect || innerExt.isNotEmpty);
+        final directPossible = placeholderDirect ||
+            (!placeholder &&
+                (containerOk || androidDirectContainer) &&
+                videoOk &&
+                audioOk &&
+                !h264TenBit &&
             // DV mp4 服务器按 DeviceProfile（hevc 只声明 8bit Main）
             // 会判 SupportsDirectPlay=false，但 static 直链 AVPlayer
             // 能原生播 DV，不因服务器判断放弃直放。
-            (!supportsKnown || supportsDirect || dvDirect);
+                (!supportsKnown || supportsDirect || dvDirect));
         final cls = (remuxable && !Platform.isAndroid)
             ? 3
             : (!directPossible ? 2 : (hevcRisk ? 1 : 0));
@@ -1061,6 +1093,7 @@ class EmbySpider implements Spider {
           vCodec: vCodec,
           aCodec: aCodec,
           placeholder: placeholder,
+          innerExt: innerExt,
           hevcRisk: hevcRisk,
           dolbyVision: dolbyVision,
           remuxExt: remuxExt,
@@ -1080,13 +1113,15 @@ class EmbySpider implements Spider {
         // Content-Type 猜类型，部分反代回 octet-stream 时
         // 直接判无法打开；stream.mp4 形态与服务器
         // DirectStreamUrl 一致。
-        final ext = pickedBest.container
-            .split(',')
-            .map((c) => c.trim())
-            .firstWhere(
-                (c) => const {'mp4', 'mov', 'm4v', 'mkv', 'ts', 'm2ts'}
-                    .contains(c),
-                orElse: () => '');
+        final ext = pickedBest.innerExt.isNotEmpty
+            ? pickedBest.innerExt
+            : pickedBest.container
+                .split(',')
+                .map((c) => c.trim())
+                .firstWhere(
+                    (c) => const {'mp4', 'mov', 'm4v', 'mkv', 'ts', 'm2ts'}
+                        .contains(c),
+                    orElse: () => '');
         var u = setQueryParam(
             abs('/Videos/$id/stream${ext.isEmpty ? '' : '.$ext'}'),
             'static',
@@ -1156,10 +1191,13 @@ class EmbySpider implements Spider {
           (url: low, kind: 'transcode-low'),
         ];
       } else {
-        // 注定播不了的 direct 不进候选，避免逐个超时拖长起播
+        // 转码优先，但直链垫底：MPV 内核能解多数「不兼容」
+        // 容器/编码，转码全超时时还有一条真链路，不再只有
+        // 两条同源转码一起死。
         ordered = [
           (url: transcode, kind: 'transcode'),
           (url: low, kind: 'transcode-low'),
+          (url: direct, kind: 'direct'),
         ];
       }
       final seen = <String>{};
@@ -1184,10 +1222,15 @@ class EmbySpider implements Spider {
       final transcode = transcodeUrl('', '');
       _log(
           cfg,
-          'PlaybackInfo 失败，兜底转码 candidates=2 '
-          'kinds=transcode,transcode-low err=${sanitizeForLog(e)}');
+          'PlaybackInfo 失败，兜底 candidates=3 '
+          'kinds=direct,transcode,transcode-low err=${sanitizeForLog(e)}');
       final headers = makeHeaders();
+      // PlaybackInfo 挂了也先试 static 直链（MPV），转码兜底，
+      // 不再只有两条转码干等冷启动。
+      final direct = withKey(
+          setQueryParam(abs('/Videos/$id/stream'), 'static', 'true'));
       return [
+        (url: direct, headers: Map.of(headers)),
         (url: transcode, headers: Map.of(headers)),
         (url: lowTranscode(transcode), headers: Map.of(headers)),
       ];

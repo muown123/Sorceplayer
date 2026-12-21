@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:media_kit/media_kit.dart' as mk;
+import 'package:media_kit_video/media_kit_video.dart' as mkv;
 import 'package:path_provider/path_provider.dart';
 
 /// 视频帧封面兜底：有些源库的 vod_pic 是假地址（瑟瑟.db 实测
@@ -13,7 +14,7 @@ import 'package:path_provider/path_provider.dart';
 /// 截一帧当封面：libmpv 静音打开、跳到约 15 秒、screenshot
 /// 落盘 cover_cache/，30 天复用。
 ///
-/// 并发封顶 2 路：网格几十格同时截帧会把网络与解码打满，
+/// 并发封顶 3 路：网格几十格同时截帧会把网络与解码打满，
 /// 其余排队；同一地址只截一次（inflight 合并）；失败负
 /// 缓存 10 分钟，滚动回收不再反复试死链。
 class VideoCover {
@@ -28,7 +29,7 @@ class VideoCover {
   static final _waiters = <Completer<void>>[];
 
   static Future<void> _acquire() async {
-    if (_active < 2) {
+    if (_active < 3) {
       _active++;
       return;
     }
@@ -44,6 +45,14 @@ class VideoCover {
       _active--;
     }
   }
+
+  /// 已知假封面图（瑟瑟.db vod_pic 实测约 95% 为
+  /// aliyun.cctv05.com/i/a<数字>.jpg 且 404）：这类图不下载，
+  /// 直接截帧，省一轮 404 等待与网络队列。
+  static bool isKnownFakePic(String url) =>
+      RegExp(r'^https?://aliyun\.cctv05\.com/i/a\d+\.jpg(\?|$)',
+              caseSensitive: false)
+          .hasMatch(url.trim());
 
   /// 只认单条直链（m3u8/mp4 等媒体后缀）；集名$url 格式、
   /// 解析页、磁力不截（截了也只是等超时）。
@@ -111,11 +120,11 @@ class VideoCover {
         _release();
       }
       _failedUntil[url] =
-          DateTime.now().add(const Duration(minutes: 10));
+          DateTime.now().add(const Duration(minutes: 5));
       return null;
     } catch (_) {
       _failedUntil[url] =
-          DateTime.now().add(const Duration(minutes: 10));
+          DateTime.now().add(const Duration(minutes: 5));
       return null;
     } finally {
       _inflight.remove(url);
@@ -135,10 +144,22 @@ class VideoCover {
         ),
       );
       final p = player;
+      // 必须挂 VideoController 建视频输出：只建 Player 时 mpv
+      // vo=null，screenshot 无帧可截、恒返回 null——这正是
+      // 真机封面一直不显示的根因（播放页截图走 RepaintBoundary，
+      // mpv screenshot 从未被真机验证过）。
+      // ignore: unused_local_variable
+      final video = mkv.VideoController(p);
       final platform = p.platform;
       if (platform is mk.NativePlayer) {
-        await platform.setProperty('hwdec', 'auto-safe');
+        // 软解：硬解（VideoToolbox 非 copy）帧在 GPU 里，
+        // screenshot 拿不到像素/黑图；截一帧软解足够。
+        await platform.setProperty('hwdec', 'no');
         await platform.setProperty('cache', 'yes');
+        await platform.setProperty('aid', 'no');
+        // 缩到 480 宽再截：解码与落盘都轻，网格封面够用。
+        await platform.setProperty('vf', 'scale=480:-2');
+        await platform.setProperty('demuxer-max-bytes', '16777216');
       }
       await p.setVolume(0);
       final ready = Completer<void>();
@@ -176,15 +197,15 @@ class VideoCover {
         }
         await Future<void>.delayed(const Duration(milliseconds: 250));
       }
-      await p.pause();
+      // 不暂停：暂停后 vo 可能不再出帧，播放中直接截。
       for (var i = 0; i < 3; i++) {
         final shot = await p
             .screenshot(format: 'image/jpeg')
             .timeout(const Duration(seconds: 5));
         if (shot != null &&
             shot.length > 1024 &&
-            shot[0] == 0xFF &&
-            shot[1] == 0xD8) {
+            ((shot[0] == 0xFF && shot[1] == 0xD8) ||
+                (shot[0] == 0x89 && shot[1] == 0x50))) {
           return shot;
         }
         await Future<void>.delayed(const Duration(milliseconds: 400));

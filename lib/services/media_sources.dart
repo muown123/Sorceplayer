@@ -4,12 +4,14 @@ import 'dart:io';
 
 import 'package:http/http.dart' as http;
 
+import '../models/models.dart';
 import 'cover_proxy.dart';
 import 'ctts_spider.dart';
 import 'idj_spider.dart';
 import 'legado_spider.dart';
 import 'lx_spider.dart';
 import 'musicfree_spider.dart';
+import 'podcast_store.dart';
 import 'rss_spider.dart';
 import 'venera_spider.dart';
 import 'store.dart';
@@ -113,6 +115,8 @@ class MediaSourceEntry {
         'idj-sub',
         'musicfree-sub',
         'ctts',
+        // OPML 展开成多个播客节目（音乐>播客列表）
+        'opml',
       }.contains(format);
   String get key => '${kind.name}|$origin';
 
@@ -390,6 +394,17 @@ class MediaSources {
     if (tryDecodeCompressedLegado(text) != null) return 'legado';
     final t = text.trim();
     if (t.startsWith('gz_')) return 'lx';
+    // OPML 订阅包（展开时播客/文章分流）；播客 RSS 单源。
+    // 文章 RSS 不在此认（仍走点播 RSS 订阅，不进音乐）。
+    if (PodcastStore.looksLikeOpml(t) &&
+        PodcastStore.parseOpml(t).isNotEmpty) {
+      return 'opml';
+    }
+    if ((t.startsWith('<?xml') || t.startsWith('<rss') || t.startsWith('<feed')) &&
+        (t.contains('<rss') || t.contains('<feed') || t.contains('<channel')) &&
+        RssSpider.looksLikePodcast(t)) {
+      return 'podcast';
+    }
     try {
       final data = jsonDecode(t);
       if (data is Map) {
@@ -449,6 +464,7 @@ class MediaSources {
         'lx' => 'LX Music 源',
         'rss' => 'RSS 订阅',
         'podcast' => '播客',
+        'opml' => 'OPML 订阅',
         'alist' => 'AList 网盘',
         'angellive' => 'AngelLive 直播源',
         _ => '未知格式',
@@ -465,7 +481,8 @@ class MediaSources {
       format == 'legado' ||
       format == 'lx' ||
       format == 'ctts' ||
-      format == 'podcast';
+      format == 'podcast' ||
+      format == 'opml';
 
   /// 自动备注名：订阅 name / 插件 manifest name / 书源名 / 文件名。
   static String suggestName(String origin, String text, String format) {
@@ -495,6 +512,12 @@ class MediaSources {
     if (format == 'podcast' || format == 'rss') {
       final title = RssSpider.parseFeed(text, baseUrl: origin).title;
       if (title.isNotEmpty) return title;
+    }
+    if (format == 'opml') {
+      final title = PodcastStore.opmlTitle(text);
+      if (title.isNotEmpty) return title;
+      final count = PodcastStore.parseOpml(text).length;
+      if (count > 0) return 'OPML 订阅（$count 个）';
     }
     final m = RegExp(r"@name\s+(.+)").firstMatch(text);
     if (m != null) return m.group(1)!.trim();
@@ -584,7 +607,39 @@ class MediaSources {
       if (plugins.isEmpty) throw Exception('听书插件里没有注册任何源');
       return plugins;
     }
-    final text = maybeDecodeLegado(await fetchText(entry.origin));
+    if (entry.format == 'podcast' &&
+        await PodcastStore.isClosed(entry.origin)) {
+      // 节目已关闭：展开不拉 feed，只给插件壳，单集走快照。
+      final snap = await PodcastStore.loadSnapshot(entry.origin);
+      return [
+        _podcastPlugin(
+          name: (snap?.title.isNotEmpty ?? false) ? snap!.title : entry.name,
+          feedUrl: entry.origin,
+          kind: entry.kind,
+          description: '已关闭 · 不刷新',
+        )
+      ];
+    }
+    final String text;
+    try {
+      text = maybeDecodeLegado(await fetchText(entry.origin));
+    } catch (e) {
+      // 播客 feed 拉取失败但有已有单集快照：仍可进节目听旧集。
+      if (entry.format == 'podcast') {
+        final snap = await PodcastStore.loadSnapshot(entry.origin);
+        if (snap != null && snap.episodes.isNotEmpty) {
+          return [
+            _podcastPlugin(
+              name: snap.title.isEmpty ? entry.name : snap.title,
+              feedUrl: entry.origin,
+              kind: entry.kind,
+              description: '刷新失败 · 显示已有单集',
+            )
+          ];
+        }
+      }
+      rethrow;
+    }
     try {
       return await _expandAs(entry, text);
     } catch (e) {
@@ -595,6 +650,181 @@ class MediaSources {
       await _persistFormat(fixed);
       return plugins;
     }
+  }
+
+  /// 播客节目插件：新导入在音乐（type=music），存量听书
+  /// 条目保持 audiobook 不迁移、不丢进度。
+  static MediaPlugin _podcastPlugin({
+    required String name,
+    required String feedUrl,
+    required MediaKind kind,
+    String description = '',
+  }) =>
+      MediaPlugin(
+        name: name.isEmpty ? '播客节目' : name,
+        manifestUrl: feedUrl,
+        type: kind == MediaKind.music ? 'music' : 'audiobook',
+        format: 'podcast',
+        audio: true,
+        description: description,
+      );
+
+  /// 拉一个 feed 原文（OPML 分类用；不加缓存破坏参数，
+  /// 签名 feed 链接不被改写）。失败抛异常由调用方兜底。
+  static Future<String> _fetchFeedText(String url) async {
+    final resp = await _client.get(Uri.parse(TvBox.normalizeUrl(url)),
+        headers: {
+          'User-Agent': _ua,
+          'Accept':
+              'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
+        }).timeout(const Duration(seconds: 12));
+    if (resp.statusCode != 200) {
+      throw Exception('HTTP ${resp.statusCode}');
+    }
+    return utf8.decode(resp.bodyBytes, allowMalformed: true);
+  }
+
+  /// OPML 展开分流：播客 RSS -> 音乐>播客节目插件；
+  /// 文章订阅 -> 写回 RSS 订阅（点播订阅，type 11 打开）。
+  /// 分类顺序：缓存 > OPML 明确标注（type/文件夹）>
+  /// 拉 feed 看音频 enclosure/iTunes。拉取失败不缓存、
+  /// 本次不分流，下次展开重试分类。
+  /// 已关闭节目不拉 feed（分类缓存/标注足够时直接成插件）。
+  static Future<List<MediaPlugin>> _expandOpml(
+      MediaSourceEntry entry, String text) async {
+    final feeds = PodcastStore.parseOpml(text);
+    if (feeds.isEmpty) throw Exception('OPML 里没有订阅（缺 xmlUrl）');
+    final closed = await PodcastStore.loadClosed();
+    final kindCache = await PodcastStore.loadKindCache();
+    var cacheDirty = false;
+
+    // 并发分类（4 路），结果按 OPML 原顺序组装。
+    final kinds = List<PodcastFeedKind?>.filled(feeds.length, null);
+    final fetchFailed = List<bool>.filled(feeds.length, false);
+    var cursor = 0;
+    Future<void> worker() async {
+      while (cursor < feeds.length) {
+        final i = cursor++;
+        final feed = feeds[i];
+        final cached = kindCache[feed.xmlUrl];
+        if (cached != null && cached.kind.isNotEmpty) {
+          kinds[i] = cached;
+          continue;
+        }
+        if (feed.hintedPodcast) {
+          kinds[i] =
+              PodcastFeedKind(kind: 'podcast', title: feed.title);
+          kindCache[feed.xmlUrl] = kinds[i]!;
+          cacheDirty = true;
+          continue;
+        }
+        if (closed.contains(feed.xmlUrl)) {
+          // 已关闭且无分类缓存：不为分类去拉 feed，
+          // 按播客保留在列表（关闭集合本就来自播客列表）。
+          kinds[i] =
+              PodcastFeedKind(kind: 'podcast', title: feed.title);
+          continue;
+        }
+        try {
+          final feedText = await _fetchFeedText(feed.xmlUrl);
+          final parsed =
+              RssSpider.parseFeed(feedText, baseUrl: feed.xmlUrl);
+          final isPodcast = RssSpider.looksLikePodcast(feedText) &&
+              parsed.entries.any((e) => e.mediaUrl.isNotEmpty);
+          kinds[i] = PodcastFeedKind(
+            kind: isPodcast ? 'podcast' : 'article',
+            title: parsed.title,
+            cover: parsed.image,
+          );
+          kindCache[feed.xmlUrl] = kinds[i]!;
+          cacheDirty = true;
+          if (isPodcast) {
+            // 顺手存已有单集快照，之后关闭节目也能听旧集。
+            await PodcastStore.saveSnapshot(
+              feed.xmlUrl,
+              PodcastSnapshot(
+                title: parsed.title.isEmpty ? feed.title : parsed.title,
+                cover: parsed.image,
+                episodes: [
+                  for (final e in parsed.entries)
+                    if (e.mediaUrl.isNotEmpty) PodcastEpisode.fromRss(e),
+                ],
+              ),
+            );
+          }
+        } catch (_) {
+          fetchFailed[i] = true;
+          kinds[i] = PodcastFeedKind(kind: 'article', title: feed.title);
+        }
+      }
+    }
+
+    await Future.wait([
+      for (var w = 0; w < 4 && w < feeds.length; w++) worker(),
+    ]);
+    if (cacheDirty) await PodcastStore.saveKindCache(kindCache);
+
+    final plugins = <MediaPlugin>[];
+    final articles = <OpmlFeed>[];
+    final articleTitles = <String, String>{};
+    for (var i = 0; i < feeds.length; i++) {
+      final feed = feeds[i];
+      final kind = kinds[i]!;
+      if (kind.isPodcast) {
+        final isClosed = closed.contains(feed.xmlUrl);
+        plugins.add(_podcastPlugin(
+          name: kind.title.isNotEmpty ? kind.title : feed.title,
+          feedUrl: feed.xmlUrl,
+          kind: MediaKind.music,
+          description: isClosed
+              ? '已关闭 · 不刷新'
+              : (feed.folder.isEmpty ? '播客' : '播客 · ${feed.folder}'),
+        ));
+      } else if (!fetchFailed[i]) {
+        articles.add(feed);
+        articleTitles[feed.xmlUrl] = kind.title;
+      }
+      // 拉取失败的 feed 本次既不进播客也不写 RSS，
+      // 下次展开重试，避免误分流后重复/丢失。
+    }
+    if (articles.isNotEmpty) {
+      await _importArticleFeeds(articles, articleTitles);
+    }
+    if (plugins.isEmpty) {
+      throw Exception(articles.isEmpty
+          ? 'OPML 里的订阅暂时都拉取失败，稍后刷新重试'
+          : 'OPML 里没有播客，${articles.length} 个文章订阅已导入 RSS');
+    }
+    return plugins;
+  }
+
+  /// 文章订阅写回 RSS 订阅列表（只写首次：已导入集合 +
+  /// 现有订阅去重；用户删掉后不被 OPML 展开塞回）。
+  static Future<void> _importArticleFeeds(
+      List<OpmlFeed> articles, Map<String, String> titles) async {
+    final imported = await PodcastStore.loadImportedArticles();
+    final subs = await Store.loadSubscriptions();
+    final existing = subs.map((s) => s.url.trim()).toSet();
+    var changed = false;
+    for (final feed in articles) {
+      if (imported.contains(feed.xmlUrl)) continue;
+      imported.add(feed.xmlUrl);
+      if (existing.contains(feed.xmlUrl)) continue;
+      final group = feed.folder.isEmpty ? 'RSS' : feed.folder;
+      await Store.addGroup(group);
+      final title = (titles[feed.xmlUrl] ?? '').isNotEmpty
+          ? titles[feed.xmlUrl]!
+          : feed.title;
+      subs.add(Subscription(
+        name: title.isEmpty ? feed.xmlUrl : title,
+        url: feed.xmlUrl,
+        group: group,
+      ));
+      existing.add(feed.xmlUrl);
+      changed = true;
+    }
+    await PodcastStore.saveImportedArticles(imported);
+    if (changed) await Store.saveSubscriptions(subs);
   }
 
   static Future<List<MediaPlugin>> _expandAs(
@@ -641,16 +871,29 @@ class MediaSources {
         )
       ];
     }
+    if (entry.format == 'opml') {
+      return _expandOpml(entry, text);
+    }
     if (entry.format == 'podcast') {
       final feed = RssSpider.parseFeed(text, baseUrl: entry.origin);
       if (feed.entries.isEmpty) throw Exception('播客里没有节目');
+      await PodcastStore.saveSnapshot(
+        entry.origin,
+        PodcastSnapshot(
+          title: feed.title.isEmpty ? entry.name : feed.title,
+          cover: feed.image,
+          episodes: [
+            for (final e in feed.entries)
+              if (e.mediaUrl.isNotEmpty) PodcastEpisode.fromRss(e),
+          ],
+        ),
+      );
       return [
-        MediaPlugin(
+        _podcastPlugin(
           name: feed.title.isEmpty ? entry.name : feed.title,
-          manifestUrl: entry.origin,
-          type: 'audiobook',
-          format: 'podcast',
-          audio: true,
+          feedUrl: entry.origin,
+          kind: entry.kind,
+          description: '播客 · ${feed.entries.length} 期',
         )
       ];
     }
@@ -805,11 +1048,13 @@ class IdjMedia {
   bool get _isLx => plugin.format == 'lx';
 
   Future<dynamic> _invokeMusic(String method, Map<String, dynamic> args) =>
-      _isLx
-          ? _lx.invokeRaw(method, args)
-          : _isMusicFree
-              ? _musicFree.invokeRaw(method, args)
-              : _spider.invokeRaw(method, args);
+      _isPodcast
+          ? _invokePodcast(method, args)
+          : _isLx
+              ? _lx.invokeRaw(method, args)
+              : _isMusicFree
+                  ? _musicFree.invokeRaw(method, args)
+                  : _spider.invokeRaw(method, args);
 
   IdjMedia(this.plugin);
 
@@ -949,16 +1194,85 @@ class IdjMedia {
     return (url: url, headers: headers);
   }
 
+  /// 播客节目数据：关闭时只读快照（不拉 feed、不进新单集）；
+  /// 开启时拉 feed 并更新快照，拉取失败回退已有快照。
+  Future<({String title, String cover, bool closed, List<PodcastEpisode> episodes})>
+      _podcastData() async {
+    final url = plugin.manifestUrl;
+    if (await PodcastStore.isClosed(url)) {
+      final snap = await PodcastStore.loadSnapshot(url);
+      return (
+        title: (snap?.title.isNotEmpty ?? false) ? snap!.title : plugin.name,
+        cover: snap?.cover ?? '',
+        closed: true,
+        episodes: snap?.episodes ?? const <PodcastEpisode>[],
+      );
+    }
+    try {
+      final text = await MediaSources.fetchText(url);
+      final feed = RssSpider.parseFeed(text, baseUrl: url);
+      final episodes = [
+        for (final e in feed.entries)
+          if (e.mediaUrl.isNotEmpty) PodcastEpisode.fromRss(e),
+      ];
+      final title = feed.title.isEmpty ? plugin.name : feed.title;
+      final cover = feed.image.isNotEmpty
+          ? feed.image
+          : (episodes.isEmpty ? '' : episodes.first.image);
+      await PodcastStore.saveSnapshot(
+        url,
+        PodcastSnapshot(title: title, cover: cover, episodes: episodes),
+      );
+      return (title: title, cover: cover, closed: false, episodes: episodes);
+    } catch (e) {
+      final snap = await PodcastStore.loadSnapshot(url);
+      if (snap != null && snap.episodes.isNotEmpty) {
+        return (
+          title: snap.title.isEmpty ? plugin.name : snap.title,
+          cover: snap.cover,
+          closed: false,
+          episodes: snap.episodes,
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Map<String, dynamic> _podcastTrack(
+          String showTitle, String showCover, PodcastEpisode e) =>
+      {
+        'id': e.mediaUrl,
+        'bookId': plugin.manifestUrl,
+        'title': e.title.isEmpty ? '（无标题单集）' : e.title,
+        'artist': showTitle,
+        'album': e.dateLabel,
+        'cover': e.image.isNotEmpty ? e.image : showCover,
+        'duration': 0,
+      };
+
   Future<dynamic> _invokePodcast(
       String method, Map<String, dynamic> args) async {
-    final text = await MediaSources.fetchText(plugin.manifestUrl);
-    final feed = RssSpider.parseFeed(text, baseUrl: plugin.manifestUrl);
+    // 播放/歌词不需拉 feed（单集地址即媒体直链，关闭也能播旧集）
+    if (method == 'content') {
+      return {'audioUrl': '${args['chapterId'] ?? ''}'};
+    }
+    if (method == 'play') {
+      return {'url': '${args['id'] ?? ''}', 'headers': <String, String>{}};
+    }
+    if (method == 'lyrics') return {'lrc': '', 'tlyric': ''};
+    final data = await _podcastData();
     Map<String, dynamic> item() => {
           'id': plugin.manifestUrl,
-          'title': feed.title.isEmpty ? plugin.name : feed.title,
-          'cover': feed.entries.isEmpty ? '' : feed.entries.first.image,
-          'remarks': '${feed.entries.length} 期',
+          'title': data.title,
+          'cover': data.cover,
+          'remarks': data.closed
+              ? '已关闭 · ${data.episodes.length} 期已有单集'
+              : '${data.episodes.length} 期',
         };
+    List<Map<String, dynamic>> tracks() => [
+          for (final e in data.episodes)
+            _podcastTrack(data.title, data.cover, e),
+        ];
     return switch (method) {
       'home' => {
           'categories': [
@@ -966,27 +1280,50 @@ class IdjMedia {
           ],
           'items': [item()]
         },
-      'category' || 'search' => {
-          'items': [
-            if (method == 'category' ||
-                item()['title']
-                    .toString()
+      'category' => {
+          'items': [item()]
+        },
+      // 音乐页搜索走 musicSearch（items=单集 track）；
+      // 浏览页搜索按节目名过滤（items=节目）。
+      'search' => plugin.type == 'music'
+          ? {
+              'items': [
+                for (final t in tracks())
+                  if ('${t['title']}'
+                      .toLowerCase()
+                      .contains('${args['keyword'] ?? ''}'.toLowerCase()))
+                    t,
+              ]
+            }
+          : {
+              'items': [
+                if (data.title
                     .toLowerCase()
                     .contains('${args['keyword'] ?? ''}'.toLowerCase()))
-              item()
-          ]
-        },
+                  item()
+              ]
+            },
+      // 音乐页默认列表（榜单位）= 本节目单集；关闭且无快照时明说。
+      'charts' => data.episodes.isEmpty
+          ? throw Exception(data.closed
+              ? '节目已关闭且暂无已保存单集，重新开启后可刷新'
+              : '播客里没有可播放单集')
+          : {
+              'charts': [
+                {'name': data.title, 'tracks': tracks()}
+              ]
+            },
       'detail' => {
-          'title': item()['title'],
-          'cover': item()['cover'],
-          'desc': feed.entries.isEmpty ? '' : feed.entries.first.summaryText,
+          'title': data.title,
+          'cover': data.cover,
+          'desc': data.closed
+              ? '节目已关闭：不刷新、不进新单集，以下为已有单集。'
+              : (data.episodes.isEmpty ? '' : data.episodes.first.summary),
           'chapters': [
-            for (final e in feed.entries)
-              if (e.mediaUrl.isNotEmpty)
-                {'id': e.mediaUrl, 'name': e.title}
+            for (final e in data.episodes)
+              {'id': e.mediaUrl, 'name': e.title}
           ],
         },
-      'content' => {'audioUrl': '${args['chapterId'] ?? ''}'},
       _ => throw Exception('播客不支持 $method'),
     };
   }

@@ -118,3 +118,53 @@ class SearchFilter {
     return [for (final e in indexed) e.$2];
   }
 }
+
+/// 搜索范围固定分组的纯逻辑（持久化在 Store，UI 在 search_page）：
+/// 判断当前生效范围是否正好等于某个预设、生成范围说明文案。
+class SearchScopeLogic {
+  /// 当前范围与预设完全一致（custom 相同且勾选集合相同）。
+  static bool matchesPreset({
+    required bool custom,
+    required Set<String> sites,
+    required bool presetCustom,
+    required Set<String> presetSites,
+  }) {
+    if (custom != presetCustom) return false;
+    if (!custom) return true; // 全部源预设不看勾选
+    return sites.length == presetSites.length &&
+        sites.containsAll(presetSites);
+  }
+
+  /// 在预设列表里找与当前范围一致的那个（找不到返回 null）。
+  static String? activePresetName(
+    List<({String name, bool custom, Set<String> sites})> presets, {
+    required bool custom,
+    required Set<String> sites,
+  }) {
+    for (final p in presets) {
+      if (matchesPreset(
+          custom: custom,
+          sites: sites,
+          presetCustom: p.custom,
+          presetSites: p.sites)) {
+        return p.name;
+      }
+    }
+    return null;
+  }
+
+  static String label({
+    required bool custom,
+    required Set<String> sites,
+    String activePreset = '',
+  }) {
+    if (activePreset.isNotEmpty) {
+      return custom
+          ? '固定分组「$activePreset」· ${sites.length} 个源'
+          : '固定分组「$activePreset」· 全部源';
+    }
+    if (!custom) return '全部源';
+    if (sites.isEmpty) return '自定义 · 还没勾选源';
+    return '已选 ${sites.length} 个源';
+  }
+}

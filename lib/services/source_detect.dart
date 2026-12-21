@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'encrypted_source.dart';
 import 'media_sources.dart';
+import 'podcast_store.dart';
+import 'rss_spider.dart';
 
 /// 全格式源识别（点播源「导入文件」/ 粘贴链接共用）。
 /// 识别得出但引擎未接入的格式也返回明确 format，UI 提示「引擎待接入」，
@@ -10,7 +12,7 @@ class DetectedSource {
   /// tvbox / m3u / py / drpy / hg / webox / idj-sub / idj-plugin /
   /// venera / venera-repo / legado / lx / musicfree / musicfree-sub /
   /// rex / rexenc / fwenc / weboxenc / sjsenc /
-  /// rss / alist / angellive / sqlite / ctts / cat / unknown
+  /// rss / podcast / opml / alist / angellive / sqlite / ctts / cat / unknown
   final String format;
 
   /// 归属：video（点播）/ live / music / comic / novel / audiobook
@@ -39,6 +41,7 @@ class DetectedSource {
         'musicfree-sub' => 'MusicFree 订阅',
         'rss' => 'RSS 订阅',
         'podcast' => '播客',
+        'opml' => 'OPML 订阅',
         'alist' => 'AList 网盘',
         'angellive' => 'AngelLive 直播源',
         'sqlite' => 'SQLite 本地源库',
@@ -118,6 +121,14 @@ class SourceDetect {
           evidence: EncryptedSource.evidenceOf(t, name: fileName));
     }
 
+    // OPML 订阅包：进音乐，展开时分流——播客 RSS 进
+    // 音乐>播客，文章订阅写回 RSS 订阅（见 MediaSources）。
+    if (PodcastStore.looksLikeOpml(t) || lowerName.endsWith('.opml')) {
+      if (PodcastStore.parseOpml(t).isNotEmpty) {
+        return const DetectedSource('opml', 'music');
+      }
+    }
+
     // 媒体格式先走既有识别（venera/legado/lx/musicfree/idj）
     final media = MediaSources.detectFormat(t);
     if (media != 'unknown' && media != 'idj-sub' && media != 'idj-plugin') {
@@ -125,6 +136,8 @@ class SourceDetect {
         'venera' || 'venera-repo' => 'comic',
         // Legado 按 bookSourceType 路由：漫画/小说/听书
         'legado' => MediaSources.legadoKindOf(t).name,
+        // 播客/OPML 进音乐（播客区），不再进听书
+        'podcast' || 'opml' => 'music',
         _ => 'music',
       };
       return DetectedSource(media, target);
@@ -135,16 +148,12 @@ class SourceDetect {
       return const DetectedSource('m3u', 'live');
     }
 
-    // RSS / Atom；播客（iTunes 命名空间/音频 enclosure）进听书
+    // RSS / Atom；播客（iTunes 命名空间/音频 enclosure）
+    // 进音乐>播客，文章订阅仍是 RSS（点播订阅）。
     if ((t.startsWith('<?xml') || t.startsWith('<rss') || t.startsWith('<feed')) &&
         (t.contains('<rss') || t.contains('<feed') || t.contains('<channel'))) {
-      final lower = t.toLowerCase();
-      final podcast = lower.contains('itunes:') ||
-          lower.contains('podcast') ||
-          RegExp(r"""<enclosure[^>]+type\s*=\s*["']audio/""", caseSensitive: false).hasMatch(t) ||
-          RegExp(r"""<link[^>]+rel\s*=\s*["']enclosure["'][^>]+type\s*=\s*["']audio/""", caseSensitive: false).hasMatch(t);
-      return podcast
-          ? const DetectedSource('podcast', 'audiobook')
+      return RssSpider.looksLikePodcast(t)
+          ? const DetectedSource('podcast', 'music')
           : const DetectedSource('rss', 'video');
     }
 

@@ -415,8 +415,10 @@ class _CoverImageState extends State<CoverImage> {
 
   Future<void> _load({bool force = false}) async {
     if (force) _failedUntil.remove(_key);
-    // 无封面地址但有播放直链：直接截帧，不走图片下载。
-    if (!_cacheable && widget.videoUrl.isNotEmpty) {
+    // 无封面地址、或已知假封面图（瑟瑟.db vod_pic 95% 404）
+    // 且有播放直链：直接截帧，不先白等一轮图片 404。
+    if ((!_cacheable || VideoCover.isKnownFakePic(_url)) &&
+        widget.videoUrl.isNotEmpty) {
       final thumb = await VideoCover.thumb(widget.videoUrl);
       final aspect = await _aspectOf(thumb);
       if (!mounted) return;
@@ -499,7 +501,7 @@ class _CoverImageState extends State<CoverImage> {
       http.Client client, String url, Map<String, String> hdrs,
       int maxBytes) async {
     final req = http.Request('GET', Uri.parse(url))..headers.addAll(hdrs);
-    final resp = await client.send(req).timeout(const Duration(seconds: 8));
+    final resp = await client.send(req).timeout(const Duration(seconds: 20));
     if (resp.statusCode != 200) {
       unawaited(resp.stream.drain<void>().catchError((_) {}));
       throw _HttpStatus(resp.statusCode);
@@ -601,7 +603,14 @@ class _CoverImageState extends State<CoverImage> {
               } catch (_) {}
               break;
             } catch (_) {
-              // 超时/断网：不再换 Referer 空转；http 址还有 https 可试。
+              // 超时/断网重试一次（图标库 file 域名响应慢，
+              // 92 张并发首轮常超时，全占位；重试多能成）。
+              try {
+                await Future<void>.delayed(
+                    const Duration(milliseconds: 400));
+                bytes = await _download(_client, u, hdrs, maxBytes);
+                if (bytes != null) break outer;
+              } catch (_) {}
               break;
             }
           }

@@ -44,7 +44,7 @@ class SourceCheckResult {
 
 /// 订阅内源批量检测：复用打开路径（spiderForAsync/home→分类→详情→
 /// 播放解析深查，绕结果缓存），只有分类/列表空/详情无资源/
-/// 播放无直链都判失效。单站 20 秒（用户规矩，不缩短），
+/// 播放无直链都判失效。单站上限 15 秒（用户 2026-12-21 改，原 20 秒），
 /// CMS/直连 6 并发、JS 插件 2 并发、py 串行。
 /// 检测走 PluginGuard 探针模式：不弹新域名/真人验证窗，
 /// 命中直接标黄「需验证/需授权」，免得批量检测连环弹窗。
@@ -74,7 +74,7 @@ class SourceChecker {
     final sw = Stopwatch()..start();
     // 响应速度口径（用户 2026-12-20）：5 秒内响应视为
     // 可用（原 3 秒口径放宽到 5 秒）；超过 5 秒仍可用，
-    // 标「较慢」提示。单站 20 秒超时规矩不变。
+    // 标「较慢」提示。单站 15 秒上限。
     String speedLabel() =>
         sw.elapsedMilliseconds <= 5000 ? '可用' : '可用 · 较慢';
     // 阶段跟踪：首页已出内容、深查超时时标黄「点开确认」，
@@ -233,13 +233,13 @@ class SourceChecker {
       });
       String msg;
       try {
-        msg = await probeFuture.timeout(const Duration(seconds: 20));
+        msg = await probeFuture.timeout(const Duration(seconds: 15));
       } on TimeoutException {
         if (holdSlotOnTimeout) {
-          // 批量检测防堆积：20 秒判超时后不立刻放 worker 派
+          // 批量检测防堆积：15 秒判超时后不立刻放 worker 派
           // 下一个，内层 JS/抓站还在跑（yw.json 35 个 drpy
           // 这样叠出无界并发，闪退）。占槽等内层真结束，
-          // 最多再等 30 秒；结果仍按 20 秒超时报。
+          // 最多再等 30 秒；结果仍按 15 秒超时报。
           await probeFuture
               .then((_) {}, onError: (_) {})
               .timeout(const Duration(seconds: 30), onTimeout: () {});
@@ -261,7 +261,7 @@ class SourceChecker {
           phase != 'home' &&
           homeHadContent) {
         return r(SourceCheckStatus.needAction,
-            '需处理 · 首页有内容，但${phase == 'category' ? '分类' : phase == 'play' ? '播放' : '详情'}抽查 20 秒内未完成（源站慢），点开确认');
+            '需处理 · 首页有内容，但${phase == 'category' ? '分类' : phase == 'play' ? '播放' : '详情'}抽查 15 秒内未完成（源站慢），点开确认');
       }
       return r(_classify(e), _describe(e));
     }
@@ -293,7 +293,7 @@ class SourceChecker {
   static String _describe(Object e) {
     var msg = '$e'.replaceAll('Exception: ', '').trim();
     if (e is TimeoutException || msg.contains('TimeoutException')) {
-      return '超时 · 20 秒无响应（源站慢/被墙/已失效）';
+      return '超时 · 15 秒无响应（源站慢/被墙/已失效）';
     }
     if (msg.contains('无法解密')) return '需处理 · $msg';
     if (msg.contains('已不存在') || msg.contains('重新导入')) {
@@ -332,7 +332,7 @@ class SourceChecker {
 
   /// 批量检测。onProgress(done,total,index,result) 每完成一个回调；
   /// isCancelled 返回 true 后不再派新任务（已在测的等它结束，
-  /// 单站最多 20 秒），已测结果保留。
+  /// 单站最多 15 秒），已测结果保留。
   static Future<void> checkAll(
     List<Site> sites, {
     required bool Function(int index) enabledOf,
@@ -376,7 +376,7 @@ class SourceChecker {
     }
 
     // 深查（首页+分类+详情）比旧版只查首页重得多：CMS 10→6、
-    // JS 3→2（与 JsBridge 全局闸一致），单站 20 秒不变。
+    // JS 3→2（与 JsBridge 全局闸一致），单站 15 秒上限。
     // yw.json 151 站检测闪退后下调，宁慢勿崩。
     await Future.wait([runQueue(cmsQ, 6), runQueue(jsQ, 2), runQueue(pyQ, 1)]);
   }
