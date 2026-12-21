@@ -390,12 +390,12 @@ jobs:
                   t=f.read_text(); o=t
                   for m in list(re.finditer(r"(com\.android\.(?:application|library)[^\n]*?version\s*\(?\s*[\"'])(\d+\.\d+\.\d+)([\"'])",t)):
                       print(f,'AGP',m.group(2))
-                      if ver(m.group(2))<(8,9,1): t=t.replace(m.group(0),m.group(1)+'8.9.1'+m.group(3)); print('AGP upgraded to 8.9.1')
+                      if ver(m.group(2))!=(8,13,2): t=t.replace(m.group(0),m.group(1)+'8.13.2'+m.group(3)); print('AGP set to 8.13.2')
                   if t!=o: f.write_text(t)
           w=pathlib.Path('android/gradle/wrapper/gradle-wrapper.properties')
           if w.exists():
               t=w.read_text(); m=re.search(r'gradle-(\d+\.\d+(?:\.\d+)?)-',t); print('Gradle wrapper',m.group(1) if m else t)
-              if m and ver(m.group(1))<(8,11,1): w.write_text(t.replace('gradle-'+m.group(1)+'-','gradle-8.11.1-')); print('Gradle upgraded to 8.11.1')
+              if m and ver(m.group(1))!=(8,13): w.write_text(t.replace('gradle-'+m.group(1)+'-','gradle-8.13-')); print('Gradle set to 8.13')
           for name in ('android/app/build.gradle.kts','android/app/build.gradle'):
               p=pathlib.Path(name)
               if p.exists():
