@@ -296,7 +296,7 @@ class _MyPageState extends State<MyPage> {
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 child: const Icon(Icons.movie_outlined),
               )
-            : CoverImage(url: url, width: w, height: h, cacheWidth: 360),
+            : CoverImage(url: url, width: w, height: h, cacheWidth: 360, placeholder: const Icon(Icons.movie_outlined)),
       );
 
   // ---- 日历 ----
@@ -372,7 +372,7 @@ class _MyPageState extends State<MyPage> {
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             itemCount: dayEntries.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 12),
+            separatorBuilder: (_, __) => const SizedBox(width: 12),
             itemBuilder: (_, i) {
               final e = dayEntries[i];
               return InkWell(
@@ -577,7 +577,7 @@ class _MyPageState extends State<MyPage> {
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             itemCount: favs.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 14),
+            separatorBuilder: (_, __) => const SizedBox(width: 14),
             itemBuilder: (_, i) {
               final f = favs[i];
               return InkWell(
@@ -1178,7 +1178,9 @@ class _WeekCalendarPageState extends State<_WeekCalendarPage> {
                                           url: e.cover,
                                           width: 72,
                                           height: 96,
-                                          cacheWidth: 300),
+                                          cacheWidth: 300,
+                                          placeholder: const Icon(
+                                              Icons.movie_outlined)),
                                 ),
                                 const SizedBox(width: 14),
                                 Expanded(
@@ -1347,7 +1349,9 @@ class _AddCalendarSheetState extends State<_AddCalendarSheet> {
                                     url: c.cover,
                                     width: 40,
                                     height: 52,
-                                    cacheWidth: 200),
+                                    cacheWidth: 200,
+                                    placeholder:
+                                        const Icon(Icons.movie_outlined)),
                           ),
                           title: Text(c.title),
                           subtitle: Text(c.sub, maxLines: 1),
