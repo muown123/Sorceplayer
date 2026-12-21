@@ -140,6 +140,8 @@ jobs:
               t = t.replace('</dict>', ipad + '</dict>', 1)
               plist.write_text(t)
           EOF
+      - name: KSPlayer 条件注入
+        run: python3 ios_native/inject_ksplayer.py
       - name: 编译未签名 iOS 应用
         run: |
           flutter build ios --release --no-codesign --config-only --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
@@ -478,12 +480,8 @@ jobs:
               val fix = {
                   val androidExt = p.extensions.findByName("android")
                   if (androidExt != null) {
-                      try {
-                          androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36)
-                      } catch (e: Exception) {}
-                      try {
-                          androidExt.javaClass.getMethod("compileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36)
-                      } catch (e: Exception) {}
+                      try { androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36) } catch (e: Exception) {}
+                      try { androidExt.javaClass.getMethod("setCompileSdk", Int::class.javaPrimitiveType).invoke(androidExt, 36) } catch (e: Exception) {}
                   }
               }
               if (p.state.executed) fix() else p.afterEvaluate { fix() }
