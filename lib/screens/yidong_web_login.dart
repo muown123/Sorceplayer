@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../services/cloud_drives.dart';
+import '../widgets/web_login_fit.dart';
 
 /// 移动云盘网页短信登录（仿截图）：WebView 打开 yun.139.com
 /// 官方登录页，用户短信/账号登录后，在页内 hook fetch/XHR
@@ -100,9 +101,11 @@ class _YidongWebLoginPageState extends State<YidongWebLoginPage> {
             : NavigationDecision.prevent;
       },
       onPageFinished: (_) async {
+        await applyWebLoginFit(_controller);
         await _inject();
         if (!_busy && !_done) _tryCapture(auto: true);
       },
+      onUrlChange: (_) => applyWebLoginFit(_controller),
       onWebResourceError: (e) {
         if (e.isForMainFrame == true && mounted && !_done) {
           setState(() => _status =

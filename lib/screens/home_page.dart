@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/option_sheet.dart';
+import '../widgets/swipe_delete.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -83,11 +84,18 @@ class _HomePageState extends State<HomePage> {
     // Emby 独立分类：先迁移旧订阅里的服务器（搬走不丢），
     // 点播源列表不再出现 Emby/Jellyfin。
     await Store.loadEmbyServers();
-    final subs = await Store.loadSubscriptions();
-    final lives = await Store.loadLiveSources();
-    final history = await Store.loadHistory();
-    final favorites = await Store.loadFavorites();
-    await _loadExtra();
+    // 五路本地读取并行，不再串行等盘
+    final loaded = await Future.wait<dynamic>([
+      Store.loadSubscriptions(),
+      Store.loadLiveSources(),
+      Store.loadHistory(),
+      Store.loadFavorites(),
+      _loadExtra(),
+    ]);
+    final subs = loaded[0] as List<Subscription>;
+    final lives = loaded[1] as List<Subscription>;
+    final history = loaded[2] as List<WatchHistory>;
+    final favorites = loaded[3] as List<Favorite>;
     if (!mounted) return;
     setState(() {
       _subs = subs;
@@ -1259,24 +1267,28 @@ class _HomePageState extends State<HomePage> {
       await _moveToGroup(i, isLive);
     } else if (v == 'delete') {
       if (!mounted) return;
+      if (!isLive) {
+        // 订阅删除与概览同一入口：二次确认写清级联清理
+        // （变量/Cookie/账号/分组/检测/引用网盘退出）。
+        final report =
+            await confirmAndDeleteSubscription(context, list[i]);
+        if (report == null || !mounted) return;
+        _siteCounts.remove(list[i].url);
+        await _load();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+              content:
+                  Text('已删除「${list[i].name}」（清理：${report.summary}）')));
+        }
+        return;
+      }
       final ok = await confirmDelete(context,
-          title: isLive ? '删除直播源' : '删除订阅',
-          content:
-              '删除「${list[i].name}」？${isLive ? '该直播源' : '该订阅及其全部站点'}将从列表移除，之后需重新添加。');
+          title: '删除直播源',
+          content: '删除「${list[i].name}」？该直播源将从列表移除，之后需重新添加。');
       if (!ok || !mounted) return;
       final next = [...list]..removeAt(i);
-      setState(() {
-        if (isLive) {
-          _lives = next;
-        } else {
-          _subs = next;
-        }
-      });
-      if (isLive) {
-        await Store.saveLiveSources(next);
-      } else {
-        await Store.saveSubscriptions(next);
-      }
+      setState(() => _lives = next);
+      await Store.saveLiveSources(next);
     } else {
       await _manageSource(list, i, v, isLive);
     }
@@ -1566,10 +1578,14 @@ class _HomePageState extends State<HomePage> {
     VoidCallback? onTap,
     VoidCallback? onLongPress,
     Widget? menu,
+    Future<void> Function()? onSwipeDelete,
+    String? swipeKey,
   }) {
     final cs = Theme.of(context).colorScheme;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
+    final card = Container(
+      margin: onSwipeDelete == null
+          ? const EdgeInsets.only(bottom: 10)
+          : EdgeInsets.zero,
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(20),
@@ -1609,6 +1625,13 @@ class _HomePageState extends State<HomePage> {
         onTap: onTap,
         onLongPress: onLongPress,
       ),
+    );
+    if (onSwipeDelete == null) return card;
+    return SwipeDelete(
+      key: swipeKey == null ? null : ValueKey(swipeKey),
+      margin: const EdgeInsets.only(bottom: 10),
+      onDelete: onSwipeDelete,
+      child: card,
     );
   }
 
@@ -1885,6 +1908,13 @@ class _HomePageState extends State<HomePage> {
           : RefreshIndicator(
               onRefresh: _load,
               child: ListView(
+                // 上滑跳位修复（2026-12-21）：首项概览区约750高、
+                // 行卡约76高，高度差极大。默认 cacheExtent 250 时
+                // 子项离开缓存区即回收，SliverList 按平均高度估算
+                // 滚动偏移，上滑收底栏触发整页重排时估算修正，
+                // 页面跳到别的位置。加大缓存保住全部子项的真实
+                // 高度，不再估算。本页子项至多百余行，全建可接受。
+                cacheExtent: 10000,
                 padding: centeredPadding(context, maxWidth: 980, top: 6), // 底栏留白
                 children: [
                   SourceOverviewSection(onChanged: _load),
@@ -1924,9 +1954,10 @@ class _HomePageState extends State<HomePage> {
                               selected: _filter == f,
                               onSelected: (_) => setState(() {
                                 _filter = f;
-                                // 单独切到「管理」时直接展开盒子，
-                                // 不然整页只剩一个收起的盒子。
-                                if (f == '管理') _manageExpanded = true;
+                                // 底部「管理」默认收起（2026-12-21）：
+                                // 切分类一律收起，点管理盒子标题才展开。
+                                // 本页 IndexedStack 保活，不重置会一直展开。
+                                _manageExpanded = false;
                                 // 单独切到某分类时展开它，
                                 // 不然整页只剩一个收起的标题。
                                 _collapsed.remove(f);
@@ -2034,6 +2065,8 @@ class _HomePageState extends State<HomePage> {
                               pinned: _subs[i].pinned,
                               enabled: _subs[i].enabled),
                         ),
+                        swipeKey: 'sub-${_subs[i].url}',
+                        onSwipeDelete: () => _subMenuAction(i, false, 'delete'),
                       ),
                     ],
                     ],
@@ -2099,6 +2132,8 @@ class _HomePageState extends State<HomePage> {
                               pinned: _lives[i].pinned,
                               enabled: _lives[i].enabled),
                         ),
+                        swipeKey: 'live-${_lives[i].url}',
+                        onSwipeDelete: () => _subMenuAction(i, true, 'delete'),
                       ),
                     ],
                     ],
@@ -2155,6 +2190,9 @@ class _HomePageState extends State<HomePage> {
                             itemBuilder: (_) => sourceMenuItems(
                                 pinned: e.pinned, enabled: e.enabled),
                           ),
+                          swipeKey: 'media-${kind.name}-${e.origin}',
+                          onSwipeDelete: () =>
+                              _mediaMenuAction(kind, e, 'delete'),
                           // 听书源直接进独立听书页，不落小说页。
                           onTap: () => e.enabled
                               ? Navigator.push(
@@ -2222,6 +2260,7 @@ class _SiteListPage extends StatefulWidget {
 
 
 class _SiteListPageState extends State<_SiteListPage> {
+  late List<Site> _sites = widget.sites;
   final Map<int, SourceCheckResult> _results = {};
   bool _hideFailed = false;
   // 分组默认：未分组展开、其余分组收起（2026-12-21），点标题切换。
@@ -2241,10 +2280,29 @@ class _SiteListPageState extends State<_SiteListPage> {
       })> _prefs = {};
   List<SourceGroup> _groups = [];
 
+  /// 歌单式单源引用（概览「加入分组」写的）：与旧单字段
+  /// 站点偏好 group 是同一分组实体，分段显示两者都认，
+  /// 避免概览加了分组、这里却显示未分组。
+  List<GroupMember> _members = [];
+
   ({bool pinned, bool enabled, String name, String remark, String group})
       _pref(Site site) =>
           _prefs[Store.sitePrefKey(widget.sub.url, site)] ??
           (pinned: false, enabled: true, name: '', remark: '', group: '');
+
+  /// 站点的显示分组：旧单字段优先，没有则取单源引用里的第一个。
+  String _siteGroupOf(Site site) {
+    final g = _pref(site).group;
+    if (g.isNotEmpty) return g;
+    for (final m in _members) {
+      if (m.subUrl == widget.sub.url &&
+          m.siteKey == site.key &&
+          m.api == site.api) {
+        return m.group;
+      }
+    }
+    return '';
+  }
 
   /// 显示顺序：置顶在前、禁用沉底，其余保持订阅原序。
   /// 缓存结果：itemBuilder 每行都取 _order，98 站订阅若每行
@@ -2255,9 +2313,9 @@ class _SiteListPageState extends State<_SiteListPage> {
     if (_orderCache != null && identical(_orderPrefsRef, _prefs)) {
       return _orderCache!;
     }
-    final idx = List.generate(widget.sites.length, (i) => i);
+    final idx = List.generate(_sites.length, (i) => i);
     int rank(int i) {
-      final p = _pref(widget.sites[i]);
+      final p = _pref(_sites[i]);
       return !p.enabled ? 2 : (p.pinned ? 0 : 1);
     }
 
@@ -2278,14 +2336,17 @@ class _SiteListPageState extends State<_SiteListPage> {
     Store.loadGroups().then((v) {
       if (mounted) setState(() => _groups = v);
     });
+    Store.loadGroupMembers().then((v) {
+      if (mounted) setState(() => _members = v);
+    });
     Store.loadHideFailedSubs().then((v) {
       if (mounted) setState(() => _hideFailed = v.contains(widget.sub.url));
     });
     SourceChecker.loadAll().then((all) {
       if (!mounted) return;
       setState(() {
-        for (var i = 0; i < widget.sites.length; i++) {
-          final r = all[SourceChecker.keyOf(widget.sub.url, widget.sites[i])];
+        for (var i = 0; i < _sites.length; i++) {
+          final r = all[SourceChecker.keyOf(widget.sub.url, _sites[i])];
           if (r != null) _results[i] = r;
         }
       });
@@ -2313,7 +2374,8 @@ class _SiteListPageState extends State<_SiteListPage> {
       return;
     }
     if (action == 'group') {
-      final picked = await pickGroup(context, current: cur.group);
+      final oldGroup = _siteGroupOf(site);
+      final picked = await pickGroup(context, current: oldGroup);
       if (picked == null || !mounted) return;
       final next = (
         pinned: cur.pinned,
@@ -2325,8 +2387,28 @@ class _SiteListPageState extends State<_SiteListPage> {
       final key = Store.sitePrefKey(widget.sub.url, site);
       setState(() => _prefs = {..._prefs, key: next});
       await Store.saveSitePref(key, next);
+      // 单源引用表同步：选了分组就补一条引用（计数去重，
+      // 不会算两次）；选未分组则删掉原显示分组那条引用。
+      // 其他分组的引用不动（概览可多组共存）。
+      final member = GroupMember(
+          group: picked,
+          subUrl: widget.sub.url,
+          siteKey: site.key,
+          api: site.api,
+          name: cur.name.isEmpty ? site.name : cur.name);
+      if (picked.isNotEmpty) {
+        await Store.addGroupMember(member);
+      } else if (oldGroup.isNotEmpty) {
+        await Store.removeGroupMember(member.copyWith(group: oldGroup));
+      }
       final groups = await Store.loadGroups();
-      if (mounted) setState(() => _groups = groups);
+      final members = await Store.loadGroupMembers();
+      if (mounted) {
+        setState(() {
+          _groups = groups;
+          _members = members;
+        });
+      }
       return;
     }
     final next = action == 'pin'
@@ -2356,12 +2438,12 @@ class _SiteListPageState extends State<_SiteListPage> {
   Future<void> _persistResults() async {
     final all = await SourceChecker.loadAll();
     for (final e in _results.entries) {
-      all[SourceChecker.keyOf(widget.sub.url, widget.sites[e.key])] = e.value;
+      all[SourceChecker.keyOf(widget.sub.url, _sites[e.key])] = e.value;
     }
     await SourceChecker.saveAll(all);
   }
 
-  /// 批量检测：单站 20 秒、多队列并发、进度可取消，
+  /// 批量检测：单站最多 15 秒、多队列并发、进度可取消，
   /// 探针模式不弹验证/授权窗，命中标黄。结果持久化，
   /// 下次进订阅直接看上次状态。
   Future<void> _checkAll() async {
@@ -2375,8 +2457,8 @@ class _SiteListPageState extends State<_SiteListPage> {
     final totalSw = Stopwatch()..start();
     var lastPaintMs = 0;
     await SourceChecker.checkAll(
-      widget.sites,
-      enabledOf: (i) => _pref(widget.sites[i]).enabled,
+      _sites,
+      enabledOf: (i) => _pref(_sites[i]).enabled,
       isCancelled: () => _cancel || !mounted,
       onProgress: (done, i, r) {
         _done = done;
@@ -2385,7 +2467,7 @@ class _SiteListPageState extends State<_SiteListPage> {
         // 主线程；节流到 300ms 一刷，最后一个必刷。
         final now = totalSw.elapsedMilliseconds;
         if (mounted &&
-            (done >= widget.sites.length || now - lastPaintMs >= 300)) {
+            (done >= _sites.length || now - lastPaintMs >= 300)) {
           lastPaintMs = now;
           setState(() {});
         }
@@ -2402,18 +2484,38 @@ class _SiteListPageState extends State<_SiteListPage> {
     final secs = (totalSw.elapsedMilliseconds / 1000).toStringAsFixed(1);
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text(_cancel
-            ? '检测已取消：已测 $_done/${widget.sites.length}，可用 $ok，需处理 $warn（$secs 秒）'
-            : '检测完成：可用 $ok · 需处理 $warn / ${widget.sites.length}（$secs 秒）')));
+            ? '检测已取消：已测 $_done/${_sites.length}，可用 $ok，需处理 $warn（$secs 秒）'
+            : '检测完成：可用 $ok · 需处理 $warn / ${_sites.length}（$secs 秒）')));
   }
 
   Future<void> _checkOne(int i) async {
     setState(() => _inFlight.add(i));
-    final r = await SourceChecker.checkOne(widget.sites[i],
-        enabled: _pref(widget.sites[i]).enabled);
+    final r = await SourceChecker.checkOne(_sites[i],
+        enabled: _pref(_sites[i]).enabled);
     _results[i] = r;
     _inFlight.remove(i);
     await _persistResults();
     if (mounted) setState(() {});
+  }
+
+  /// 左滑/菜单删除单个源：二次确认后记入已删名单，
+  /// 刷新订阅不复活（见 Store.deleteSite）。
+  Future<void> _deleteSite(Site site) async {
+    final deleted = await confirmAndDeleteSite(context, widget.sub, site,
+        displayName: _pref(site).name);
+    if (!deleted || !mounted) return;
+    setState(() {
+      _sites = _sites.where((x) => x != site).toList();
+      _orderCache = null;
+      // 检测结果按下标存，删行后下标错位，整表清掉重测。
+      _results.clear();
+      _inFlight.clear();
+    });
+    await Store.saveSubSiteCount(widget.sub.url, _sites.length);
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已删除源「${site.name}」，刷新订阅不会回来')));
+    }
   }
 
   /// 一键禁用全部失效源（红标；黄标需验证的不动）。
@@ -2421,7 +2523,7 @@ class _SiteListPageState extends State<_SiteListPage> {
     final failed = [
       for (final e in _results.entries)
         if (e.value.status == SourceCheckStatus.failed &&
-            _pref(widget.sites[e.key]).enabled)
+            _pref(_sites[e.key]).enabled)
           e.key
     ];
     if (failed.isEmpty) return;
@@ -2443,7 +2545,7 @@ class _SiteListPageState extends State<_SiteListPage> {
     );
     if (ok != true || !mounted) return;
     for (final i in failed) {
-      final site = widget.sites[i];
+      final site = _sites[i];
       final cur = _pref(site);
       final next = (
         pinned: cur.pinned,
@@ -2472,7 +2574,7 @@ class _SiteListPageState extends State<_SiteListPage> {
 
   @override
   Widget build(BuildContext context) {
-    final sites = widget.sites;
+    final sites = _sites;
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.sub.name),
@@ -2502,7 +2604,7 @@ class _SiteListPageState extends State<_SiteListPage> {
                       value: sites.isEmpty ? null : _done / sites.length),
                   const SizedBox(height: 6),
                   Text(_checking
-                      ? '检测中 $_done/${sites.length}…（单站最多 20 秒，可取消）'
+                      ? '检测中 $_done/${sites.length}…（单站最多 15 秒，可取消）'
                       : '可用 ${_results.values.where((r) => r.ok).length} · '
                           '需处理 ${_results.values.where((r) => r.status == SourceCheckStatus.needAction).length} · '
                           '失效 ${_results.values.where((r) => r.status == SourceCheckStatus.failed).length} / 共 ${sites.length}'),
@@ -2528,12 +2630,13 @@ class _SiteListPageState extends State<_SiteListPage> {
             child: Builder(builder: (ctx) {
               final order = _visibleOrder;
               final hasGroups =
-                  order.any((i) => _pref(sites[i]).group.isNotEmpty);
+                  order.any((i) => _siteGroupOf(sites[i]).isNotEmpty);
               // 有单源分组时按分组分段显示（未分组最后），
-              // 段内仍是置顶/禁用沉底顺序。
+              // 段内仍是置顶/禁用沉底顺序。旧单字段与单源
+              // 引用同一口径（_siteGroupOf）。
               final sections = hasGroups
                   ? groupSections(order, _groups,
-                      (i) => _pref(sites[i]).group)
+                      (i) => _siteGroupOf(sites[i]))
                   : [('', order)];
               final rows = <Object>[
                 for (final (gname, idxs) in sections) ...[
@@ -2591,8 +2694,11 @@ class _SiteListPageState extends State<_SiteListPage> {
                       : Theme.of(ctx).colorScheme.onSurfaceVariant;
                   // 每源独立边框卡（2026-12-21 参考图）：明显描边+
                   // 圆角+轻阴影，卡间距隔开，开关/三点保留。
-                  return Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 5, 16, 5),
+                  return SwipeDelete(
+                    key: ValueKey('site-${site.key}|${site.api}'),
+                    borderRadius: 18,
+                    margin: const EdgeInsets.fromLTRB(16, 5, 16, 5),
+                    onDelete: () => _deleteSite(site),
                     child: Opacity(
                     opacity: pref.enabled ? 1 : 0.55,
                     child: Container(
@@ -2706,7 +2812,9 @@ class _SiteListPageState extends State<_SiteListPage> {
                               icon: const Icon(Icons.more_vert),
                               onSelected: (v) => v == 'recheck'
                                   ? _checkOne(i)
-                                  : _togglePref(site, v),
+                                  : v == 'delete'
+                                      ? _deleteSite(site)
+                                      : _togglePref(site, v),
                               itemBuilder: (_) => [
                                 const PopupMenuItem(
                                     value: 'recheck', child: Text('重新检测')),
@@ -2724,6 +2832,8 @@ class _SiteListPageState extends State<_SiteListPage> {
                                     value: 'toggle',
                                     child:
                                         Text(pref.enabled ? '禁用' : '启用')),
+                                const PopupMenuItem(
+                                    value: 'delete', child: Text('删除源')),
                               ],
                             ),
                         ],

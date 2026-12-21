@@ -796,7 +796,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                 const Padding(
                   padding: EdgeInsets.fromLTRB(16, 8, 16, 12),
                   child: Text(
-                    '播放中也可在右下「更多」里手动换内核；失败只在已注入的 MPV/系统间自动切换，Emby 直链优先 MPV。',
+                    '播放中也可在右下「更多」里手动换内核；失败按 KSPlayer→MPV→系统自动切换，Emby 直链 iOS 默认 KSPlayer。',
                     style: TextStyle(fontSize: 12),
                   ),
                 ),

@@ -833,6 +833,8 @@ class _SearchPageState extends State<SearchPage> {
                       ? placeholder
                       : CoverImage(
                           url: vod.pic,
+                          // 封面假地址/404 时从首集直链截帧（瑟瑟.db）
+                          videoUrl: vod.coverVideoUrl,
                           headers: vod.picHeaders,
                           width: double.infinity,
                           fit: BoxFit.cover,

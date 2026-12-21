@@ -318,6 +318,16 @@ class _PlayerPageState extends State<PlayerPage>
   bool _openedOnce = false; // 首开用进入方向，之后切集用切换方向
   Size _lastVideoSize = Size.zero; // 横竖屏实时判定基线
   bool _manualOrientation = false; // 用户手动转屏后本集不再自动转
+  // 方向请求串行链：iOS 上旋转动画未结束就叠发下一次
+  // setPreferredOrientations（或在 pop 动画/dispose 里发），
+  // 窗口几何更新会丢，Flutter 还按旧方向尺寸布局、整屏被
+  // 拉伸压扁且卡住（2026-12-21 用户截图）。所有方向请求
+  // 排队执行、等窗口尺寸真的变到目标方向再发下一步。
+  Future<void> _orientationChain = Future<void>.value();
+  String _lastOrientationKey = ''; // 上次已请求的方向集合，去重
+  bool _orientationRestoredForExit = false; // 退出前已恢复，dispose 不再叠发
+  bool _orientationToggling = false; // 手动转屏在途，防连点叠发
+  bool _exiting = false; // 退出流程在途，防重复 pop
   DateTime? _bufferingSince; // 网盘限速提示：缓冲开始时刻
   DateTime? _lastNetLimitHintAt;
   Duration _lastBufferedEnd = Duration.zero;
@@ -360,6 +370,7 @@ class _PlayerPageState extends State<PlayerPage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _landscape = _viewIsLandscape;
     _episode = widget.episode;
     _url = widget.url;
     _headers = widget.headers;
@@ -371,7 +382,7 @@ class _PlayerPageState extends State<PlayerPage>
     _resetCandidateTracking(1 + widget.fallbacks.length);
     _lineIdx = widget.lineIndex;
     _epIdx = widget.episodeIndex;
-    if (widget.resolveOnOpen) _gestureHint = '正在解析播放地址…';
+    // 开播只显示加载圈圈，不显示解析/连接等文字提示。
     // 网速/时钟采样从进页就开始（不等起播完成）：500ms 一采，
     // 控制栏显隐都不停，左上角网速常驻；显示快照每四拍
     // （2 秒）才更新，再放慢一倍，采样节奏不变、平滑加重。
@@ -438,8 +449,7 @@ class _PlayerPageState extends State<PlayerPage>
       }
     } else if (!_controls.followRotation) {
       // 不跟随旋转：锁竖屏，转屏按钮手动切横屏
-      unawaited(SystemChrome.setPreferredOrientations(
-          [DeviceOrientation.portraitUp]));
+      unawaited(_applyOrientationMode('portrait'));
     }
     // 弹幕后台拉，与起播并行，不挡首帧；直播跳过
     unawaited(_loadDanmaku());
@@ -921,7 +931,7 @@ class _PlayerPageState extends State<PlayerPage>
       return const SizedBox.shrink();
     }
     final row = Padding(
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
+      padding: const EdgeInsets.fromLTRB(12, 0, 4, 0),
       child: Align(
         alignment: Alignment.centerLeft,
         child: Wrap(
@@ -1020,14 +1030,111 @@ class _PlayerPageState extends State<PlayerPage>
           ],
       };
 
+  /// 当前窗口逻辑尺寸（方向判定的唯一依据，不靠缓存的 bool）。
+  Size get _viewLogicalSize {
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) return Size.zero;
+    final view = views.first;
+    final dpr = view.devicePixelRatio == 0 ? 1.0 : view.devicePixelRatio;
+    return Size(view.physicalSize.width / dpr,
+        view.physicalSize.height / dpr);
+  }
+
+  bool get _viewIsLandscape {
+    final s = _viewLogicalSize;
+    return s.width > s.height;
+  }
+
+  bool get _isTabletView => _viewLogicalSize.shortestSide >= 600;
+
+  /// 自由旋转的方向集合。iPhone 的 Info.plist 不含倒置竖屏，
+  /// 旧代码用 DeviceOrientation.values 把 portraitDown 也塞
+  /// 进去，iOS 几何更新对不支持的方向处理异常、窗口尺寸
+  /// 卡在旧方向整屏拉伸；iPhone 只给竖+双横，平板才四方向。
+  List<DeviceOrientation> get _freeOrientations => _isTabletView
+      ? DeviceOrientation.values
+      : const [
+          DeviceOrientation.portraitUp,
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ];
+
+  /// 等窗口尺寸真的变到目标方向（旋转动画约 300ms，上限
+  /// 700ms 超时放行，不无限等旋转锁等情况）。
+  Future<bool> _waitViewOrientation(bool landscape) async {
+    for (var i = 0; i < 14; i++) {
+      final s = _viewLogicalSize;
+      if (s.width > 0 &&
+          s.height > 0 &&
+          s.width != s.height &&
+          (s.width > s.height) == landscape) {
+        return true;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    return false;
+  }
+
+  /// 串行发方向请求：排队执行、相同集合且已在目标方向时
+  /// 去重跳过、等尺寸变到位（没变到补发一次）再切系统栏
+  /// 模式。防多次来回切换/切集重复请求叠发把 iOS 窗口
+  /// 几何更新弄丢、界面按旧尺寸拉伸卡住。
+  Future<void> _setOrientations(List<DeviceOrientation> orientations,
+      {bool? expectLandscape, SystemUiMode? uiMode, bool force = false}) {
+    final key = orientations.map((e) => e.name).join(',');
+    final task = _orientationChain.then((_) async {
+      if (!force &&
+          key == _lastOrientationKey &&
+          (expectLandscape == null ||
+              _viewIsLandscape == expectLandscape)) {
+        if (uiMode != null) {
+          await SystemChrome.setEnabledSystemUIMode(uiMode);
+        }
+        return;
+      }
+      _lastOrientationKey = key;
+      await SystemChrome.setPreferredOrientations(orientations);
+      if (expectLandscape != null &&
+          !await _waitViewOrientation(expectLandscape)) {
+        // 尺寸没跟上：补发一次同样的请求再等一轮
+        await SystemChrome.setPreferredOrientations(orientations);
+        await _waitViewOrientation(expectLandscape);
+      }
+      if (uiMode != null) {
+        await SystemChrome.setEnabledSystemUIMode(uiMode);
+      }
+      if (mounted) setState(() => _landscape = _viewIsLandscape);
+    });
+    _orientationChain = task.then((_) {}, onError: (_) {});
+    return task;
+  }
+
+  /// 退出播放前恢复方向：先强制竖屏并等窗口尺寸变回竖屏，
+  /// 再放开自由旋转（之后用户转手机详情页仍可横屏），最后
+  /// 才 pop。旧代码只在 dispose 里设全部方向，pop 动画已
+  /// 开始、请求又不强制竖屏，详情页保持横屏尺寸被压扁。
+  /// 平板不强制竖屏，只放开四方向。
+  Future<void> _restoreOrientationForExit() async {
+    if (_isTabletView) {
+      await _setOrientations(DeviceOrientation.values,
+          uiMode: SystemUiMode.edgeToEdge, force: true);
+    } else {
+      await _setOrientations(const [DeviceOrientation.portraitUp],
+          expectLandscape: false, force: true);
+      await _setOrientations(_freeOrientations,
+          uiMode: SystemUiMode.edgeToEdge, force: true);
+    }
+    _orientationRestoredForExit = true;
+  }
+
   /// 按界面偏好方向模式转屏。videoAspect 需视频尺寸，拿不到不动。
   Future<void> _applyOrientationMode(String mode, {Size? videoSize}) async {
     switch (mode) {
       case 'forceLandscape':
         _landscape = true;
-        await SystemChrome.setPreferredOrientations(_landscapeOrientations);
-        await SystemChrome.setEnabledSystemUIMode(
-            SystemUiMode.immersiveSticky);
+        await _setOrientations(_landscapeOrientations,
+            expectLandscape: true,
+            uiMode: SystemUiMode.immersiveSticky);
       case 'videoAspect':
         final size = videoSize ?? _video?.value.size;
         if (size == null || size.width <= 0 || size.height <= 0) return;
@@ -1037,14 +1144,13 @@ class _PlayerPageState extends State<PlayerPage>
           await _applyOrientationMode('portrait');
         }
       case 'followDevice':
-        _landscape = false;
-        await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
-        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+        await _setOrientations(_freeOrientations,
+            uiMode: SystemUiMode.edgeToEdge);
+        _landscape = _viewIsLandscape;
       case 'portrait':
         _landscape = false;
-        await SystemChrome.setPreferredOrientations(
-            [DeviceOrientation.portraitUp]);
-        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+        await _setOrientations(const [DeviceOrientation.portraitUp],
+            expectLandscape: false, uiMode: SystemUiMode.edgeToEdge);
       default: // unchanged
         break;
     }
@@ -1405,19 +1511,16 @@ class _PlayerPageState extends State<PlayerPage>
     var isRemux = false;
     String? remuxSourceUrl; // prepare 的源地址（查被丢弃音轨用）
     KernelVideoController? controller;
-    // 内核：播放中手动选优先；Emby 直链（/stream 直放，
-    // 含 sorceRemux 的 mkv/ts 直链）优先 MPV——libmpv 直放
-    // 原文件免本地重封装、免系统内核格式/DTS 无声失败，
-    // 旧版系统内核先失败再切 MPV，白等一轮初始化超时；
-    // Emby 转码清单（master.m3u8）仍走设置默认（系统硬解
-    // HLS 更稳），失败再自动切 MPV。其余走设置默认。
-    // 失败自动切换时 kernelsTried 记已试过的，只在已注入
-    // 内核间切（MPV↔系统），不进未注入的 KS/Aether。
+    // 内核：播放中手动选优先；Emby 直链（/stream 直放）
+    // iOS 默认 KSPlayer（2026-12-21 用户拍板：成熟内核秒播，
+    // AVPlayer 解不了自动落 FFmpeg），未注入构建快速失败
+    // 回退 MPV；安卓/Windows 直链优先 MPV。Emby 转码清单
+    // （master.m3u8）走设置默认。其余走设置默认。
     final embyDirect = _isEmbyStream(url) &&
         !url.toLowerCase().contains('master.m3u8');
     var kernel = _kernelOverride ??
         (embyDirect
-            ? PlayerKernel.mpv
+            ? (Platform.isIOS ? PlayerKernel.ksplayer : PlayerKernel.mpv)
             : await PlayerKernelSetting.ensureLoaded());
     // 本会话已实证该地址 AV1 系统内核解不了：直接 MPV，
     // 不再先撞一次黑屏/报错。手动选了内核则尊重选择。
@@ -1576,10 +1679,21 @@ class _PlayerPageState extends State<PlayerPage>
           });
         }
       }
+      // Emby 直链/转码 token 已在 query（api_key/ApiKey），
+      // 鉴权头再带上会随 .cas 的 302 转发到云盘 CDN，
+      // 部分云盘对陌生 Authorization 直接挂起/403，
+      // 探测（Dart http）正常但 MPV 初始化超时就是它。
+      // 只留 Cookie（反代可能要）给内核。
+      final kernelHeaders = isEmbyStream
+          ? <String, String>{
+              for (final e in headers.entries)
+                if (e.key.toLowerCase() == 'cookie') e.key: e.value,
+            }
+          : headers;
       controller = KernelVideoController(
         kernel: kernel,
         url: playUrl,
-        headers: headers,
+        headers: kernelHeaders,
         isFile: url.startsWith('file://') && !isRemux,
       );
       controller.setSubtitleRenderVisible(!((_extSubCues.isNotEmpty &&
@@ -1600,8 +1714,8 @@ class _PlayerPageState extends State<PlayerPage>
       final initTimeout = isEmbyStream
           ? Duration(
               seconds: url.contains('master.m3u8')
-                  ? (_fallbacks.isNotEmpty ? 12 : 15)
-                  : 10)
+                  ? 15
+                  : 18)
           : _fallbacks.isNotEmpty
               ? const Duration(seconds: 8)
               : const Duration(seconds: 15);
@@ -1860,18 +1974,17 @@ class _PlayerPageState extends State<PlayerPage>
             kernelsTried: kernelsTried);
         return;
       }
-      // 内核自动切换：当前内核起播失败（格式/编码），只在
-      // 本构建已注入的 MPV↔系统之间换没试过的同地址重试，
-      // 保进度；全试过才走候选/报错，报错留真实原因。
-      // KSPlayer/AetherEngine 未注入，自动切换绝不进
-      // （旧版进 Aether→KS 必然未注入失败，候选诊断全被
-      // 「KSPlayer 内核未注入」盖掉，看不出直链/转码真因）。
+      // 内核自动切换：KS→MPV→系统换没试过的同地址重试，
+      // 保进度；全试过才走候选/报错。Aether 未注入不进。
+      // KS 未注入时 MissingPlugin 快速失败，不干等。
       // 手动选的内核也一样兜底，但不改设置默认。
       // Emby 初始化超时不换内核重等同一地址（直链已是 MPV
       // 优先、转码系统/MPV 都等同一冷启动），直接切下一候选。
       if (mounted &&
-          !(_isEmbyStream(url) && _isTimeoutError('$e'))) {
-        const order = [PlayerKernel.mpv, PlayerKernel.system];
+          !(_isEmbyStream(url) &&
+              _isTimeoutError('$e') &&
+              kernel != PlayerKernel.ksplayer)) {
+        const order = [PlayerKernel.ksplayer, PlayerKernel.mpv, PlayerKernel.system];
         PlayerKernel? nextKernel;
         for (final k in order) {
           if (k.autoAvailable && !tried.contains(k)) {
@@ -2928,10 +3041,26 @@ class _PlayerPageState extends State<PlayerPage>
     unawaited(_startPip());
   }
 
+  /// 窗口尺寸变化（旋转完成/分屏等）：_landscape 以实际
+  /// 尺寸为准同步，物理旋转跟随、手动转屏按钮图标都不再
+  /// 和真实方向脱节；MediaQuery/LayoutBuilder 本就会重排，
+  /// 这里只纠正状态位。
+  @override
+  void didChangeMetrics() {
+    super.didChangeMetrics();
+    final landscape = _viewIsLandscape;
+    if (mounted && landscape != _landscape) {
+      setState(() => _landscape = landscape);
+    }
+  }
+
   /// 返回退出：正在播且 PiP 可用（已就绪或 Emby 延迟待 setup）
   /// 时先进 PiP 再退出页面，小窗继续播；否则正常返回。
-  /// 开关关/暂停/无 PiP 地址不拦截。
+  /// 开关关/暂停/无 PiP 地址不拦截。pop 前先把方向恢复
+  /// 竖屏并等窗口尺寸变到位，详情页不再按横屏尺寸拉伸。
   Future<void> _exitWithPip() async {
+    if (_exiting) return;
+    _exiting = true;
     final v = _video;
     // Emby 延迟 PiP 未 ready 也走 _startPip（内部先 setup 再 start）
     final canPip =
@@ -2941,6 +3070,8 @@ class _PlayerPageState extends State<PlayerPage>
       // 等 PiP 窗口起来再退页面，立刻 pop 会取消 PiP 启动
       await Future<void>.delayed(const Duration(milliseconds: 350));
     }
+    if (!mounted) return;
+    await _restoreOrientationForExit();
     if (!mounted) return;
     _allowPop = true;
     Navigator.pop(context);
@@ -3658,23 +3789,13 @@ class _PlayerPageState extends State<PlayerPage>
     HlsProxy.prefetchAtTime(target.inMilliseconds / 1000.0);
   }
 
-  void _hint(String text) {
-    _hintTimer?.cancel();
-    _hintTimer = null;
-    setState(() => _gestureHint = text);
-  }
+  /// 播放提示文字全关（用户 2026-12-21）：系统失败切换 MPV、
+  /// 连接候选、探测、重试等一律不显示，只保留加载圈。
+  /// 保留方法签名供各调用点照常调用，内部不做任何显示；
+  /// _gestureHint 恒为 null，依赖它内容自清除的检查自动失效。
+  void _hint(String text) {}
 
-  /// 短提示：最多停留 2.5 秒自动消失（切换内核等）。
-  /// 旧版切换提示一直挂到起播成功/失败，初始化等 15–25 秒
-  /// 就遮画面那么久；现在到时自收，缓冲指示照常显示进度。
-  void _hintTransient(String text) {
-    _hint(text);
-    _hintTimer = Timer(const Duration(milliseconds: 2500), () {
-      if (mounted && _gestureHint == text) {
-        setState(() => _gestureHint = null);
-      }
-    });
-  }
+  void _hintTransient(String text) {}
 
   void _clearHint() {
     _hintTimer?.cancel();
@@ -3759,25 +3880,51 @@ class _PlayerPageState extends State<PlayerPage>
     }
     _video?.removeListener(_onTick);
     _video?.dispose();
-    SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    // 正常退出已在 pop 前恢复方向，这里不再叠发（pop 动画/
+    // dispose 期间发方向请求正是详情页拉伸卡住的成因之一）；
+    // 只有页面被异常移除、没走退出流程时才兜底锁回竖屏。
+    if (!_orientationRestoredForExit) {
+      SystemChrome.setPreferredOrientations(_isTabletView
+          ? DeviceOrientation.values
+          : const [DeviceOrientation.portraitUp]);
+    }
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
   }
 
   bool _landscape = false;
+
+  /// 手动转屏：目标方向按窗口实际尺寸取反（不靠可能脱节
+  /// 的 _landscape），连点在途直接忽略；切回竖屏先强制
+  /// 竖屏等尺寸变到位，跟随旋转开时再放开自由旋转——旧
+  /// 代码切回时直接设全部方向，界面根本不转回竖屏，用户
+  /// 再转手机就和窗口尺寸打架整屏拉伸。
   Future<void> _toggleFullscreen() async {
+    if (_orientationToggling) return;
+    _orientationToggling = true;
     _manualOrientation = true;
-    _landscape = !_landscape;
-    if (_landscape) {
-      await SystemChrome.setPreferredOrientations(_landscapeOrientations);
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-    } else {
-      await SystemChrome.setPreferredOrientations(_controls.followRotation
-          ? DeviceOrientation.values
-          : [DeviceOrientation.portraitUp]);
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    try {
+      final targetLandscape = !_viewIsLandscape;
+      _landscape = targetLandscape;
+      if (targetLandscape) {
+        await _setOrientations(_landscapeOrientations,
+            expectLandscape: true,
+            uiMode: SystemUiMode.immersiveSticky,
+            force: true);
+      } else {
+        await _setOrientations(const [DeviceOrientation.portraitUp],
+            expectLandscape: false,
+            uiMode: SystemUiMode.edgeToEdge,
+            force: true);
+        if (_controls.followRotation) {
+          await _setOrientations(_freeOrientations,
+              uiMode: SystemUiMode.edgeToEdge, force: true);
+        }
+      }
+    } finally {
+      _orientationToggling = false;
     }
-    if (mounted) setState(() {});
+    if (mounted) setState(() => _landscape = _viewIsLandscape);
   }
 
   /// 后台拉当前集弹幕（影视/短剧都走标题+集数匹配）；
@@ -4005,7 +4152,7 @@ class _PlayerPageState extends State<PlayerPage>
               textAlign: TextAlign.center,
               style: TextStyle(
                   color: Colors.white.withValues(alpha: opacity),
-                  fontSize: 19 * scale,
+                  fontSize: 24 * scale,
                   height: 1.3,
                   fontWeight: FontWeight.w600)),
         ),
@@ -4021,7 +4168,7 @@ class _PlayerPageState extends State<PlayerPage>
                 textAlign: TextAlign.center,
                 style: TextStyle(
                     color: Colors.white70.withValues(alpha: opacity),
-                    fontSize: 14 * scale,
+                    fontSize: 17 * scale,
                     height: 1.25)),
           ),
         ],
@@ -4783,9 +4930,9 @@ class _PlayerPageState extends State<PlayerPage>
                         subtitle: k.desc,
                         checked: _kernelOverride != null && _activeKernel == k,
                         onTap: () => closeThen(() => _switchKernel(k))),
-                note('KSPlayer / AetherEngine 本构建未注入：自动切换不会进它们，'
-                    '手动选会失败并自动回退 MPV/系统。AetherEngine 需 iOS 17.4+，'
-                    '倍速上限 2x。手动选只影响本页，默认内核在设置里改。'),
+                note('Emby 直链 iOS 默认 KSPlayer，失败自动切 MPV/系统；'
+                    'AetherEngine 未注入、需 iOS 17.4+。手动选只影响本页，'
+                    '默认内核在设置里改。'),
               ];
 
           List<Widget> infoPage() => [
@@ -6047,7 +6194,7 @@ class _PlayerPageState extends State<PlayerPage>
                     left: 0,
                     child: IconButton(
                       icon: const Icon(Icons.arrow_back, color: Colors.white),
-                      onPressed: () => Navigator.pop(context),
+                      onPressed: () => unawaited(_exitWithPip()),
                     ),
                   ),
                   Center(
@@ -6089,30 +6236,13 @@ class _PlayerPageState extends State<PlayerPage>
                         child: IconButton(
                           icon:
                               const Icon(Icons.arrow_back, color: Colors.white),
-                          onPressed: () => Navigator.pop(context),
+                          onPressed: () => unawaited(_exitWithPip()),
                         ),
                       ),
-                      // 进入视频等待（解析/连接/起播）不展示网速，
-                      // 起播后顶栏/常驻层再显示。
-                      Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const CircularProgressIndicator(),
-                          if (_gestureHint != null) ...[
-                            const SizedBox(height: 16),
-                            Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 32),
-                              child: Text(_gestureHint!,
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                      color: Colors.white70, fontSize: 13)),
-                            ),
-                          ],
-                        ],
+                      // 开播/解析中：只保留加载圈圈，无文字提示
+                      const Center(
+                        child: CircularProgressIndicator(color: Colors.white),
                       ),
-                    ),
                     ],
                   ))
                 : LayoutBuilder(
@@ -6175,12 +6305,21 @@ class _PlayerPageState extends State<PlayerPage>
             left: 24,
             right: 24,
             bottom: switch (_controls.subtitlePosition) {
-              'lower' => 110.0,
+              'lower' => 130.0,
               'top' => null,
-              _ => 64.0,
+              _ => 84.0,
             },
             top: _controls.subtitlePosition == 'top' ? 56 : null,
             child: IgnorePointer(child: subtitleOverlay),
+          ),
+        // 只在开播/缓冲未出画面时显示加载圈；已出画面后
+        // 播放中缓冲、seek、切集/切内核都不出圈（用户
+        // 2026-12-21 强调），更无任何提示文字。
+        if (!v.value.isInitialized)
+          const IgnorePointer(
+            child: Center(
+              child: CircularProgressIndicator(color: Colors.white),
+            ),
           ),
         // 亮度遮罩（手势模拟，不改系统亮度）
         if (_brightness < 1)
@@ -6513,62 +6652,6 @@ class _PlayerPageState extends State<PlayerPage>
           },
           ),
         ),
-        // 手势/切换提示：小胶囊、限宽，放在画面中上部，
-        // 不与居中的缓冲指示重叠（旧版 16pt 全宽长条压画面）。
-        if (_gestureHint != null)
-          Align(
-            alignment: const Alignment(0, -0.38),
-            child: IgnorePointer(
-              child: Container(
-                constraints: const BoxConstraints(maxWidth: 260),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Text(_gestureHint!,
-                    textAlign: TextAlign.center,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontSize: 13)),
-              ),
-            ),
-          ),
-        if (_switching)
-          const Center(
-              child: IgnorePointer(child: CircularProgressIndicator())),
-        // seek/缓冲指示：转圈+文案，明确在加载而非卡死
-        if (!_switching && (_seeking || v.value.isBuffering))
-          Center(
-            child: IgnorePointer(
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                            strokeWidth: 2, color: Colors.white)),
-                    const SizedBox(width: 10),
-                    Text(
-                        _seeking && _seekTargetCheck != null
-                            ? '跳转到 ${_fmt(_seekTargetCheck!.inSeconds)}…'
-                            : '缓冲中…',
-                        style: const TextStyle(
-                            color: Colors.white, fontSize: 14)),
-                  ],
-                ),
-              ),
-            ),
-          ),
         // 控制栏
         if (_showControls) ...[
           Positioned(
@@ -6596,20 +6679,6 @@ class _PlayerPageState extends State<PlayerPage>
                               style: const TextStyle(
                                   color: Colors.white, fontSize: 13)),
                           const SizedBox(width: 8),
-                        ],
-                        if (_controls.osdEnabled &&
-                            _controls.osdNetSpeed &&
-                            !_switching) ...[
-                          const Icon(Icons.wifi,
-                              size: 15, color: Colors.white),
-                          const SizedBox(width: 4),
-                          Text(_netSpeedLabel,
-                              style: const TextStyle(
-                                  color: Colors.white, fontSize: 13)),
-                          if (!_netMeasuredShown && _netBpsShown > 0)
-                            const Text(' 估算',
-                                style: TextStyle(
-                                    color: Colors.white54, fontSize: 10)),
                         ],
                         // 点击显示控件时左上角信息齐全：帧率/倍速/播放时间
                         // （控制栏隐藏时默认不常驻，见 osdPersistent）
@@ -6645,7 +6714,7 @@ class _PlayerPageState extends State<PlayerPage>
                                 textAlign: TextAlign.center,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                    color: Colors.white, fontSize: 14)),
+                                    color: Colors.white, fontSize: 13)),
                           ),
                         ),
                         if (_controls.osdEnabled &&
@@ -6711,7 +6780,7 @@ class _PlayerPageState extends State<PlayerPage>
                         tooltip: '关闭',
                         icon: const Icon(Icons.close,
                             color: Colors.white, size: 22),
-                        onPressed: () => Navigator.pop(context),
+                        onPressed: () => unawaited(_exitWithPip()),
                       ),
                       if (_controls.buttonVisible('cast'))
                         _customButton('cast', v),
@@ -6746,16 +6815,40 @@ class _PlayerPageState extends State<PlayerPage>
                       if (_controls.buttonVisible('pip') &&
                           _buttonAvailable('pip'))
                         _customButton('pip', v),
-                      if (_controls.buttonVisible('screenshot'))
-                        _customButton('screenshot', v),
                       IconButton(
                         padding: EdgeInsets.zero,
                         constraints:
                             BoxConstraints.tightFor(width: 28, height: 32),
-                        tooltip: '播放设置',
-                        icon: const Icon(Icons.settings_outlined,
+                        tooltip: '书签/章节',
+                        icon: const Icon(Icons.menu_book_outlined,
                             color: Colors.white, size: 22),
-                        onPressed: _showPlaybackSettings,
+                        onPressed: _showSkipMarkSheet,
+                      ),
+                      if (_controls.buttonVisible('screenshot'))
+                        _customButton('screenshot', v),
+                      PopupMenuButton<double>(
+                        padding: EdgeInsets.zero,
+                        tooltip: '倍速',
+                        initialValue: _speed,
+                        onSelected: (sp) async {
+                          await v.setPlaybackSpeed(sp);
+                          if (mounted) setState(() => _speed = sp);
+                          _rememberSpeed(sp);
+                        },
+                        itemBuilder: (ctx) => [
+                          for (final sp in _speeds)
+                            PopupMenuItem(
+                              value: sp,
+                              child: Text(
+                                  '${sp == _speed ? '✓ ' : ''}${_speedLabel(sp)}'),
+                            ),
+                        ],
+                        child: const SizedBox(
+                          width: 28,
+                          height: 32,
+                          child: Icon(Icons.speed,
+                              color: Colors.white, size: 22),
+                        ),
                       ),
                     ],
                     ),
@@ -6803,15 +6896,19 @@ class _PlayerPageState extends State<PlayerPage>
                     ),
                   // 媒体徽标行：右下靠右（1080 FullHD/AVC/AAC/2.0…），
                   // 显示哪些在设置→播放器设置→OSD信息显示→媒体徽标自选
-                  if (_controls.showVideoInfo) _mediaBadgeRow(v),
-                  // 信息行：左流信息，右音轨/字幕/弹幕/更多
+                  // 信息行：左彩色徽标（参考图 HW 信息行位置），
+                  // 右音轨/字幕/弹幕/更多圆圈
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 8, 0),
+                    padding: const EdgeInsets.fromLTRB(4, 0, 8, 0),
                     child: SizedBox(
                       height: 32,
                       child: Row(
                       children: [
-                        const Spacer(),
+                        Expanded(
+                          child: _controls.showVideoInfo
+                              ? _mediaBadgeRow(v)
+                              : const SizedBox.shrink(),
+                        ),
                         _circleBarButton(
                             Icons.graphic_eq, '音轨', _showAudioTracks),
                         _circleBarButton(Icons.subtitles_outlined, '字幕轨',
@@ -6856,32 +6953,6 @@ class _PlayerPageState extends State<PlayerPage>
                               ),
                             ),
                           ),
-                        PopupMenuButton<double>(
-                          padding: EdgeInsets.zero,
-                          tooltip: '倍速',
-                          initialValue: _speed,
-                          onSelected: (sp) async {
-                            await v.setPlaybackSpeed(sp);
-                            if (mounted) setState(() => _speed = sp);
-                            _rememberSpeed(sp);
-                          },
-                          itemBuilder: (ctx) => [
-                            for (final sp in _speeds)
-                              PopupMenuItem(
-                                value: sp,
-                                child: Text(
-                                    '${sp == _speed ? '✓ ' : ''}${_speedLabel(sp)}'),
-                              ),
-                          ],
-                          // 倍速只留仪表盘图标（2026-12-21 截图要求），
-                          // 不显示 1.25x 文字；点开菜单选倍速。
-                          child: const SizedBox(
-                            width: 30,
-                            height: 32,
-                            child: Icon(Icons.speed,
-                                color: Colors.white, size: 20),
-                          ),
-                        ),
                         PopupMenuButton<String>(
                           padding: EdgeInsets.zero,
                           tooltip: '更多',
@@ -6910,6 +6981,9 @@ class _PlayerPageState extends State<PlayerPage>
                                 break;
                               case 'skipMark':
                                 _showSkipMarkSheet();
+                                break;
+                              case 'settings':
+                                _showPlaybackSettings();
                                 break;
                               default:
                                 if (action.startsWith('quality:')) {
@@ -6946,6 +7020,8 @@ class _PlayerPageState extends State<PlayerPage>
                             if (widget.record)
                               const PopupMenuItem(
                                   value: 'skipMark', child: Text('跳过标记')),
+                            const PopupMenuItem(
+                                value: 'settings', child: Text('播放设置')),
                             const PopupMenuDivider(),
                             for (final k in PlayerKernel.values)
                               if (k.available)
@@ -6960,85 +7036,9 @@ class _PlayerPageState extends State<PlayerPage>
                       ),
                     ),
                   ),
-                  // 播放行（进度条上方）：锁 | 上集/播放暂停/下集 | 选集
-                  Row(
-                    children: [
-                      IconButton(
-                        padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(width: 32, height: 32),
-                        tooltip: '锁定',
-                        icon:
-                            const Icon(Icons.lock_open, color: Colors.white),
-                        onPressed: () => setState(() {
-                          _locked = true;
-                          _showControls = false;
-                        }),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(width: 32, height: 32),
-                        tooltip: '上一集',
-                        icon: Icon(Icons.skip_previous,
-                            color:
-                                _hasPrev ? Colors.white : Colors.white38,
-                            size: 30),
-                        onPressed: _hasPrev
-                            ? () => _playEpisode(_lineIdx, _epIdx - 1)
-                            : null,
-                      ),
-                      GestureDetector(
-                        onLongPress: _controls.longPressPlayPauseExit
-                            ? () => unawaited(_exitWithPip())
-                            : null,
-                        child: IconButton(
-                        padding: EdgeInsets.zero,
-                        constraints: BoxConstraints.tightFor(width: 36, height: 36),
-                        tooltip: v.value.isPlaying ? '暂停' : '播放',
-                        icon: Icon(
-                            v.value.isPlaying
-                                ? Icons.pause
-                                : Icons.play_arrow,
-                            color: Colors.white,
-                            size: 32),
-                        onPressed: () {
-                          v.value.isPlaying ? v.pause() : v.play();
-                          _armHideTimer();
-                        },
-                        ),
-                      ),
-                      if (_controls.buttonVisible('next'))
-                        IconButton(
-                          padding: EdgeInsets.zero,
-                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
-                          tooltip: '下一集',
-                          icon: Icon(Icons.skip_next,
-                              color:
-                                  _hasNext ? Colors.white : Colors.white38,
-                              size: 30),
-                          onPressed: _hasNext
-                              ? () => _playEpisode(_lineIdx, _epIdx + 1)
-                              : null,
-                        ),
-                      const Spacer(),
-                      if (_controls.buttonVisible('episodes') &&
-                          _buttonAvailable('episodes'))
-                        IconButton(
-                          padding: EdgeInsets.zero,
-                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
-                          tooltip: '选集',
-                          icon: const Icon(Icons.format_list_bulleted,
-                              color: Colors.white),
-                          onPressed: _showEpisodes,
-                        )
-                      else
-                        const SizedBox(width: 48),
-                    ],
-                  ),
-                  // 进度行在最底部：离底留 16 不贴边；滑杆压到 28 高，
-                  // 音轨行随之整体下移、离进度条更近
+                  // 进度行在控制行上方（参考图）：时间两端，滑杆 28 高
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 16),
+                    padding: EdgeInsets.zero,
                     child: Row(
                     children: [
                       const SizedBox(width: 16),
@@ -7149,6 +7149,81 @@ class _PlayerPageState extends State<PlayerPage>
                     ],
                     ),
                   ),
+                  // 底部控制行：左锁 | 中间上集/播放暂停/下集 | 右选集列表
+                  Row(
+                    children: [
+                      IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints: BoxConstraints.tightFor(width: 32, height: 32),
+                        tooltip: '锁定',
+                        icon:
+                            const Icon(Icons.lock_open, color: Colors.white),
+                        onPressed: () => setState(() {
+                          _locked = true;
+                          _showControls = false;
+                        }),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints: BoxConstraints.tightFor(width: 32, height: 32),
+                        tooltip: '上一集',
+                        icon: Icon(Icons.skip_previous,
+                            color:
+                                _hasPrev ? Colors.white : Colors.white38,
+                            size: 30),
+                        onPressed: _hasPrev
+                            ? () => _playEpisode(_lineIdx, _epIdx - 1)
+                            : null,
+                      ),
+                      GestureDetector(
+                        onLongPress: _controls.longPressPlayPauseExit
+                            ? () => unawaited(_exitWithPip())
+                            : null,
+                        child: IconButton(
+                        padding: EdgeInsets.zero,
+                        constraints: BoxConstraints.tightFor(width: 36, height: 36),
+                        tooltip: v.value.isPlaying ? '暂停' : '播放',
+                        icon: Icon(
+                            v.value.isPlaying
+                                ? Icons.pause
+                                : Icons.play_arrow,
+                            color: Colors.white,
+                            size: 32),
+                        onPressed: () {
+                          v.value.isPlaying ? v.pause() : v.play();
+                          _armHideTimer();
+                        },
+                        ),
+                      ),
+                      if (_controls.buttonVisible('next'))
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
+                          tooltip: '下一集',
+                          icon: Icon(Icons.skip_next,
+                              color:
+                                  _hasNext ? Colors.white : Colors.white38,
+                              size: 30),
+                          onPressed: _hasNext
+                              ? () => _playEpisode(_lineIdx, _epIdx + 1)
+                              : null,
+                        ),
+                      const Spacer(),
+                      if (_controls.buttonVisible('episodes') &&
+                          _buttonAvailable('episodes'))
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: BoxConstraints.tightFor(width: 32, height: 32),
+                          tooltip: '选集',
+                          icon: const Icon(Icons.format_list_bulleted,
+                              color: Colors.white),
+                          onPressed: _showEpisodes,
+                        )
+                      else
+                        const SizedBox(width: 48),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -7224,27 +7299,6 @@ class _PlayerPageState extends State<PlayerPage>
                   _locked = false;
                   _showControls = true;
                 }),
-              ),
-            ),
-          ),
-        // 续播小胶囊：进度条上方左侧，不随控制栏显隐，4 秒自动消失
-        if (_resumeHintSec != null)
-          Positioned(
-            left: 16,
-            bottom: 92,
-            child: GlassCapsule(
-              onTap: _tapResumeHint,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.history, size: 15, color: Colors.white),
-                  const SizedBox(width: 5),
-                  Text(
-                    '上次看到 ${_fmt(_resumeHintSec!)} · 继续播放',
-                    style:
-                        const TextStyle(color: Colors.white, fontSize: 12.5),
-                  ),
-                ],
               ),
             ),
           ),
@@ -7408,36 +7462,19 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             ),
           ),
-        // 网速常驻层：控制栏隐藏时左上角独立显示（不依赖 OSD
-        // 其他项/仅横屏设置，置于 Stack 最上层防被遮罩盖住）。
-        // SafeArea 已避开状态栏，这里贴安全区左上。
-        if (!_showControls &&
-            _controls.osdEnabled &&
-            _controls.osdPersistent &&
-            _controls.osdNetSpeed &&
-            !_switching)
+        // 网速移到状态栏区域：左上贴顶小字常驻（控制栏显隐都在），
+        // 不带背景框/图标，不与标题、弹幕抢位。
+        if (_controls.osdEnabled && _controls.osdNetSpeed)
           Positioned(
-            left: 12,
-            top: 8,
+            left: 16,
+            top: 1,
             child: IgnorePointer(
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.black45,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.wifi, size: 15, color: Colors.white),
-                    const SizedBox(width: 4),
-                    Text(
-                      '$_netSpeedLabel${!_netMeasuredShown && _netBpsShown > 0 ? ' 估算' : ''}',
-                      style:
-                          const TextStyle(color: Colors.white, fontSize: 13),
-                    ),
-                  ],
+              child: Text(
+                _netSpeedLabel,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 11,
+                  shadows: [Shadow(color: Colors.black, blurRadius: 3)],
                 ),
               ),
             ),

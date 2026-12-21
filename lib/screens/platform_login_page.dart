@@ -11,6 +11,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../services/platform_login.dart';
+import '../widgets/web_login_fit.dart';
 import '../services/source_config.dart';
 import 'source_config_page.dart';
 
@@ -804,6 +805,8 @@ class _DouyinWebLoginPageState extends State<_DouyinWebLoginPage> {
               ? NavigationDecision.navigate
               : NavigationDecision.prevent;
         },
+        onPageFinished: (_) => applyWebLoginFit(_controller),
+        onUrlChange: (_) => applyWebLoginFit(_controller),
       ))
       ..loadRequest(Uri.parse('https://www.douyin.com/'));
     // 登录成功后 sessionid 若非 HttpOnly 会出现在

@@ -35,7 +35,7 @@ Future<String?> pickGroup(BuildContext context, {String current = ''}) async {
   if (picked == null) return null;
   if (picked == '\u0001new') {
     if (!context.mounted) return null;
-    final name = await _askGroupName(context, title: '新建分组');
+    final name = await askGroupName(context, title: '新建分组');
     if (name == null || name.isEmpty) return null;
     await Store.addGroup(name);
     return name;
@@ -43,7 +43,7 @@ Future<String?> pickGroup(BuildContext context, {String current = ''}) async {
   return picked;
 }
 
-Future<String?> _askGroupName(BuildContext context,
+Future<String?> askGroupName(BuildContext context,
     {required String title, String initial = ''}) async {
   final ctl = TextEditingController(text: initial);
   final ok = await showDialog<bool>(
@@ -97,7 +97,7 @@ class _GroupManagePageState extends State<GroupManagePage> {
   }
 
   Future<void> _create() async {
-    final name = await _askGroupName(context, title: '新建分组');
+    final name = await askGroupName(context, title: '新建分组');
     if (name == null || name.isEmpty) return;
     await Store.addGroup(name);
     await _load();
@@ -105,7 +105,7 @@ class _GroupManagePageState extends State<GroupManagePage> {
 
   Future<void> _rename(SourceGroup g) async {
     final name =
-        await _askGroupName(context, title: '重命名分组', initial: g.name);
+        await askGroupName(context, title: '重命名分组', initial: g.name);
     if (name == null || name.isEmpty || name == g.name) return;
     await Store.renameGroup(g.name, name);
     await _load();

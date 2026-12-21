@@ -39,6 +39,22 @@ class _TianyiWebLoginPageState extends State<TianyiWebLoginPage> {
     'cookieUserSession',
   ];
 
+  // 桌面版登录页固定宽约1280，手机上右侧登录框溢出屏幕。
+  // 注入 viewport 按页面实际宽度缩放适配整页（可双指放大点选），
+  // 保留桌面UA保证扫码/短信登录流程不变。
+  static const _fitJs = r'''
+(function(){
+  try {
+    var w = Math.max(document.documentElement.scrollWidth||0,
+                     document.body ? document.body.scrollWidth||0 : 0, 1024);
+    var m = document.querySelector('meta[name="viewport"]');
+    if (!m) { m = document.createElement('meta'); m.name='viewport';
+              document.head.appendChild(m); }
+    m.content = 'width=' + w + ', user-scalable=yes';
+  } catch(e) {}
+  return "ok";
+})()''';
+
   static const _readJs = r'''
 (function(){
   return JSON.stringify({href: location.href, cookie: document.cookie || ""});
@@ -76,6 +92,7 @@ class _TianyiWebLoginPageState extends State<TianyiWebLoginPage> {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
         'AppleWebKit/537.36 (KHTML, like Gecko) '
         'Chrome/147.0.0.0 Safari/537.36');
+    await _controller.enableZoom(true);
     await _controller.setBackgroundColor(Colors.white);
     await _controller.setNavigationDelegate(NavigationDelegate(
       onNavigationRequest: (req) {
@@ -85,9 +102,14 @@ class _TianyiWebLoginPageState extends State<TianyiWebLoginPage> {
             ? NavigationDecision.navigate
             : NavigationDecision.prevent;
       },
-      onPageFinished: (_) {
+      onPageFinished: (_) async {
+        await _jsString(_fitJs);
+        // 登录框/二维码异步渲染后再适配一次
+        Future.delayed(const Duration(milliseconds: 800),
+            () => _jsString(_fitJs));
         if (!_busy && !_done) _tryCapture(auto: true);
       },
+      onUrlChange: (_) => _jsString(_fitJs),
       onWebResourceError: (e) {
         if (e.isForMainFrame == true && mounted && !_done) {
           setState(() => _status =

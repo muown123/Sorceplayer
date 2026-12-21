@@ -472,6 +472,11 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
   bool _loading = true;
   String _error = '';
   bool _expired = false;
+  int _layout = 1; //0列表 1网格 2大图
+  String _sort = 'date'; bool _sortDesc = true;
+  String _filter = '全部'; bool _showSearch = true; bool _folderTop = true;
+  bool _selecting = false; final Set<String> _selected = {};
+  String _query = '';
 
   @override
   void initState() {
@@ -479,6 +484,19 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
     _load();
   }
 
+  List<CloudFile> get _visible {
+    var list = _files.where((f) {
+      if (_query.isNotEmpty && !f.name.toLowerCase().contains(_query.toLowerCase())) return false;
+      return switch (_filter) { '视频' => f.isDir || f.isVideo, '音频' => f.isDir || f.isAudio, '图片' => f.isDir || f.isImage, '文件夹' => f.isDir, _ => true };
+    }).toList();
+    int cmp(CloudFile a, CloudFile b) {
+      if (_folderTop && a.isDir != b.isDir) return a.isDir ? -1 : 1;
+      var r = switch (_sort) { 'name' => a.name.compareTo(b.name), 'size' => a.size.compareTo(b.size), _ => 0 };
+      return _sortDesc ? -r : r;
+    }
+    if (_sort != 'date' || _folderTop) list.sort(cmp);
+    return list;
+  }
   Future<void> _load() async {
     setState(() {
       _loading = true;
@@ -586,117 +604,95 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
     }
   }
 
+  Widget _folderIcon(double size) => Icon(Icons.folder, size: size, color: const Color(0xFFFFC107));
+  Widget _fileIcon(CloudFile f, double size) => f.isDir ? _folderIcon(size) : Icon(f.isVideo ? Icons.movie : f.isAudio ? Icons.music_note : f.isImage ? Icons.image : Icons.insert_drive_file, size: size, color: Theme.of(context).colorScheme.onSurfaceVariant);
+
+  void _menu() {
+    showModalBottomSheet(context: context, isScrollControlled: true, backgroundColor: Colors.transparent, builder: (ctx) {
+      Widget row(IconData? icon, String label, {bool checked=false, VoidCallback? onTap, bool arrow=false}) => ListTile(
+        leading: SizedBox(width: 56, child: Row(mainAxisSize: MainAxisSize.min, children: [SizedBox(width: 24, child: checked ? const Icon(Icons.check, size: 20) : null), if (icon != null) Icon(icon, size: 24)])),
+        title: Text(label, style: const TextStyle(fontSize: 17)),
+        trailing: arrow ? const Icon(Icons.chevron_right) : null,
+        onTap: () { Navigator.pop(ctx); onTap?.call(); });
+      return Container(margin: const EdgeInsets.fromLTRB(70, 60, 12, 90), decoration: BoxDecoration(color: Theme.of(ctx).colorScheme.surface.withValues(alpha: .92), borderRadius: BorderRadius.circular(28)), child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        row(Icons.check_circle_outline, '选择', onTap: () => setState(() { _selecting = !_selecting; _selected.clear(); })),
+        row(Icons.movie_outlined, '海报刮削', onTap: () => ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('海报刮削暂未接入')))),
+        const Divider(indent: 24, endIndent: 24),
+        row(Icons.view_list_outlined, '列表', checked: _layout==0, onTap: () => setState(()=>_layout=0)),
+        row(Icons.grid_view_outlined, '网格', checked: _layout==1, onTap: () => setState(()=>_layout=1)),
+        row(Icons.crop_landscape_outlined, '大图', checked: _layout==2, onTap: () => setState(()=>_layout=2)),
+        const Divider(indent: 24, endIndent: 24),
+        row(null, '名称', checked: _sort=='name', onTap: () => setState(() { if(_sort=='name') _sortDesc=!_sortDesc; else {_sort='name'; _sortDesc=false;} })),
+        row(null, '大小', checked: _sort=='size', onTap: () => setState(() { if(_sort=='size') _sortDesc=!_sortDesc; else {_sort='size'; _sortDesc=true;} })),
+        row(_sortDesc ? Icons.arrow_downward : Icons.arrow_upward, '日期', checked: _sort=='date', onTap: () => setState(() { if(_sort=='date') _sortDesc=!_sortDesc; else {_sort='date'; _sortDesc=true;} })),
+        const Divider(indent: 24, endIndent: 24),
+        row(null, '类型筛选', arrow: true, onTap: () => showModalBottomSheet(context: context, builder: (c2) => SafeArea(child: Column(mainAxisSize: MainAxisSize.min, children: [for (final t in ['全部','视频','音频','图片','文件夹']) ListTile(title: Text(t), trailing: _filter==t ? const Icon(Icons.check) : null, onTap: () { Navigator.pop(c2); setState(()=>_filter=t); })])))),
+        row(Icons.search, '显示搜索栏', checked: _showSearch, onTap: () => setState(()=>_showSearch=!_showSearch)),
+        row(Icons.vertical_align_top, '文件夹置顶', checked: _folderTop, onTap: () => setState(()=>_folderTop=!_folderTop)),
+        const Divider(indent: 24, endIndent: 24),
+        row(Icons.refresh, '刷新', onTap: _load),
+        row(Icons.logout, '退出登录', onTap: () async {
+          final ok = await confirmDelete(context, title: '退出${widget.kind.label}登录？', content: '只清除本机保存的登录凭据，不影响账号和文件。', confirmLabel: '退出');
+          if (ok) { await CloudDrives.logout(widget.kind); widget.onLogout(); }
+        }),
+      ])));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final files = _visible;
     return PopScope(
-      canPop: _stack.length <= 1,
+      canPop: _stack.length <= 1 && !_selecting,
       onPopInvokedWithResult: (didPop, _) async {
-        if (!didPop && _stack.length > 1) {
-          _stack.removeLast();
-          await _load();
-        }
+        if (didPop) return;
+        if (_selecting) { setState(() { _selecting=false; _selected.clear(); }); return; }
+        if (_stack.length > 1) { _stack.removeLast(); await _load(); }
       },
       child: Scaffold(
         appBar: AppBar(
-          title: Text(_stack.last.$2),
+          centerTitle: true,
+          title: Text('${_stack.last.$2} (${files.length})', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)),
+          leading: IconButton(icon: const Icon(Icons.arrow_back_ios_new), onPressed: () async {
+            if (_selecting) { setState(() { _selecting=false; _selected.clear(); }); }
+            else if (_stack.length > 1) { _stack.removeLast(); await _load(); }
+            else Navigator.maybePop(context);
+          }),
           actions: [
-            IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
-            PopupMenuButton<String>(
-              onSelected: (v) async {
-                if (v == 'logout') {
-                  final ok = await confirmDelete(context,
-                      title: '退出${widget.kind.label}登录？',
-                      content: '只清除本机保存的登录凭据，不影响账号和文件。',
-                      confirmLabel: '退出');
-                  if (ok) {
-                    await CloudDrives.logout(widget.kind);
-                    widget.onLogout();
-                  }
-                }
-              },
-              itemBuilder: (_) => [
-                const PopupMenuItem(value: 'logout', child: Text('退出登录')),
-              ],
-            ),
+            Container(margin: const EdgeInsets.only(right: 12), decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(24)), child: Row(mainAxisSize: MainAxisSize.min, children: [
+              IconButton(icon: const Icon(Icons.play_circle_outline), onPressed: () { final v = files.where((e)=>e.isVideo||e.isAudio).firstOrNull; if (v!=null) _open(v); }),
+              IconButton(icon: const Icon(Icons.more_horiz), onPressed: _menu),
+            ])),
           ],
         ),
-        body: _loading
+        body: Column(children: [
+          if (_showSearch) Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 8), child: TextField(decoration: InputDecoration(hintText: '搜索', prefixIcon: const Icon(Icons.search), filled: true, border: OutlineInputBorder(borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none), contentPadding: EdgeInsets.zero), onChanged: (v)=>setState(()=>_query=v))),
+          if (_selecting) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: Row(children: [Text('已选 ${_selected.length}'), const Spacer(), TextButton(onPressed: (){ final v=files.where((e)=>_selected.contains(e.id)&&(e.isVideo||e.isAudio)).firstOrNull; if(v!=null)_open(v); }, child: const Text('播放')), TextButton(onPressed: ()=>setState((){_selecting=false;_selected.clear();}), child: const Text('取消'))])),
+          Expanded(child: _loading
             ? const Center(child: CircularProgressIndicator())
             : _error.isNotEmpty
-                ? Center(
-                    child: Column(mainAxisSize: MainAxisSize.min, children: [
-                      if (_expired) ...[
-                        Icon(Icons.lock_clock_outlined,
-                            size: 44, color: cs.error),
-                        const SizedBox(height: 10),
-                        const Text('登录已过期',
-                            style: TextStyle(
-                                fontSize: 18, fontWeight: FontWeight.w700)),
-                        const SizedBox(height: 6),
-                      ],
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(
-                            _expired
-                                ? '${widget.kind.label}的登录凭据已失效，重新登录后会自动重新加载文件。'
-                                : _error,
-                            textAlign: TextAlign.center),
-                      ),
+                ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      if (_expired) ...[Icon(Icons.lock_clock_outlined, size: 44, color: cs.error), const SizedBox(height: 10), const Text('登录已过期', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)), const SizedBox(height: 6)],
+                      Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: Text(_expired ? '${widget.kind.label}的登录凭据已失效，重新登录后会自动重新加载文件。' : _error, textAlign: TextAlign.center)),
                       const SizedBox(height: 12),
-                      if (_expired)
-                        FilledButton.icon(
-                          onPressed: widget.onExpired,
-                          icon: const Icon(Icons.login),
-                          label: const Text('重新登录'),
-                        )
-                      else
-                        FilledButton(
-                            onPressed: _load, child: const Text('重试')),
-                      if (_expired) ...[
-                        const SizedBox(height: 4),
-                        TextButton(
-                            onPressed: _load, child: const Text('先重试一次')),
-                      ],
-                    ]),
-                  )
-                : _files.isEmpty
-                    ? Center(
-                        child: Text('这个文件夹是空的',
-                            style: TextStyle(color: cs.onSurfaceVariant)))
-                    : RefreshIndicator(
-                        onRefresh: _load,
-                        child: ListView.builder(
-                          itemCount: _files.length,
-                          itemBuilder: (_, i) {
-                            final f = _files[i];
-                            return ListTile(
-                              leading: Icon(
-                                f.isDir
-                                    ? Icons.folder
-                                    : f.isVideo
-                                        ? Icons.movie
-                                        : f.isAudio
-                                            ? Icons.music_note
-                                            : f.isImage
-                                                ? Icons.image
-                                                : Icons.insert_drive_file,
-                                color: f.isDir
-                                    ? Colors.amber.shade700
-                                    : cs.onSurfaceVariant,
-                              ),
-                              title: Text(f.name,
-                                  maxLines: 2, overflow: TextOverflow.ellipsis),
-                              subtitle:
-                                  f.isDir ? null : Text(_size(f.size)),
-                              trailing: f.isDir
-                                  ? const Icon(Icons.chevron_right)
-                                  : null,
-                              onTap: () => _open(f),
-                            );
-                          },
-                        ),
-                      ),
+                      if (_expired) FilledButton.icon(onPressed: widget.onExpired, icon: const Icon(Icons.login), label: const Text('重新登录')) else FilledButton(onPressed: _load, child: const Text('重试')),
+                      if (_expired) TextButton(onPressed: _load, child: const Text('先重试一次')),
+                    ]))
+                : files.isEmpty
+                    ? Center(child: Text('这个文件夹是空的', style: TextStyle(color: cs.onSurfaceVariant)))
+                    : RefreshIndicator(onRefresh: _load, child: _layout == 0
+                        ? ListView.builder(itemCount: files.length, itemBuilder: (_, i) { final f = files[i]; return ListTile(
+                            leading: Container(width: 110, height: 64, decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(16)), child: Center(child: _fileIcon(f, 44))),
+                            title: Text(f.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+                            subtitle: f.isDir ? null : Text(_size(f.size)),
+                            trailing: _selecting ? Checkbox(value: _selected.contains(f.id), onChanged: (v)=>setState(()=> v==true ? _selected.add(f.id) : _selected.remove(f.id))) : null,
+                            onTap: () => _selecting ? setState(()=> _selected.contains(f.id) ? _selected.remove(f.id) : _selected.add(f.id)) : _open(f)); })
+                        : GridView.builder(padding: const EdgeInsets.all(16), gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: _layout==2 ? 1 : 2, crossAxisSpacing: 14, mainAxisSpacing: 14, childAspectRatio: _layout==2 ? 1.9 : 1.25), itemCount: files.length, itemBuilder: (_, i) { final f = files[i]; return InkWell(onTap: () => _selecting ? setState(()=> _selected.contains(f.id) ? _selected.remove(f.id) : _selected.add(f.id)) : _open(f), child: Column(children: [
+                            Expanded(child: Container(width: double.infinity, decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(20)), child: Stack(children: [Center(child: _fileIcon(f, _layout==2 ? 72 : 64)), if (_selecting) Positioned(top: 6, right: 6, child: Checkbox(value: _selected.contains(f.id), onChanged: (v)=>setState(()=> v==true ? _selected.add(f.id) : _selected.remove(f.id))))]))),
+                            const SizedBox(height: 6), Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
+                          ])); }))),
+        ]),
       ),
     );
   }

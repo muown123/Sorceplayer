@@ -253,10 +253,10 @@ class _SitePageState extends State<SitePage> {
   }
 
   /// 首页出来后预取前 3 个分类第一页，点 chip 秒显；
-  /// 插件类（3/5/6/7/8）不预取，避免后台执行插件代码，
+  /// 插件类（3/5/6/7/8/17）不预取，避免后台执行插件代码，
   /// 点分类时再正常拉（其分类结果同样进 SiteCache）。
   void _prefetchCategories(List<Category> cats) {
-    if (const [3, 5, 6, 7, 8].contains(widget.site.type)) return;
+    if (const [3, 5, 6, 7, 8, 17].contains(widget.site.type)) return;
     for (final cat in cats.take(3)) {
       unawaited(() async {
         final hit = await SiteCache.peekCategory(widget.site, cat.id);

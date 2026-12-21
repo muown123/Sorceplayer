@@ -384,6 +384,7 @@ Widget _poster(BuildContext context, String pic,
     bool fav = false,
     bool badge = true,
     IconData icon = Icons.movie_outlined,
+    String videoUrl = '',
     Map<String, String> headers = const {}}) {
   final placeholder = Container(
     color: const Color(0xFF2A2A2E),
@@ -400,6 +401,8 @@ Widget _poster(BuildContext context, String pic,
             // 解码且每次重下，是首页封面慢/不出的大头。
             : CoverImage(
                     url: pic,
+                    // 封面假地址/404 时从首集直链截帧（瑟瑟.db）
+                    videoUrl: videoUrl,
                     headers: headers,
                     width: double.infinity,
                     height: double.infinity,
@@ -549,6 +552,9 @@ class _DiscoverItem {
   final String pic;
   final Map<String, String> picHeaders;
 
+  /// 首集直链：封面假地址时截帧兜底（瑟瑟.db）。
+  final String videoUrl;
+
   /// 观看进度 0~1，-1 不显示。
   final double progress;
   final bool fav;
@@ -560,6 +566,7 @@ class _DiscoverItem {
     this.subtitle = '',
     this.pic = '',
     this.picHeaders = const {},
+    this.videoUrl = '',
     this.progress = -1,
     this.fav = false,
     this.icon = Icons.movie_outlined,
@@ -971,6 +978,9 @@ class _HomePageState extends State<_HomePage> {
         final loadingSubs = <String>{};
         final failedSubs = <String>{};
         var sourceGroups = <SourceGroup>[];
+        // 歌单式单源引用：与旧单字段 group 同一分组实体，
+        // 分段/副标题/搜索都认（见 Store.loadGroupCounts 口径）。
+        var groupMembers = <GroupMember>[];
         // 单源偏好：禁用源不进选择器，分组名进副标题/搜索/分段。
         var sitePrefs = <String,
             ({
@@ -989,6 +999,19 @@ class _HomePageState extends State<_HomePage> {
             bool siteEnabled(Subscription sub, Site site) =>
                 sitePrefs[Store.sitePrefKey(sub.url, site)]?.enabled !=
                 false;
+            String siteGroupOf(Subscription sub, Site site) {
+              final g =
+                  sitePrefs[Store.sitePrefKey(sub.url, site)]?.group ?? '';
+              if (g.isNotEmpty) return g;
+              for (final m in groupMembers) {
+                if (m.subUrl == sub.url &&
+                    m.siteKey == site.key &&
+                    m.api == site.api) {
+                  return m.group;
+                }
+              }
+              return '';
+            }
             List<Site> matchingSites(Subscription sub, int g) =>
                 (sitesBySub[sub.url] ?? const <Site>[])
                     .where((s) => inGroup(s, g) && siteEnabled(sub, s))
@@ -1020,6 +1043,7 @@ class _HomePageState extends State<_HomePage> {
               sitePrefs = await Store.loadSitePrefs();
               try {
                 sourceGroups = await Store.loadGroups();
+                groupMembers = await Store.loadGroupMembers();
               } catch (_) {}
               if (ctx.mounted) setSheet(() {});
               // 缓存先行：有缓存的订阅立刻出计数；没缓存的
@@ -1170,9 +1194,7 @@ class _HomePageState extends State<_HomePage> {
 
             // ---- 二级：某订阅内的源 ----
             Widget siteTile(Subscription sub, Site site) {
-              final prefGroup =
-                  sitePrefs[Store.sitePrefKey(sub.url, site)]?.group ??
-                      '';
+              final prefGroup = siteGroupOf(sub, site);
               return ListTile(
                 leading: Icon(switch (group) {
                   1 => Icons.widgets_outlined,
@@ -1233,9 +1255,7 @@ class _HomePageState extends State<_HomePage> {
                   .where((s) =>
                       query.isEmpty ||
                       s.name.toLowerCase().contains(query) ||
-                      (sitePrefs[Store.sitePrefKey(sub.url, s)]
-                                  ?.group ??
-                              '')
+                      siteGroupOf(sub, s)
                           .toLowerCase()
                           .contains(query))
                   .toList();
@@ -1247,10 +1267,8 @@ class _HomePageState extends State<_HomePage> {
                 ];
               }
               // 单源分了组的按分组分段，与点播源站点列表一致。
-              final anySiteGroup = sites.any((s) =>
-                  (sitePrefs[Store.sitePrefKey(sub.url, s)]?.group ??
-                          '')
-                      .isNotEmpty);
+              final anySiteGroup =
+                  sites.any((s) => siteGroupOf(sub, s).isNotEmpty);
               if (!anySiteGroup || sourceGroups.isEmpty) {
                 return [for (final site in sites) siteTile(sub, site)];
               }
@@ -1258,10 +1276,7 @@ class _HomePageState extends State<_HomePage> {
                 for (final (gname, gsites) in groupSections(
                     sites,
                     sourceGroups,
-                    (s) =>
-                        sitePrefs[Store.sitePrefKey(sub.url, s)]
-                            ?.group ??
-                        '')) ...[
+                    (s) => siteGroupOf(sub, s))) ...[
                   sectionHead(gname),
                   for (final site in gsites) siteTile(sub, site),
                 ],
@@ -1430,6 +1445,7 @@ class _HomePageState extends State<_HomePage> {
                     .join(' · '),
                 pic: v.pic,
                 picHeaders: v.picHeaders,
+                videoUrl: v.coverVideoUrl,
                 onTap: () async {
                   await Navigator.push(
                     context,
@@ -1612,6 +1628,7 @@ class _HomePageState extends State<_HomePage> {
             ? (recent ? '播放历史' : '继续观看')
             : '${h.episode} · 继续观看',
         pic: h.pic,
+        videoUrl: h.url,
         progress: h.progress,
         onTap: () => _resume(context, h),
       );
@@ -1648,6 +1665,7 @@ class _HomePageState extends State<_HomePage> {
                   subtitle: f.remarks.isNotEmpty ? f.remarks : f.site.name,
                   pic: f.pic,
                   picHeaders: f.picHeaders,
+                  videoUrl: f.toVod().coverVideoUrl,
                   icon: Icons.bookmark_border,
                   onTap: () async {
                     await Navigator.push(
@@ -1676,6 +1694,7 @@ class _HomePageState extends State<_HomePage> {
                       .join(' · '),
                   pic: v.pic,
                   picHeaders: v.picHeaders,
+                  videoUrl: v.coverVideoUrl,
                   onTap: () async {
                     await Navigator.push(
                       context,
@@ -1741,6 +1760,7 @@ class _HomePageState extends State<_HomePage> {
         fav: item.fav,
         badge: badge,
         icon: item.icon,
+        videoUrl: item.videoUrl,
         headers: item.picHeaders,
       );
 
@@ -2023,14 +2043,14 @@ class _HomePageState extends State<_HomePage> {
         // 与上方只留 12dp 间距（有间距、不留大空；上方网格已零
         // padding，不再叠加状态栏高度）。宽屏限宽，卡保持竖状。
         return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          padding: const EdgeInsets.fromLTRB(26, 12, 26, 0),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 480),
+              constraints: const BoxConstraints(maxWidth: 440),
               child: Row(
                 children: [
                   for (var i = 0; i < entries.length; i++) ...[
-                    if (i > 0) const SizedBox(width: 14),
+                    if (i > 0) const SizedBox(width: 16),
                     Expanded(
                       child: _mediaEntryCard(
                           entries[i].$1, entries[i].$2, entries[i].$3),
@@ -2044,10 +2064,10 @@ class _HomePageState extends State<_HomePage> {
       case DiscoverStyle.grid:
         // 网格样式同样四个竖状卡一排，与默认样式一致。
         return Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          padding: const EdgeInsets.fromLTRB(26, 12, 26, 0),
           child: Center(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 480),
+              constraints: const BoxConstraints(maxWidth: 440),
               child: GridView.builder(
                 // 嵌套网格必须显式零 padding：不写会默认吃 MediaQuery
                 // 状态栏高度，标题与海报间多出一截大空（2026-12-21 截图）。
@@ -2058,7 +2078,7 @@ class _HomePageState extends State<_HomePage> {
                     const SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: 4,
                   mainAxisSpacing: 8,
-                  crossAxisSpacing: 14,
+                  crossAxisSpacing: 16,
                   childAspectRatio: 0.85,
                 ),
                 itemCount: entries.length,
@@ -2326,7 +2346,7 @@ class _HomePageState extends State<_HomePage> {
     );
   }
 
-  /// 3D 轮播：中间大图、两侧倾斜缩小，标题+指示点在下方。
+  /// 3D 轮播：中间大图、两侧倾斜缩小，标题在封面底部内，指示点在下方。
   Widget _carouselWidget(List<_DiscoverItem> items) {
     if (items.isEmpty) {
       return Padding(
@@ -2346,8 +2366,10 @@ class _HomePageState extends State<_HomePage> {
     final wide = isWide(context);
     return Column(
       children: [
+        // 上下加高：封面延伸到原标题底部（原标题行+间距约 36），
+        // 指示点位置不变。
         SizedBox(
-          height: wide ? 400 : 330,
+          height: wide ? 436 : 366,
           child: PageView.builder(
             controller: _carousel,
             itemCount: items.length,
@@ -2369,7 +2391,7 @@ class _HomePageState extends State<_HomePage> {
                     ..scaleByDouble(scale, scale, 1, 1),
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
-                        horizontal: 6, vertical: 10),
+                        horizontal: 6, vertical: 6),
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(22),
@@ -2400,6 +2422,57 @@ class _HomePageState extends State<_HomePage> {
                                 color: Colors.black
                                     .withValues(alpha: ad * 0.42),
                               ),
+                            // 底部渐变压暗，保证封面内白字标题可读
+                            const Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              height: 76,
+                              child: IgnorePointer(
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        Colors.transparent,
+                                        Color(0x8C000000),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            // 标题小一号（19→16）白字，显示在封面底部内，
+                            // 随封面一起滑动；两侧卡标题随变暗淡出。
+                            Positioned(
+                              left: 16,
+                              right: 16,
+                              bottom: 14,
+                              child: IgnorePointer(
+                                child: Opacity(
+                                  opacity: 1 - ad * 0.55,
+                                  child: Text(
+                                    item.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w700,
+                                      color: Colors.white,
+                                      shadows: [
+                                        Shadow(
+                                          color: Color(0x99000000),
+                                          blurRadius: 6,
+                                          offset: Offset(0, 1),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -2410,16 +2483,7 @@ class _HomePageState extends State<_HomePage> {
             },
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
-          child: AnimatedSwitcher(duration: const Duration(milliseconds: 350), child: Text(items[current].title, key: ValueKey(current),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-              style:
-                  const TextStyle(fontSize: 19, fontWeight: FontWeight.w700))),
-        ),
-        const SizedBox(height: 10),
+        const SizedBox(height: 2),
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
@@ -2511,6 +2575,7 @@ class _HomePageState extends State<_HomePage> {
               ].join(' · '),
               pic: v.pic,
               picHeaders: v.picHeaders,
+              videoUrl: v.coverVideoUrl,
               onTap: () async {
                 await Navigator.push(
                   context,
@@ -2656,6 +2721,11 @@ class _HomePageState extends State<_HomePage> {
                   _carouselWidget(_carouselItems),
                 _categoryCapsules(),
                 ...smallRendered,
+                // 我的收藏（及继续观看/待看）与下方源内容保留距离
+                // （2026-12-21 截图：原间距偏窄，两版块贴太近）。
+                if (smallRendered.isNotEmpty &&
+                    (homeSection != null || rendered.isNotEmpty))
+                  const SizedBox(height: 20),
                 if (homeSection != null) homeSection,
                 ...rendered,
                 if (rendered.isEmpty && smallRendered.isEmpty && homeSection == null && _loaded)
@@ -3150,7 +3220,7 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
   }
 
   Widget _cover(String pic, String kind,
-      {Map<String, String> headers = const {}}) {
+      {Map<String, String> headers = const {}, String videoUrl = ''}) {
     final cs = Theme.of(context).colorScheme;
     final placeholder = Container(
       width: 72,
@@ -3165,6 +3235,7 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
           ? placeholder
           : CoverImage(
               url: pic,
+              videoUrl: videoUrl,
               headers: headers,
               width: 72,
               height: 88,
@@ -3182,6 +3253,7 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
     required String meta,
     String extra = '',
     Map<String, String> coverHeaders = const {},
+    String coverVideoUrl = '',
     required VoidCallback onTap,
     required VoidCallback onDelete,
   }) {
@@ -3199,7 +3271,7 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
             padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
             child: Row(
               children: [
-                _cover(cover, kind, headers: coverHeaders),
+                _cover(cover, kind, headers: coverHeaders, videoUrl: coverVideoUrl),
                 const SizedBox(width: 14),
                 Expanded(
                   child: Column(
@@ -3340,6 +3412,7 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
           _row(
             title: h.title,
             cover: h.pic,
+            coverVideoUrl: h.url,
             kind: h.kind,
             meta: '${_kindLabel(h.kind)} · '
                 '${h.sourceName.isNotEmpty ? h.sourceName : (sourceByTitle[h.title.trim()] ?? '未知源')} · '
