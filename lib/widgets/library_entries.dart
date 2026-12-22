@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:image_picker/image_picker.dart';
 
 import '../models/models.dart';
 import '../screens/cloud_drive_page.dart';
@@ -14,7 +13,9 @@ import '../screens/local_media_page.dart';
 import '../screens/site_page.dart';
 import '../services/cloud_drives.dart';
 import '../services/guangya.dart';
+import '../services/library_instances.dart';
 import '../services/store.dart';
+import 'breathing_dot.dart';
 import 'cloud_icons.dart';
 import 'option_sheet.dart';
 
@@ -46,6 +47,11 @@ class LibraryReorderGrid extends StatefulWidget {
 class _LibraryReorderGridState extends State<LibraryReorderGrid> {
   static const _orderKey = 'library_order_v1';
   List<String> _order = [];
+
+  /// 落盘的完整顺序（含当前未展示的卡，如未登录网盘）。
+  /// 拖动保存时把隐藏卡留在原位，重新登录回来仍在原位置，
+  /// 不因隐藏期间排过序就被挤到末尾/丢失。
+  List<String> _savedOrder = [];
   bool _loaded = false;
 
   /// 正在拖动的卡 id；拖动中其余卡片 AnimatedPositioned 让位。
@@ -64,9 +70,10 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
     final saved = await Store.loadJsonList(_orderKey);
     if (!mounted) return;
     setState(() {
-      _order = [for (final e in saved) '${e['id'] ?? ''}']
+      _savedOrder = [for (final e in saved) '${e['id'] ?? ''}']
           .where((e) => e.isNotEmpty)
           .toList();
+      _order = List.of(_savedOrder);
       _loaded = true;
     });
   }
@@ -86,7 +93,9 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
   }
 
   /// 拖动中实时预览排序（不落盘）：指针进入某卡范围，
-  /// 被拖卡占其位、其余卡动画让位，换位给一次轻震动。
+  /// 被拖卡占其位、其余卡动画让位。换位不震动——
+  /// 拖过多个位置连震太剧烈（2026-12-22 用户反馈），
+  /// 只在拾起和放下时各轻触一次。
   void _previewMove(String draggedId, String targetId) {
     if (draggedId == targetId || _draggingId != draggedId) return;
     final ids = [for (final e in _sorted) e.id];
@@ -96,13 +105,12 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
     ids.removeAt(from);
     ids.insert(to, draggedId);
     setState(() => _order = ids);
-    HapticFeedback.selectionClick();
   }
 
   void _dragStarted(String id) {
     _orderBeforeDrag = [for (final e in _sorted) e.id];
     setState(() => _draggingId = id);
-    HapticFeedback.mediumImpact();
+    HapticFeedback.selectionClick();
   }
 
   /// 松手：真拖动过（位移≥14）保留预览顺序并落盘；
@@ -118,13 +126,29 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
       return;
     }
     final ids = [for (final e in _sorted) e.id];
+    // 合并回完整顺序：可见卡按新序填回它们原来占的槽位，
+    // 隐藏卡（未登录网盘等）留在原位；新卡追加末尾。
+    final visible = ids.toSet();
+    final merged = <String>[];
+    var next = 0;
+    for (final id in _savedOrder) {
+      if (visible.contains(id)) {
+        if (next < ids.length) merged.add(ids[next++]);
+      } else {
+        merged.add(id);
+      }
+    }
+    while (next < ids.length) {
+      merged.add(ids[next++]);
+    }
     setState(() {
       _draggingId = null;
       _order = ids;
+      _savedOrder = merged;
     });
     HapticFeedback.lightImpact();
     await Store.saveJsonList(_orderKey, [
-      for (final e in ids) {'id': e}
+      for (final e in merged) {'id': e}
     ]);
   }
 
@@ -176,7 +200,7 @@ class _LibraryReorderGridState extends State<LibraryReorderGrid> {
 
 /// 长按拖动排序（照参考图效果）：拖起卡半透明放大+大阴影+
 /// 品牌色罩层，原位留虚线感占位框，其余卡动画让位，
-/// 起拖/换位/落位震动；长按后原地松手（位移<14）弹编辑菜单。
+/// 起拖/落位各轻触一次、换位不震；长按后原地松手（位移<14）弹编辑菜单。
 class _DraggableCard extends StatefulWidget {
   final LibraryGridItem item;
   final double cellW;
@@ -298,20 +322,51 @@ class _DraggableCardState extends State<_DraggableCard> {
 List<LibraryGridItem> libraryTopItems(BuildContext context,
     {required VoidCallback onMediaLibrary}) {
   return [
-    _item('top:local', Icons.folder, Colors.amber, '本地文件', '本机 / 文件夹 / 播放文件', () => _localSheet(context), footerLeft: '本地'),
+    _item('top:local', Icons.folder, Colors.amber, '本地文件', '本机 / 文件夹 / 播放文件', () => openLibraryLocalSheet(context), footerLeft: '本地'),
     _item('top:photos', Icons.photo_library, Colors.blue, '相册视频', '从照片播放', () => playFromPhotos(context), footerLeft: '相册'),
     _item('top:link', Icons.link, Colors.teal, '网络链接', 'm3u8 / mp4 直链', () => playFromLink(context), footerLeft: '直链'),
     _item('top:media', Icons.video_library, Colors.greenAccent, '媒体库', 'Emby / Jellyfin / AList', onMediaLibrary, footerLeft: '媒体库'),
   ];
 }
 
+/// 内置网盘卡的 key（与 libraryCloudItems 的 id 后缀一致）。
+String libraryCloudKey(CloudKind kind) => switch (kind) {
+      CloudKind.pan115 => 'pan115',
+      CloudKind.pan123 => 'pan123',
+      _ => kind.id,
+    };
+
+/// 资源库默认只展示已登录网盘（2026-12-22 Fujii：
+/// 「默认不展示未登录网盘，想展示就右上角添加登录」）。
+/// 登录失效（凭据还在、已被拒绝）算已登录，保留展示
+/// 亮红色呼吸灯引导重登；未登录的不展示。
+Future<Set<String>> loadShownLibraryCloudKeys() async {
+  await Future.wait([CloudDrives.load(), Guangya.load()]);
+  return {
+    for (final kind in CloudKind.values)
+      if (CloudDrives.loggedIn(kind)) libraryCloudKey(kind),
+    if (Guangya.loggedIn) 'guangya',
+  };
+}
+
 /// 网盘卡片（内置，默认序在上方 4 卡之后、服务器之前）。
-/// 照参考图：名称+绿/红点、右品牌图标、已用/总容量、
-/// 类型+最近打开相对时间。已登录不显示扫码/Cookie 等
-/// 登录方式；容量取不到显示「已登录」，不编造。
-List<LibraryGridItem> libraryCloudItems(BuildContext context) {
-  void push(Widget page) =>
-      Navigator.push(context, MaterialPageRoute(builder: (_) => page));
+/// 照参考图：名称+呼吸灯（已登录绿/失效红）、右品牌图标。
+/// 已登录小字显示已用/总容量 + 最近登录时间（取不到容量
+/// 显示「已登录」，无登录记录不显示时间，都不编造），
+/// 不显示类型/最近打开，也不显示扫码/Cookie 等登录方式；
+/// 已过期保留登录态 + 类型底行，从未打开不显示「未打开」。
+/// onlyKeys 非空时只展示其中网盘（未登录默认隐藏）；
+/// onReturned 在网盘页返回后回调，父页据此刷新展示集合
+/// （页内退出登录后卡片随即消失）。
+List<LibraryGridItem> libraryCloudItems(BuildContext context,
+    {Set<String>? onlyKeys, VoidCallback? onReturned}) {
+  Future<void> push(Widget page) async {
+    await Navigator.push(
+        context, MaterialPageRoute(builder: (_) => page));
+    onReturned?.call();
+  }
+
+  bool shown(String key) => onlyKeys == null || onlyKeys.contains(key);
   return [
     for (final (kind, icon, color, key) in [
       (CloudKind.quark, Icons.cloud, Colors.lightBlue, 'quark'),
@@ -325,15 +380,17 @@ List<LibraryGridItem> libraryCloudItems(BuildContext context) {
       (CloudKind.xunlei, Icons.bolt, Colors.blueAccent, 'xunlei'),
       (CloudKind.yidong, Icons.cloud, Colors.blue, 'yidong'),
     ])
-      _item('cloud:$key', icon, color, kind.label, '',
-          () {
-            CloudDrives.markOpened(kind);
-            push(CloudDrivePage(kind: kind));
-          },
-          iconKey: key, cloudKind: kind, footerLeft: kind.label),
-    _item('cloud:guangya', Icons.wb_sunny, Colors.amber, '光鸭云盘', '',
-        () => push(const GuangyaPage()),
-        iconKey: 'guangya', guangya: true, footerLeft: '光鸭云盘'),
+      if (shown(key))
+        _item('cloud:$key', icon, color, kind.label, '',
+            () {
+              CloudDrives.markOpened(kind);
+              push(CloudDrivePage(kind: kind));
+            },
+            iconKey: key, cloudKind: kind, footerLeft: kind.label),
+    if (shown('guangya'))
+      _item('cloud:guangya', Icons.wb_sunny, Colors.amber, '光鸭云盘', '',
+          () => push(const GuangyaPage()),
+          iconKey: 'guangya', guangya: true, footerLeft: '光鸭云盘'),
   ];
 }
 
@@ -363,7 +420,7 @@ List<LibraryGridItem> libraryExtraItems(BuildContext context) {
         'PIN 锁定空间', () => openLocalPrivate(context),
         footerLeft: '本地'),
     _item('extra:iptv', Icons.live_tv, Colors.redAccent, 'IPTV', '直播列表',
-        () => _iptv(context),
+        () => openLibraryIptv(context),
         footerLeft: '直播'),
     _item(
         'account:bilibili',
@@ -405,10 +462,11 @@ List<LibraryGridItem> libraryExtraItems(BuildContext context) {
 
 
 /// 统一卡片（照参考图）：深色染色渐变大圆角胶囊卡，
-/// 左上名称 17 + 绿/红状态点、右上头像/品牌图标 44、
-/// 中下容量或副信息 14、底行类型 13 + 相对时间 + ⋯。
+/// 左上名称 17 + 状态呼吸灯、右上头像/品牌图标 44、
+/// 中下副信息 14、底行类型 13 + 相对时间 + ⋯。
+/// 已登录网盘例外：小字只剩容量 12，落在底行与 ⋯ 同行。
 /// 浅色主题同结构换浅染色。长按原地松手或点 ⋯ 弹编辑
-/// 菜单：编辑名称 / 修改图标（相册选图）/ 恢复默认，
+/// 菜单：编辑名称 / 修改图标（直进图标库，相册选图在库内）/ 恢复默认，
 /// 落盘本机（library_card_custom_v1）。
 class _LibraryCard extends StatefulWidget {
   final String id;
@@ -507,7 +565,7 @@ class _LibraryCardState extends State<_LibraryCard> {
   }
 
   Future<void> showMenu() async {
-    HapticFeedback.mediumImpact();
+    HapticFeedback.selectionClick();
     // 关键：先抓住根 Navigator。旧写法全程用卡片自己的 context +
     // mounted 把关，菜单开着时父页一刷新（在线探测/容量回来都会
     // setState 重建网格、新建 GlobalKey），卡片 State 就被销毁，
@@ -535,10 +593,6 @@ class _LibraryCardState extends State<_LibraryCard> {
                 icon: Icons.account_circle_outlined,
                 title: '修改图标',
                 onTap: () => Navigator.pop(ctx, 'icon')),
-            OptionTile(
-                icon: Icons.photo_library_outlined,
-                title: '从相册选择',
-                onTap: () => Navigator.pop(ctx, 'album')),
             if (iconB64.isNotEmpty)
               OptionTile(
                   icon: Icons.image_not_supported_outlined,
@@ -602,28 +656,6 @@ class _LibraryCardState extends State<_LibraryCard> {
       await _saveValues(name, iconB64);
       HapticFeedback.lightImpact();
       toast('图标已更新');
-    } else if (action == 'album') {
-      try {
-        final picked = await ImagePicker().pickImage(
-            source: ImageSource.gallery,
-            maxWidth: 256,
-            maxHeight: 256,
-            imageQuality: 85);
-        if (picked == null) return;
-        final bytes = await picked.readAsBytes();
-        if (bytes.isEmpty) {
-          toast('没读到这张图片，换一张试试');
-          return;
-        }
-        iconB64 = base64Encode(bytes);
-        _apply(name, iconB64);
-        await _saveValues(name, iconB64);
-        HapticFeedback.lightImpact();
-        toast('图标已更新');
-      } catch (_) {
-        // 相册权限被拒/选图失败不能装没事，明示原因。
-        toast('打开相册失败，请在系统设置里允许访问照片后重试');
-      }
     } else if (action == 'resetIcon') {
       iconB64 = '';
       _apply(name, iconB64);
@@ -655,7 +687,8 @@ class _LibraryCardState extends State<_LibraryCard> {
     if (_iconB64.isNotEmpty) {
       try {
         return ClipOval(
-          child: Image.memory(base64Decode(_iconB64),
+          // 相册图现在是 data URI，旧存量是纯 base64，两者都认。
+          child: Image.memory(base64Decode(_iconB64.split(',').last),
               width: 44, height: 44, fit: BoxFit.cover),
         );
       } catch (_) {}
@@ -684,7 +717,8 @@ class _LibraryCardState extends State<_LibraryCard> {
   }
 
   static String _relative(int ms) {
-    if (ms <= 0) return '未打开';
+    // 从未打开不显示「未打开」（2026-12-22 Fujii）。
+    if (ms <= 0) return '';
     final diff = DateTime.now().millisecondsSinceEpoch - ms;
     if (diff < 60 * 1000) return '刚刚';
     if (diff < 3600 * 1000) return '${diff ~/ (60 * 1000)}分钟前';
@@ -705,10 +739,14 @@ class _LibraryCardState extends State<_LibraryCard> {
     final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
     final sub = fg.withValues(alpha: 0.62);
 
-    // 状态点与中下行：网盘看登录态/容量，其余用副信息。
+    // 状态呼吸灯与中下行：网盘看登录态/容量，其余用副信息。
+    // online=true 已登录绿呼吸；expired 登录失效红呼吸；
+    // online=false 未登录灰点静态（2026-12-22 Fujii）。
     bool? online;
+    var expired = false;
     var mid = widget.subtitle;
     var relative = '';
+    var loginText = '';
     final k = widget.cloudKind;
     if (k != null) {
       if (!_cloudReady) {
@@ -718,6 +756,7 @@ class _LibraryCardState extends State<_LibraryCard> {
         mid = '未登录';
       } else if (CloudDrives.authExpired(k)) {
         online = false;
+        expired = true;
         mid = '登录已过期';
       } else {
         online = true;
@@ -725,6 +764,8 @@ class _LibraryCardState extends State<_LibraryCard> {
         mid = q != null
             ? '${_fmtBytes(q.used)} / ${_fmtBytes(q.total)}'
             : '已登录';
+        loginText =
+            LibraryInstances.formatLoginTime(CloudDrives.lastLoginMs(k));
       }
       if (_cloudReady) relative = _relative(CloudDrives.lastOpenedMs(k));
     } else if (widget.guangya) {
@@ -733,13 +774,16 @@ class _LibraryCardState extends State<_LibraryCard> {
       } else {
         online = Guangya.loggedIn;
         mid = Guangya.loggedIn ? '已登录' : '未登录';
+        if (Guangya.loggedIn) {
+          loginText = LibraryInstances.formatLoginTime(Guangya.lastLoginMs);
+        }
       }
     }
 
     return GestureDetector(
       onTap: widget.onTap,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+        padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(26),
           gradient: LinearGradient(
@@ -780,15 +824,19 @@ class _LibraryCardState extends State<_LibraryCard> {
                     const SizedBox(width: 5),
                     Padding(
                       padding: const EdgeInsets.only(bottom: 10),
-                      child: Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: online
-                              ? const Color(0xFF2ECC71)
-                              : const Color(0xFFE5484D),
-                        ),
+                      child: BreathingDot(
+                        color: online
+                            ? BreathingDot.okColor
+                            : expired
+                                ? BreathingDot.badColor
+                                : Colors.grey,
+                        // 已登录/登录失效呼吸，未登录灰点静态。
+                        animate: online || expired,
+                        semanticsLabel: online
+                            ? '已登录'
+                            : expired
+                                ? '登录已过期'
+                                : '未登录',
                       ),
                     ),
                   ],
@@ -810,21 +858,38 @@ class _LibraryCardState extends State<_LibraryCard> {
                   ))),
             ]),
             const Spacer(),
-            if (mid.isNotEmpty)
+            // 已登录网盘（online==true）：小字显示容量 + 最近
+            // 登录时间，11.5 号贴卡底——容量一行、登录时间落
+            // 底行与 ⋯ 同行；无容量接口只显示登录时间（无记录
+            // 显示「已登录」）。不再显示类型/最近打开/未打开。
+            // 全卡小字统一小半号并下移（底边距 12→8）。
+            // 未登录/已过期及其余卡片保持中下行 + 底行原样。
+            if (online == true && loginText.isNotEmpty && mid != '已登录') ...[
               Text(mid,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: sub, fontSize: 14)),
-            const SizedBox(height: 4),
-            Row(children: [
+                  style: TextStyle(color: sub, fontSize: 11.5)),
+              const SizedBox(height: 2),
+            ],
+            if (online != true && mid.isNotEmpty)
+              Text(mid,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: sub, fontSize: 13.5)),
+            if (online != true) const SizedBox(height: 2),
+            Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
               Expanded(
-                child: Text(widget.footerLeft,
+                child: Text(
+                    online == true
+                        ? (loginText.isEmpty ? mid : loginText)
+                        : widget.footerLeft,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: sub, fontSize: 13)),
+                    style: TextStyle(
+                        color: sub, fontSize: online == true ? 11.5 : 12.5)),
               ),
-              if (relative.isNotEmpty)
-                Text(relative, style: TextStyle(color: sub, fontSize: 13)),
+              if (online != true && relative.isNotEmpty)
+                Text(relative, style: TextStyle(color: sub, fontSize: 12.5)),
               const SizedBox(width: 2),
               // ⋯ 点击区放大到 36×28（旧版只有图标大小，点不准
               // 也像没反应）；长按卡片同样弹此菜单。
@@ -876,7 +941,8 @@ LibraryGridItem _item(String id, IconData icon, Color color, String title,
   );
 }
 
-void _localSheet(BuildContext context) {
+/// 本地文件入口（资源库卡片与 Emby 胶囊菜单共用）。
+void openLibraryLocalSheet(BuildContext context) {
   showModalBottomSheet<void>(
     context: context,
     builder: (ctx) => SafeArea(
@@ -911,7 +977,8 @@ void _localSheet(BuildContext context) {
   );
 }
 
-Future<void> _iptv(BuildContext context) async {
+/// IPTV 入口（资源库卡片与 Emby 胶囊菜单共用）。
+Future<void> openLibraryIptv(BuildContext context) async {
   final lives =
       (await Store.loadLiveSources()).where((e) => e.enabled).toList();
   if (!context.mounted) return;
