@@ -487,23 +487,6 @@ jobs:
           assert "compileSdk = 36" in pathlib.Path(mk[0]).read_text(), "media_kit compileSdk patch missed: " + mk[0]
           print("media_kit compileSdk ok:", mk[0])
           PYEOF
-          cat >> android/build.gradle.kts <<'KOTEOF'
-
-          subprojects {
-              afterEvaluate {
-                  val ext = extensions.findByName("android") ?: return@afterEvaluate
-                  var done = false
-                  for (m in listOf("setCompileSdk", "compileSdkVersion", "setCompileSdkVersion")) {
-                      try {
-                          ext.javaClass.getMethod(m, Integer::class.java).invoke(ext, 36)
-                          println("compileSdk=36 via $m on $name")
-                          done = true; break
-                      } catch (e: NoSuchMethodException) { }
-                  }
-                  if (!done) println("WARN compileSdk not set on $name (${ext.javaClass.name})")
-              }
-          }
-          KOTEOF
           ls "$ANDROID_HOME/platforms" || ls "$ANDROID_SDK_ROOT/platforms"
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
