@@ -117,6 +117,14 @@ jobs:
           print(p.read_text())
           pbx = pathlib.Path('ios/Runner.xcodeproj/project.pbxproj')
           t = pbx.read_text()
+          if 'OnDeviceTranslateBridge.swift' not in t:
+              bf = 'C10000000000000000000001'; fr = 'C10000000000000000000002'
+              t = t.replace('/* Begin PBXBuildFile section */', '/* Begin PBXBuildFile section */\n\t\t' + bf + ' /* OnDeviceTranslateBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = ' + fr + ' /* OnDeviceTranslateBridge.swift */; };', 1)
+              t = t.replace('/* Begin PBXFileReference section */', '/* Begin PBXFileReference section */\n\t\t' + fr + ' /* OnDeviceTranslateBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnDeviceTranslateBridge.swift; sourceTree = "<group>"; };', 1)
+              t = re.sub(r'(AppDelegate\.swift /\*,)', r'\1\n\t\t\t\t' + fr + ' /* OnDeviceTranslateBridge.swift */,', t, count=1)
+              t = re.sub(r'(AppDelegate\.swift in Sources /\*,)', r'\1\n\t\t\t\t' + bf + ' /* OnDeviceTranslateBridge.swift in Sources */,', t, count=1)
+              assert 'OnDeviceTranslateBridge.swift in Sources' in t
+              pbx.write_text(t); t = pbx.read_text()
           if '-weak_framework Translation' not in t:
               if 'OTHER_LDFLAGS = "' in t:
                   t = re.sub(r'(OTHER_LDFLAGS = "[^"]*)"', r'\1 -weak_framework Translation"', t)
