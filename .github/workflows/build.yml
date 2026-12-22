@@ -467,39 +467,44 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: 插件子工程 compileSdk 统一 36
+      - name: 插件 compileSdk 统一 36（AGP9 写法）
         run: |
-          python3 - <<'PY'
-          import glob, pathlib, re
-          # 1) root build.gradle.kts 追加 subprojects 统一 compileSdk 36（反射调用，避免类路径问题）
-          root = pathlib.Path('android/build.gradle.kts')
-          if root.exists():
-              block = '''
+          python3 - <<'PYEOF'
+          import glob, os, re, pathlib, sys
+          roots = glob.glob(os.path.expanduser("~/.pub-cache/hosted/pub.dev/*/android/build.gradle*"))
+          patched = []
+          for f in roots:
+              p = pathlib.Path(f); t = p.read_text(errors="replace"); orig = t
+              t = re.sub(r"compileSdk(?:Version)?\s*=?\s*[^\s\n}]+", "compileSdk = 36", t)
+              if "compileSdk = 36" not in t and "android {" in t:
+                  t = t.replace("android {", "android {\n    compileSdk = 36", 1)
+              if t != orig:
+                  p.write_text(t); patched.append(f)
+          print("patched plugins:", len(patched))
+          for f in patched: print(" ", f)
+          mk = [f for f in roots if "media_kit_libs_android_video" in f]
+          assert mk, "media_kit_libs_android_video not in pub cache"
+          assert "compileSdk = 36" in pathlib.Path(mk[0]).read_text(), "media_kit compileSdk patch missed: " + mk[0]
+          print("media_kit compileSdk ok:", mk[0])
+          PYEOF
+          cat >> android/build.gradle.kts <<'KOTEOF'
+
           subprojects {
-              val p = this
-              val fix = {
-                  val androidExt = p.extensions.findByName("android")
-                  if (androidExt != null) {
-                      try { androidExt.javaClass.getMethod("setCompileSdkVersion", Int::class.javaPrimitiveType).invoke(androidExt, 36) } catch (e: Exception) {}
-                      try { androidExt.javaClass.getMethod("setCompileSdk", Int::class.javaPrimitiveType).invoke(androidExt, 36) } catch (e: Exception) {}
+              afterEvaluate {
+                  val ext = extensions.findByName("android") ?: return@afterEvaluate
+                  var done = false
+                  for (m in listOf("setCompileSdk", "compileSdkVersion", "setCompileSdkVersion")) {
+                      try {
+                          ext.javaClass.getMethod(m, Integer::class.java).invoke(ext, 36)
+                          println("compileSdk=36 via $m on $name")
+                          done = true; break
+                      } catch (e: NoSuchMethodException) { }
                   }
+                  if (!done) println("WARN compileSdk not set on $name (${ext.javaClass.name})")
               }
-              if (p.state.executed) fix() else p.afterEvaluate { fix() }
           }
-          '''
-              text = root.read_text()
-              if 'setCompileSdkVersion' not in text:
-                  root.write_text(text + block)
-          # 2) pub cache 里插件的 build.gradle 写死的 compileSdk 34 改 36
-          for f in glob.glob(str(pathlib.Path.home() / '.pub-cache/hosted/pub.dev/*/android/build.gradle*')):
-              p = pathlib.Path(f)
-              t = p.read_text(errors='ignore')
-              nt = re.sub(r'(compileSdk(?:Version)?\s*=?\s*)(?:34|35)\b', r'\g<1>36', t)
-              if nt != t:
-                  p.write_text(nt)
-                  print('patched', f)
-          print('compileSdk patch done')
-          PY
+          KOTEOF
+          ls "$ANDROID_HOME/platforms" || ls "$ANDROID_SDK_ROOT/platforms"
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
       - name: 编译 APK
