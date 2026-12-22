@@ -199,6 +199,10 @@ class EmbyServer {
       );
 }
 
+/// 旧名兼容（build 57 Windows 报 EmbySource.fromJson 未定义：
+/// 仓库旧版 media_pages 仍引用旧类名，别名保留 fromJson 等构造）。
+typedef EmbySource = EmbyServer;
+
 /// TVBox 订阅 JSON 里的一个站点。
 class Site {
   final String key;
