@@ -94,7 +94,7 @@ class RexSpider implements Spider {
       final resp = await http
           .get(Uri.parse(TvBox.normalizeUrl(api)),
               headers: const {'User-Agent': 'Mozilla/5.0'})
-          .timeout(const Duration(seconds: 20));
+          .timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) {
         throw Exception('Rex 模块下载失败 HTTP ${resp.statusCode}');
       }
@@ -610,15 +610,15 @@ HtmlDocument.prototype.dispose = function() {};
       trailer.writeln(
           'try { __rexFns[${jsonEncode(n)}] = $n; } catch (e) {}');
     }
-    // 超时分级：日常 meta 10 秒、详情/播放 25 秒、列表/
-    // 搜索 20 秒；检测模式单站全程 15 秒封顶。
+    // 超时分级：日常 meta 10 秒、播放 25 秒、列表/搜索/
+    // 详情 15 秒；检测模式单站全程 15 秒封顶。
     final secs = freshProbe
         ? 15
         : method == 'meta'
             ? 10
-            : (method == 'loadDetail' || method == 'loadResource')
+            : method == 'loadResource'
                 ? 25
-                : 20;
+                : 15;
     final result = await _bridge
         .call(
           bootstrap: _bootstrap,

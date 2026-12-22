@@ -227,7 +227,7 @@ class AListSpider implements Spider {
           },
           body: jsonEncode(body),
         )
-        .timeout(const Duration(seconds: 25));
+        .timeout(const Duration(seconds: 15));
     _log(cfg, 'POST $path -> HTTP ${resp.statusCode}');
     try {
       return _envelope(resp, path);

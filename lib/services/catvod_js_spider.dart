@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:charset/charset.dart';
 import 'package:http/http.dart' as http;
 
 import '../models/models.dart';
@@ -59,29 +60,85 @@ class CatvodJsSpider implements Spider {
     if (_extIsCode) return ext!;
     final hit = _codeCache[api];
     if (hit != null && !freshProbe) return hit;
-    final resp = await http
-        .get(Uri.parse(api), headers: {
-          'User-Agent':
-              'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
-                  'AppleWebKit/605.1.15'
-        })
-        .timeout(_probeCap(const Duration(seconds: 20)));
-    if (resp.statusCode != 200) {
-      throw Exception('JS 源下载失败 HTTP ${resp.statusCode}');
+    // 下载失败重试一次：CMS 订阅的 JS 托管站常偶发 403/超时，
+    // 一次失败整源报加载失败太脆。检测模式不重试（15 秒封顶）。
+    Object? lastErr;
+    for (var attempt = 0; attempt < (freshProbe ? 1 : 2); attempt++) {
+      try {
+        final resp = await http
+            .get(Uri.parse(api), headers: {
+              'User-Agent':
+                  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) '
+                      'AppleWebKit/605.1.15 (KHTML, like Gecko) '
+                      'Version/17.0 Mobile/15E148 Safari/604.1',
+              'Accept': '*/*',
+              'Accept-Language': 'zh-CN,zh;q=0.9',
+            })
+            .timeout(_probeCap(const Duration(seconds: 15)));
+        if (resp.statusCode != 200) {
+          throw Exception('JS 源下载失败（下载阶段）HTTP ${resp.statusCode}');
+        }
+        var code = utf8.decode(resp.bodyBytes, allowMalformed: true);
+        // GBK 编码的旧源：UTF-8 解出大量替换符时按 GBK 重解，
+        // 否则中文字符串/正则全坏，语法或逻辑整源失败。
+        if ('\uFFFD'.allMatches(code).length > 20) {
+          try {
+            code = gbk.decode(resp.bodyBytes);
+          } catch (_) {}
+        }
+        final head = code.trimLeft();
+        // 托管站 WAF/404 页常以 HTTP 200 返回 HTML：旧实现照单
+        // 缓存并 evaluate，报笼统语法错且进程内永远好不了。
+        if (head.startsWith('<') &&
+            (head.toLowerCase().contains('<html') ||
+                head.toLowerCase().contains('<!doctype'))) {
+          throw Exception('JS 源下载失败（下载阶段）：服务器返回的是网页'
+              '而不是 JS 代码（可能被站点拦截或链接已失效）');
+        }
+        if (code.trim().length < 20) {
+          throw Exception('JS 源下载失败（下载阶段）：代码为空或过短'
+              '（${code.trim().length} 字）');
+        }
+        _codeCache[api] = code;
+        return code;
+      } catch (e) {
+        lastErr = e;
+        if (attempt == 0 && !freshProbe) {
+          await Future<void>.delayed(const Duration(milliseconds: 600));
+        }
+      }
     }
-    final code = utf8.decode(resp.bodyBytes, allowMalformed: true);
-    _codeCache[api] = code;
-    return code;
+    throw lastErr ?? Exception('JS 源下载失败（下载阶段）');
   }
 
   /// ES module 导出转普通脚本：export default X -> var __catvod = X；
   /// module.exports = X 同理。bootstrap 的 __call 读 __catvod，
   /// 没有导出时回退全局 __spider。
   static String transform(String code) {
-    var c = code.replaceFirst(
+    var c = code;
+    // BOM/shebang 开头 JSCore 直接 SyntaxError。
+    if (c.startsWith('\uFEFF')) c = c.substring(1);
+    c = c.replaceFirst(RegExp(r'^#![^\n]*\n'), '');
+    c = c.replaceFirst(
         RegExp(r'export\s+default\s+'), 'var __catvod = ');
     c = c.replaceFirst(
         RegExp(r'module\.exports\s*=\s*'), 'var __catvod = ');
+    // 其余 ES module 导出残留同样整源语法错误：export {a as
+    // default} / export const|let|var|function|class / export {}。
+    c = c.replaceAllMapped(
+        RegExp(r'(^|[;\n])\s*export\s*\{([^}]*)\}\s*;?'),
+        (m) {
+          final inner = m.group(2) ?? '';
+          final def = RegExp(r'([\w$]+)\s+as\s+default').firstMatch(inner);
+          return def != null
+              ? '${m.group(1) ?? ''}var __catvod = ${def.group(1)};'
+              : (m.group(1) ?? '');
+        });
+    c = c.replaceAllMapped(
+        RegExp(r'(^|[;\n])\s*export\s+(?=(?:const|let|var|function|class|async)\b)'),
+        (m) => m.group(1) ?? '');
+    // import.meta 在 JSCore 无模块上下文直接语法错误。
+    c = c.replaceAll('import.meta', '({})');
     // FongMi 模板常 import {req,local,md5,load,_} from
     // 'assets://js/lib/cat.js'：JSCore 无模块系统，import 语句
     // 直接语法错误整源加载失败。req/local/md5 宿主已提供，
@@ -142,9 +199,9 @@ function __call(method, args) {
     // 检测模式单站全程 15 秒封顶，内层按剩余预算封顶。
     final secs = freshProbe
         ? 15
-        : (method == 'detail' || method == 'play')
+        : method == 'play'
             ? 25
-            : 20;
+            : 15;
     return _bridge.call(
       bootstrap: _bootstrap,
       pluginCode: code,
@@ -159,14 +216,18 @@ function __call(method, args) {
     );
   }
 
+  String? _initError;
+
   Future<void> _ensureInit() async {
     if (_inited.contains(api) && !freshProbe) return;
     _inited.add(api);
     try {
       await _invoke('init', [_extIsCode ? '' : (ext ?? '')]);
-    } catch (_) {
+      _initError = null;
+    } catch (e) {
       // 个别源没有 init 或 init 需配置，失败不挡后续调用；
-      // 真失效会在 home/category 报错。
+      // 但记下真实原因，home 也失败时一并报出，不吞错。
+      _initError = '$e'.replaceFirst(RegExp(r'^Exception:\s*'), '');
     }
   }
 
@@ -198,7 +259,16 @@ function __call(method, args) {
   @override
   Future<(List<Category>, List<Vod>)> home() async {
     await _ensureInit();
-    final homeMap = _map(await _invoke('home', [false]));
+    final Map<String, dynamic> homeMap;
+    try {
+      homeMap = _map(await _invoke('home', [false]));
+    } catch (e) {
+      final msg = '$e'.replaceFirst(RegExp(r'^Exception:\s*'), '');
+      if (_initError != null && !_initError!.contains('__missing')) {
+        throw Exception('$msg（init 阶段同样失败：$_initError）');
+      }
+      rethrow;
+    }
     if (homeMap['__missing'] != null) {
       throw Exception('JS 源没有 home 方法，格式不兼容');
     }

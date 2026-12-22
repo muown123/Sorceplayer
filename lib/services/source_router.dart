@@ -85,14 +85,22 @@ Spider? _spiderForFresh(Site site) {
     case 3:
       final api = site.api.trim();
       final lower = api.toLowerCase();
-      if (lower.contains('drpy') && lower.endsWith('.js')) {
+      // api 带 ?query/#hash 时 endsWith('.js') 失效，JS 站被判
+      // 不支持/误路由（CMS 订阅常见 .js?token= 形态）。
+      final path = lower.split('?').first.split('#').first;
+      final extPath =
+          (site.ext ?? '').trim().toLowerCase().split('?').first;
+      if ((lower.contains('drpy') && path.endsWith('.js')) ||
+          // 引擎名不含 drpy 但 ext 是规则 .js 链接：drpy 形态，
+          // 误走 CatVod 会下载引擎后报无 home/加载失败。
+          (path.endsWith('.js') && extPath.endsWith('.js'))) {
         return DrpySpider(
             name: site.name, engineUrl: api, ext: site.ext ?? '');
       }
-      if (lower.endsWith('.py')) {
+      if (path.endsWith('.py')) {
         return PySpider(name: site.name, apiUrl: api, ext: site.ext);
       }
-      if (lower.endsWith('.js')) {
+      if (path.endsWith('.js')) {
         // 订阅里的 CatVod JS 爬虫（api=js 链接，ext=init 配置）
         return CatvodJsSpider(name: site.name, api: api, ext: site.ext);
       }

@@ -497,8 +497,32 @@ class TvBox {
   /// 不是这两类返回 null，走原订阅解析。
   /// 内容识别单站点（HG/iDuanju/WeBox/Rex/RSS/AList），
   /// 打开与健康检测共用同一判定，勿在别处另写一套。
+  /// FongMi WebHome 首页标记（靠 fm SDK 桥工作）。
+  static bool isWebHome(String text) =>
+      text.contains('WEBHOME_CONFIG') || text.contains('fongmiBridge');
+
+  static String? htmlTitle(String text) => RegExp(
+          r'<title[^>]*>([^<]+)</title>', caseSensitive: false)
+      .firstMatch(text)
+      ?.group(1)
+      ?.trim();
+
   static Site? siteFromText(String origin, String rawText) {
     final t = rawText.trim();
+    // WebHome 首页（本地 .html / 链接原文）：type=13 网页站，
+    // ext=webhome 标记，打开时注入 fm 桥（见 HtmlPage），
+    // 名字取 <title>。不当普通网页进浏览器预览降级。
+    if ((t.toLowerCase().startsWith('<!doctype html') ||
+            t.toLowerCase().startsWith('<html')) &&
+        isWebHome(t)) {
+      final title = htmlTitle(t);
+      return Site(
+          key: 'webhome:$origin',
+          name: (title == null || title.isEmpty) ? 'WebHome 首页' : title,
+          type: 13,
+          api: origin,
+          ext: 'webhome');
+    }
     if ((t.startsWith('<?xml') || t.startsWith('<rss') ||
             t.startsWith('<feed')) &&
         (t.contains('<rss') || t.contains('<feed') ||
@@ -773,7 +797,7 @@ class TvBox {
       final rawResp = await _client
           .get(Uri.parse(normalizeUrl(subscriptionUrl)),
               headers: {'User-Agent': _ua})
-          .timeout(const Duration(seconds: 20));
+          .timeout(const Duration(seconds: 15));
       if (rawResp.statusCode != 200) {
         throw Exception('HTTP ${rawResp.statusCode}');
       }
@@ -818,13 +842,19 @@ class TvBox {
       if (t.startsWith('\uFEFF')) t = t.substring(1);
       if (t.startsWith('<')) {
         // 订阅/源返回 HTML：不白屏，转成 HTML 网页站（type=13）
-        // 在 App 内 WebView 打开，可提取视频/图片。
+        // 在 App 内 WebView 打开，可提取视频/图片。WebHome
+        // 首页带 fm 桥标记+页面标题，打开时注入桥真工作。
+        final webHome = isWebHome(t);
+        final title = htmlTitle(t);
         return [
           Site(
-              key: 'html',
-              name: 'HTML 网页',
+              key: webHome ? 'webhome:$subscriptionUrl' : 'html',
+              name: (title == null || title.isEmpty)
+                  ? (webHome ? 'WebHome 首页' : 'HTML 网页')
+                  : title,
               type: 13,
-              api: subscriptionUrl)
+              api: subscriptionUrl,
+              ext: webHome ? 'webhome' : null)
         ];
       }
       t = t
@@ -839,13 +869,28 @@ class TvBox {
       data = await _getJson(subscriptionUrl);
     }
     // iDuanju 插件订阅 {name, plugins:[{id,name,manifest,type,...}]}：
-    // video/shortdrama 转 type=7 站点（api=manifest 链接，ext=type），
-    // music/comic/novel/live 暂不支持，跳过不报错。
+    // 已支持 type 全转 type=7 站点（api=manifest 链接，ext=type）；
+    // music/comic/novel/audiobook 点开由 SitePage 转对应媒体页
+    // （纯音乐订阅如音源缝合版不再整订阅报错）。不支持的 type
+    // 跳过计数，不整订阅失败。
     if (data is Map<String, dynamic> && data['plugins'] is List) {
       final sites = <Site>[];
+      final seenTypes = <String>{};
+      var skipped = 0;
       for (final p in (data['plugins'] as List).whereType<Map>()) {
-        final type = '${p['type'] ?? ''}';
-        if (type != 'video' && type != 'shortdrama') continue;
+        final type = '${p['type'] ?? ''}'.trim().toLowerCase();
+        if (type.isNotEmpty) seenTypes.add(type);
+        if (!const {
+          'video',
+          'shortdrama',
+          'music',
+          'comic',
+          'novel',
+          'audiobook'
+        }.contains(type)) {
+          skipped++;
+          continue;
+        }
         final manifestRaw =
             '${p['manifest'] ?? p['url'] ?? p['downloadUrl'] ?? ''}';
         if (manifestRaw.isEmpty) continue;
@@ -862,7 +907,9 @@ class TvBox {
         ));
       }
       if (sites.isEmpty) {
-        throw Exception('iDuanju 订阅里没有 video/shortdrama 插件');
+        throw Exception('iDuanju 订阅里没有可用的插件'
+            '（插件类型：${seenTypes.isEmpty ? '未标注' : seenTypes.join('/')}，'
+            '跳过不支持的 $skipped 个）');
       }
       return sites;
     }

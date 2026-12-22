@@ -53,8 +53,30 @@ class DetectedSource {
         'weboxenc' => 'WeBox 加密源',
         'sjsenc' => '专属加密源（.sjs）',
         'html' => 'HTML 网页',
+        'webhome' => 'WebHome 首页',
         _ => '未知格式',
       };
+
+
+  /// iDuanju 订阅/单插件归属：含 video/shortdrama 进点播
+  /// （混合订阅里的音乐/漫画/小说插件在点播源列表里点开
+  /// 自动转对应媒体页）；纯音乐/漫画/小说/听书订阅进对应
+  /// 媒体页展开，不再误判 video 后报「没有 video 插件」。
+  static String _idjTarget(Map<String, dynamic> m) {
+    final types = <String>[];
+    if (m['plugins'] is List) {
+      for (final e in (m['plugins'] as List).whereType<Map>()) {
+        types.add('${e['type'] ?? ''}'.trim().toLowerCase());
+      }
+    } else if (m['manifest'] is Map) {
+      types.add('${(m['manifest'] as Map)['type'] ?? ''}'.trim().toLowerCase());
+    }
+    if (types.any((t) => t == 'video' || t == 'shortdrama')) return 'video';
+    for (final t in types) {
+      if (const {'music', 'comic', 'novel', 'audiobook'}.contains(t)) return t;
+    }
+    return 'video';
+  }
 
   /// 确凿加密（文件头 REXENC/FWENC/WBXJS1、.webox.enc 或
   /// .sjs 专属加密后缀）：提示与种类对应（见 EncryptedSource）。
@@ -97,11 +119,17 @@ class SourceDetect {
       return const DetectedSource('sqlite', 'video');
     }
 
-    // HTML 网页（本地 .html / 网页链接）：浏览+提取媒体，不是源协议
+    // HTML 网页（本地 .html / 网页链接）：浏览+提取媒体，不是源协议。
+    // FongMi WebHome 首页（WEBHOME_CONFIG/fongmiBridge 标记）单独
+    // 识别：它靠 fm SDK 桥工作（搜索/播放/历史/缓存），当普通
+    // 网页打开只会进「浏览器预览」降级，内容不对。
     if (lowerName.endsWith('.html') ||
         lowerName.endsWith('.htm') ||
         t.toLowerCase().startsWith('<!doctype html') ||
         t.toLowerCase().startsWith('<html')) {
+      if (t.contains('WEBHOME_CONFIG') || t.contains('fongmiBridge')) {
+        return const DetectedSource('webhome', 'video');
+      }
       return const DetectedSource('html', 'video');
     }
 
@@ -166,10 +194,10 @@ class SourceDetect {
       final m = j.cast<String, dynamic>();
       if (m['plugins'] is List &&
           (m['plugins'] as List).any((e) => e is Map && e['manifest'] != null)) {
-        return const DetectedSource('idj-sub', 'video');
+        return DetectedSource('idj-sub', _idjTarget(m));
       }
       if (m['manifest'] is Map && m['files'] is Map) {
-        return const DetectedSource('idj-plugin', 'video');
+        return DetectedSource('idj-plugin', _idjTarget(m));
       }
       if (m['manifest'] is Map && m['code'] is String) {
         return const DetectedSource('hg', 'video');

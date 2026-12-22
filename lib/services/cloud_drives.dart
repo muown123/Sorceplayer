@@ -235,6 +235,11 @@ class CloudDrives {
   /// 资源库卡片用：最近打开时间 / 上次取到的容量（落盘，
   /// 进资源库先显示旧值再后台刷新，不阻塞上屏）。
   static final Map<CloudKind, int> _lastOpened = {};
+
+  /// 最近一次登录成功时间（落盘，资源库卡片显示用）。
+  /// 只在真登录成功时记；凭据刷新/槽位切换不算登录。
+  /// 存量已登录无记录 = 0，卡片不显示时间、不编造。
+  static final Map<CloudKind, int> _lastLogin = {};
   static final Map<CloudKind, CloudQuota> _quotaCache = {};
   static final Map<CloudKind, int> _quotaAt = {};
 
@@ -252,6 +257,7 @@ class CloudDrives {
         _expired.add(k);
       }
       _lastOpened[k] = p.getInt('cloud_${k.id}_last_opened') ?? 0;
+      _lastLogin[k] = p.getInt('cloud_${k.id}_last_login') ?? 0;
       final qu = p.getInt('cloud_${k.id}_quota_used') ?? 0;
       final qt = p.getInt('cloud_${k.id}_quota_total') ?? 0;
       if (qt > 0) _quotaCache[k] = CloudQuota(qu, qt);
@@ -266,6 +272,33 @@ class CloudDrives {
       loggedIn(k) && _expired.contains(k);
 
   static int lastOpenedMs(CloudKind k) => _lastOpened[k] ?? 0;
+
+  static int lastLoginMs(CloudKind k) => _lastLogin[k] ?? 0;
+
+  /// 登录成功后记时间（各登录入口验证通过后调用）。
+  static Future<void> _markLoggedIn(CloudKind k) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _lastLogin[k] = now;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setInt('cloud_${k.id}_last_login', now);
+    } catch (_) {}
+  }
+
+  /// 多账号槽位切换时恢复该账号自己的登录时间
+  /// （不算新登录，只是把记录换回对应账号）。
+  static Future<void> setLastLoginMs(CloudKind k, int ms) async {
+    await load();
+    _lastLogin[k] = ms;
+    try {
+      final p = await SharedPreferences.getInstance();
+      if (ms > 0) {
+        await p.setInt('cloud_${k.id}_last_login', ms);
+      } else {
+        await p.remove('cloud_${k.id}_last_login');
+      }
+    } catch (_) {}
+  }
 
   static Future<void> markOpened(CloudKind k) async {
     await load();
@@ -492,9 +525,11 @@ class CloudDrives {
     await p.remove(_expiredKey(k));
     _quotaCache.remove(k);
     _quotaAt.remove(k);
+    _lastLogin.remove(k);
     await p.remove('cloud_${k.id}_quota_used');
     await p.remove('cloud_${k.id}_quota_total');
     await p.remove('cloud_${k.id}_quota_at');
+    await p.remove('cloud_${k.id}_last_login');
   }
 
   /// 多账号实例凭据槽位切换用（library_instances.dart）：
@@ -660,6 +695,7 @@ class CloudDrives {
           '${k.isTokenKind ? k.cookieHint : 'Cookie'} 无效或已过期：$msg');
     }
     await _saveCookie(k, _cookies[k]!);
+    await _markLoggedIn(k);
   }
 
   /// 账号密码登录（PikPak / 123）。密码只用于当次请求，不落盘。
@@ -689,6 +725,7 @@ class CloudDrives {
       rethrow;
     }
     await _saveCookie(k, _cookies[k]!);
+    await _markLoggedIn(k);
   }
 
   /// token 类网盘的凭据 JSON（access/refresh token 等）。
@@ -853,6 +890,7 @@ class CloudDrives {
           throw Exception('${lj['error'] ?? '115 扫码登录失败'}');
         }
         await _saveCookie(k, cookie);
+        await _markLoggedIn(k);
         return true;
       case CloudKind.quark:
         final reqId =
@@ -883,6 +921,7 @@ class CloudDrives {
           throw Exception('夸克扫码登录失败，未拿到登录 Cookie');
         }
         await _saveCookie(k, cookie);
+        await _markLoggedIn(k);
         return true;
       default:
         throw Exception('${k.label} 不支持扫码登录');
@@ -2008,6 +2047,7 @@ class CloudDrives {
       rethrow;
     }
     await _saveCookie(CloudKind.xunlei, _cookies[CloudKind.xunlei]!);
+    await _markLoggedIn(CloudKind.xunlei);
   }
 
   static Future<void> _xlSaveTokens(Map<String, dynamic> j) async {
@@ -2247,6 +2287,7 @@ class CloudDrives {
       rethrow;
     }
     await _saveCookie(CloudKind.yidong, auth);
+    await _markLoggedIn(CloudKind.yidong);
   }
 
   static Future<List<CloudFile>> _listYidong(String parentId) async {

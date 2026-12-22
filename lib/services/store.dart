@@ -13,6 +13,7 @@ class Store {
   static const _subsKey = 'subscriptions';
   static const _embyServersKey = 'emby_servers';
   static const _embyCurrentKey = 'emby_current_server';
+  static const _embyHomePosKey = 'emby_home_positions';
   static const _livesKey = 'live_sources';
   static const _historyKey = 'watch_history';
   static const _historyCap = 100;
@@ -98,6 +99,59 @@ class Store {
   static Future<void> saveEmbyCurrent(String server) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_embyCurrentKey, server);
+  }
+
+  /// 某服首页离开时的位置（纵向滚动偏移 + 轮播张号），
+  /// 按服务器分开存，杀进程后也恢复；没存过返回 null。
+  static Future<({double offset, int carousel})?> loadEmbyHomePosition(
+      String server) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_embyHomePosKey);
+      if (raw == null || raw.isEmpty) return null;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final e = map[server];
+      if (e is! Map) return null;
+      final offset = (e['offset'] as num?)?.toDouble() ?? 0;
+      final carousel = (e['carousel'] as num?)?.toInt() ?? 0;
+      if (offset <= 0 && carousel <= 0) return null;
+      return (offset: offset < 0 ? 0 : offset, carousel: carousel < 0 ? 0 : carousel);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> saveEmbyHomePosition(
+      String server, double offset, int carousel) async {
+    if (server.isEmpty) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      Map<String, dynamic> map = {};
+      final raw = prefs.getString(_embyHomePosKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) map = decoded;
+      }
+      map[server] = {
+        'offset': offset < 0 ? 0 : offset,
+        'carousel': carousel < 0 ? 0 : carousel,
+      };
+      await prefs.setString(_embyHomePosKey, jsonEncode(map));
+    } catch (_) {}
+  }
+
+  /// 删服务器时连带清掉它的首页位置记录。
+  static Future<void> removeEmbyHomePosition(String server) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_embyHomePosKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return;
+      if (decoded.remove(server) != null) {
+        await prefs.setString(_embyHomePosKey, jsonEncode(decoded));
+      }
+    } catch (_) {}
   }
 
   /// 更新某个服务器的展示信息（图标/锁/统计/上次播放等），
@@ -410,7 +464,7 @@ class Store {
     await prefs.setInt(_skipOutroKey, sec);
   }
 
-  // ---- 画中画开关（默认开：退出/退后台自动 PiP，播放页显示按钮）----
+  // ---- 画中画开关（默认开：退后台自动 PiP，播放页显示按钮；点关闭真退出不进 PiP）----
   static Future<bool> loadPipEnabled() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool(_pipKey) ?? true;

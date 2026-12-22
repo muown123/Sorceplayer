@@ -31,7 +31,7 @@ class JarSpider implements Spider {
   bool _inited = false;
 
   /// 检测模式：单站全程 15 秒封顶，内层按 probeDeadline
-  /// 剩余预算封顶；日常打开首页/分类/搜索 20 秒封顶。
+  /// 剩余预算封顶；日常打开首页/分类/搜索/详情 15 秒封顶。
   bool freshProbe = false;
   /// 检测单站总截止（source_check 注入，开始+14 秒）：
   /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
@@ -115,9 +115,9 @@ class JarSpider implements Spider {
           .timeout(_probeCap(Duration(
               seconds: freshProbe
                   ? 15
-                  : !const ['home', 'category', 'search'].contains(method)
+                  : method == 'play'
                       ? 45
-                      : 20)));
+                      : 15)));
     } on PlatformException catch (e) {
       throw Exception('jar 爬虫「$name」执行失败：${e.message ?? e.code}');
     }

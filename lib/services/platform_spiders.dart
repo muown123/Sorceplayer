@@ -333,7 +333,7 @@ class DouyinSpider implements Spider {
       Uri.parse('https://www.douyin.com/aweme/v1/web/hot/search/list/'
           '?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1'),
       headers: await _headers(),
-    ).timeout(const Duration(seconds: 20));
+    ).timeout(const Duration(seconds: 15));
     if (resp.statusCode != 200) {
       throw Exception('抖音热搜榜请求失败 HTTP ${resp.statusCode}');
     }
@@ -419,7 +419,7 @@ class DouyinSpider implements Spider {
           '&search_channel=aweme_video_web&count=20&offset=0'
           '&keyword=${Uri.encodeQueryComponent(keyword)}'),
       headers: await _headers(),
-    ).timeout(const Duration(seconds: 20));
+    ).timeout(const Duration(seconds: 15));
     final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
     Map<String, dynamic> j;
     try {
@@ -453,7 +453,7 @@ class DouyinSpider implements Spider {
         Uri.parse('https://www.douyin.com/aweme/v1/web/aweme/detail/'
             '?device_platform=webapp&aid=6383&aweme_id=$awemeId'),
         headers: await _headers(),
-      ).timeout(const Duration(seconds: 20));
+      ).timeout(const Duration(seconds: 15));
       final j = _asMap(
           jsonDecode(utf8.decode(resp.bodyBytes, allowMalformed: true)));
       final detail = _asMap(j['aweme_detail']);

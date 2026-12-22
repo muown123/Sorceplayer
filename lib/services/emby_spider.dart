@@ -240,8 +240,22 @@ class EmbySpider implements Spider {
   /// 全局 keep-alive 客户端：复用 TCP/TLS 连接，进服不再每请求握手。
   static final http.Client _client = http.Client();
 
+  /// 手动选定的线路（胶囊菜单「切换线路」），按服务器记，
+  /// 新建 spider 实例时沿用；没选过用主线路。
+  static final Map<String, String> _preferredBase = {};
+
   /// 当前实际连通的线路（主线路失败切备用后更新）。
-  late String _base = server;
+  late String _base = _preferredBase[server] ?? server;
+
+  /// 当前线路地址（菜单打勾用）。
+  String get currentBase => _base;
+
+  /// 手动切换线路：之后 API/图片/播放都走这条，
+  /// 连不上仍按原策略自动试其他备用线路。
+  void useBase(String line) {
+    _base = line;
+    _preferredBase[server] = line;
+  }
 
   Future<SourceConfig> _config() async {
     if (_cfg != null) return _cfg!;
@@ -1542,7 +1556,7 @@ class EmbySpider implements Spider {
       people.add((
         name: '${e['Name'] ?? ''}',
         role: '${e['Role'] ?? e['Type'] ?? ''}',
-        image: pid.isEmpty ? '' : _image(pid, 'Primary', cfg, maxWidth: 342),
+        image: pid.isEmpty ? '' : _image(pid, 'Primary', cfg, maxWidth: 480),
       ));
     }
     final ticks = (m['RunTimeTicks'] as num?)?.toInt() ?? 0;
@@ -1567,7 +1581,7 @@ class EmbySpider implements Spider {
       id: id,
       name: '${m['Name'] ?? ''}',
       type: type,
-      poster: _image(id, 'Primary', cfg, maxWidth: 400, quality: 80, tag: primaryTag),
+      poster: _image(id, 'Primary', cfg, maxWidth: 800, quality: 90, tag: primaryTag),
       backdrop: backdropTags.isEmpty
           ? ''
           : _image(id, 'Backdrop', cfg,
@@ -1604,7 +1618,7 @@ class EmbySpider implements Spider {
       criticRating: (m['CriticRating'] as num?)?.toDouble() ?? 0,
       backdrops: [
         for (final t in backdropTags)
-          _image(id, 'Backdrop', cfg, maxWidth: 780, quality: 80, tag: '$t'),
+          _image(id, 'Backdrop', cfg, maxWidth: 1280, quality: 85, tag: '$t'),
       ],
     );
   }

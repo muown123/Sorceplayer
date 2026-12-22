@@ -303,7 +303,7 @@ class PluginRegistry {
             add(PluginRecord(
               id: '${sub.url}|${s.key}|${s.api}',
               name: s.name,
-              group: s.ext == 'shortdrama' ? '短剧' : '长视频',
+              group: s.type == 7 ? _groupOf(s.ext ?? '', null) : '长视频',
               format: switch (s.type) {
                 5 => 'hg',
                 6 => 'webox',

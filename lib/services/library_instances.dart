@@ -23,6 +23,7 @@ class LibraryInstance {
   final int lastOpenedMs;
   final int quotaUsed; // 字节，0 = 未取到（不编造）
   final int quotaTotal;
+  final int lastLoginMs; // 最近登录成功时间，0 = 无记录（不编造）
   const LibraryInstance({
     required this.id,
     required this.kindId,
@@ -31,14 +32,36 @@ class LibraryInstance {
     this.lastOpenedMs = 0,
     this.quotaUsed = 0,
     this.quotaTotal = 0,
+    this.lastLoginMs = 0,
   });
 
   CloudKind? get kind => cloudKindFromId(kindId);
   bool get isGuangya => kindId == 'guangya';
-  String get typeLabel => isGuangya ? '光鸭云盘' : (kind?.label ?? kindId);
+  bool get isExtra => extraKindLabels.containsKey(kindId);
+  String get typeLabel => isGuangya
+      ? '光鸭云盘'
+      : (kind?.label ?? extraKindLabels[kindId] ?? kindId);
+
+  /// 2026-12-22 新接入 9 类（extra_drive_page.dart 通用页，
+  /// 凭据 JSON 存同一槽位，不走 CloudDrives 引擎换入）。
+  static const extraKindLabels = {
+    'webdav': 'WebDAV',
+    'smb': 'SMB',
+    'ftp': 'FTP',
+    'plex': 'Plex',
+    'ugreen': '绿联云',
+    'fnos': '飞牛影视',
+    'onedrive': 'OneDrive',
+    'dropbox': 'Dropbox',
+    'gdrive': 'Google Drive',
+  };
 
   LibraryInstance copyWith(
-          {String? name, int? lastOpenedMs, int? quotaUsed, int? quotaTotal}) =>
+          {String? name,
+          int? lastOpenedMs,
+          int? quotaUsed,
+          int? quotaTotal,
+          int? lastLoginMs}) =>
       LibraryInstance(
         id: id,
         kindId: kindId,
@@ -47,6 +70,7 @@ class LibraryInstance {
         lastOpenedMs: lastOpenedMs ?? this.lastOpenedMs,
         quotaUsed: quotaUsed ?? this.quotaUsed,
         quotaTotal: quotaTotal ?? this.quotaTotal,
+        lastLoginMs: lastLoginMs ?? this.lastLoginMs,
       );
 
   Map<String, dynamic> toJson() => {
@@ -57,12 +81,16 @@ class LibraryInstance {
         'lastOpened': lastOpenedMs,
         'quotaUsed': quotaUsed,
         'quotaTotal': quotaTotal,
+        'lastLogin': lastLoginMs,
       };
 
   static LibraryInstance? fromJson(Map<String, dynamic> j) {
     final id = '${j['id'] ?? ''}';
     final kindId = '${j['kind'] ?? ''}';
-    if (id.isEmpty || (kindId != 'guangya' && cloudKindFromId(kindId) == null)) {
+    if (id.isEmpty ||
+        (kindId != 'guangya' &&
+            cloudKindFromId(kindId) == null &&
+            !extraKindLabels.containsKey(kindId))) {
       return null;
     }
     int n(Object? v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}') ?? 0;
@@ -74,6 +102,7 @@ class LibraryInstance {
       lastOpenedMs: n(j['lastOpened']),
       quotaUsed: n(j['quotaUsed']),
       quotaTotal: n(j['quotaTotal']),
+      lastLoginMs: n(j['lastLogin']),
     );
   }
 }
@@ -114,6 +143,31 @@ class LibraryInstances {
   static Future<LibraryInstance> createGuangya() =>
       _create('guangya', '光鸭云盘');
 
+  static Future<LibraryInstance> createExtra(String kindId) =>
+      _create(kindId, LibraryInstance.extraKindLabels[kindId] ?? kindId);
+
+  /// 新接入 9 类的凭据（JSON，只存本机槽位、不进备份）。
+  static Future<Map<String, String>> extraCred(LibraryInstance inst) async {
+    final p = await SharedPreferences.getInstance();
+    try {
+      final j = jsonDecode(p.getString(_credKey(inst.id)) ?? '');
+      if (j is Map) {
+        return {for (final e in j.entries) '${e.key}': '${e.value ?? ''}'};
+      }
+    } catch (_) {}
+    return {};
+  }
+
+  static Future<void> saveExtraCred(
+      LibraryInstance inst, Map<String, String> cred) async {
+    final p = await SharedPreferences.getInstance();
+    if (cred.isEmpty) {
+      await p.remove(_credKey(inst.id));
+    } else {
+      await p.setString(_credKey(inst.id), jsonEncode(cred));
+    }
+  }
+
   static Future<LibraryInstance> _create(String kindId, String label) async {
     final list = await load();
     final same = list.where((e) => e.kindId == kindId).length;
@@ -121,7 +175,10 @@ class LibraryInstances {
     final inst = LibraryInstance(
       id: '${kindId}_$now',
       kindId: kindId,
-      name: '$label ${same + 2}',
+      // 新接入 9 类无内置卡，第一个就叫本名；网盘额外账号从 2 起
+      name: LibraryInstance.extraKindLabels.containsKey(kindId) && same == 0
+          ? label
+          : '$label ${same + (LibraryInstance.extraKindLabels.containsKey(kindId) ? 1 : 2)}',
       createdAtMs: now,
     );
     await _save([...list, inst]);
@@ -146,6 +203,7 @@ class LibraryInstances {
   static Future<bool> hasCredential(LibraryInstance inst) async {
     final p = await SharedPreferences.getInstance();
     final cred = p.getString(_credKey(inst.id)) ?? '';
+    if (inst.isExtra) return cred.isNotEmpty && cred != '{}';
     if (!inst.isGuangya) return cred.isNotEmpty;
     try {
       final j = (jsonDecode(cred) as Map).cast<String, dynamic>();
@@ -172,6 +230,11 @@ class LibraryInstances {
   /// 激活某账号实例：其凭据换入引擎单例。
   /// 之后打开 CloudDrivePage(kind) 即该账号。
   static Future<void> activate(LibraryInstance inst) async {
+    if (inst.isExtra) {
+      await update(inst.copyWith(
+          lastOpenedMs: DateTime.now().millisecondsSinceEpoch));
+      return;
+    }
     if (inst.isGuangya) {
       await Guangya.load();
       final p = await SharedPreferences.getInstance();
@@ -179,7 +242,11 @@ class LibraryInstances {
       await p.setString(
           activeId.isEmpty ? 'guangya_default_cred' : _credKey(activeId),
           Guangya.exportCredential());
+      if (activeId.isEmpty) {
+        await p.setInt('guangya_default_last_login', Guangya.lastLoginMs);
+      }
       await Guangya.importCredential(p.getString(_credKey(inst.id)) ?? '');
+      await Guangya.setLastLoginMs(inst.lastLoginMs);
       await p.setString('guangya_active_inst', inst.id);
       await update(inst.copyWith(
           lastOpenedMs: DateTime.now().millisecondsSinceEpoch));
@@ -190,8 +257,13 @@ class LibraryInstances {
     await CloudDrives.load();
     await _stashCurrent(kind);
     final p = await SharedPreferences.getInstance();
+    if ((p.getString(_activeKey(kind)) ?? '').isEmpty) {
+      await p.setInt(
+          'cloud_${kind.id}_default_last_login', CloudDrives.lastLoginMs(kind));
+    }
     final cred = p.getString(_credKey(inst.id)) ?? '';
     await CloudDrives.importCredential(kind, cred);
+    await CloudDrives.setLastLoginMs(kind, inst.lastLoginMs);
     await p.setString(_activeKey(kind), inst.id);
     await update(inst.copyWith(
         lastOpenedMs: DateTime.now().millisecondsSinceEpoch));
@@ -201,16 +273,25 @@ class LibraryInstances {
   /// 并把刚取到的容量快照存进实例（卡片显示用）。
   /// 返回该实例是否已登录（凭据非空）。
   static Future<bool> deactivate(LibraryInstance inst) async {
+    if (inst.isExtra) {
+      await update(inst.copyWith(
+          lastOpenedMs: DateTime.now().millisecondsSinceEpoch));
+      return hasCredential(inst);
+    }
     if (inst.isGuangya) {
       await Guangya.load();
       final p = await SharedPreferences.getInstance();
       final cred = Guangya.exportCredential();
       final wasLoggedIn = Guangya.loggedIn;
       await p.setString(_credKey(inst.id), cred);
+      final loginMs = Guangya.lastLoginMs;
       await update(inst.copyWith(
-          lastOpenedMs: DateTime.now().millisecondsSinceEpoch));
+          lastOpenedMs: DateTime.now().millisecondsSinceEpoch,
+          lastLoginMs: loginMs));
       await Guangya.importCredential(
           p.getString('guangya_default_cred') ?? '');
+      await Guangya.setLastLoginMs(
+          p.getInt('guangya_default_last_login') ?? 0);
       await p.remove('guangya_active_inst');
       return wasLoggedIn;
     }
@@ -221,7 +302,8 @@ class LibraryInstances {
     final cred = CloudDrives.exportCredential(kind);
     await p.setString(_credKey(inst.id), cred);
     var updated = inst.copyWith(
-        lastOpenedMs: DateTime.now().millisecondsSinceEpoch);
+        lastOpenedMs: DateTime.now().millisecondsSinceEpoch,
+        lastLoginMs: CloudDrives.lastLoginMs(kind));
     if (cred.isNotEmpty) {
       final q = await CloudDrives.quota(kind);
       if (q != null && q.total > 0) {
@@ -231,6 +313,8 @@ class LibraryInstances {
     await update(updated);
     final def = p.getString(_defaultCredKey(kind)) ?? '';
     await CloudDrives.importCredential(kind, def);
+    await CloudDrives.setLastLoginMs(
+        kind, p.getInt('cloud_${kind.id}_default_last_login') ?? 0);
     await p.remove(_activeKey(kind));
     return cred.isNotEmpty;
   }
@@ -250,5 +334,20 @@ class LibraryInstances {
     }
 
     return '${fmt(used)} / ${fmt(total)}';
+  }
+
+  /// 最近登录时间文案：今天/昨天/M月d日登录，跨年带年份。
+  /// ms<=0（存量无记录）返回空，卡片不显示、不编造。
+  static String formatLoginTime(int ms) {
+    if (ms <= 0) return '';
+    final t = DateTime.fromMillisecondsSinceEpoch(ms);
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(t.year, t.month, t.day);
+    final diff = today.difference(day).inDays;
+    if (diff <= 0) return '今天登录';
+    if (diff == 1) return '昨天登录';
+    if (t.year == now.year) return '${t.month}月${t.day}日登录';
+    return '${t.year}年${t.month}月${t.day}日登录';
   }
 }

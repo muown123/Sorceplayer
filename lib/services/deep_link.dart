@@ -13,6 +13,7 @@ import 'source_detect.dart';
 import 'store.dart';
 import 'tvbox.dart';
 import 'local_files.dart';
+import 'link_extract.dart';
 
 /// Sorce 专用链接（深链）：`sorce://` scheme，点链接唤起 App。
 ///
@@ -134,12 +135,14 @@ class DeepLink {
   static Future<void> handleScanned(String raw) async {
     var text = raw.trim();
     if (text.isEmpty) return;
-    // 文字里夹链接时截取链接部分
-    if (!text.startsWith('sorce://') &&
-        !text.startsWith('http://') &&
-        !text.startsWith('https://')) {
-      final m = RegExp(r'(sorce://|https?://)\S+').firstMatch(text);
-      if (m != null) text = m.group(0)!;
+    // 文字里夹多个链接：全部提取逐个添加，不只取第一个
+    if (!text.startsWith('sorce://')) {
+      final extracted = LinkExtract.extract(text);
+      if (extracted.links.length > 1) {
+        await _add(text, openAfter: false);
+        return;
+      }
+      if (extracted.links.length == 1) text = extracted.links.single.url;
     }
     if (text.startsWith('sorce://')) {
       final uri = Uri.tryParse(text);
@@ -215,9 +218,60 @@ class DeepLink {
   /// 返回添加好的点播订阅（媒体/直播类返回 null）。
   static Future<Subscription?> _add(String url,
       {String name = '', String group = '', bool openAfter = false}) async {
-    if (!await _confirm(
-        openAfter ? '打开并添加这个源？' : '添加这个源？', url, name)) {
+    // url 参数/扫码文本里夹多个链接：确认一次，逐个添加并汇总
+    final extracted = LinkExtract.extract(url);
+    if (extracted.links.length > 1) {
+      if (!await _confirm(
+          '添加这 ${extracted.links.length} 个源？',
+          extracted.links.map((l) => l.url).join('\n'),
+          name)) {
+        return null;
+      }
+      var added = 0, updated = 0, skipped = 0, failed = 0;
+      final failures = <String>[];
+      for (final link in extracted.links) {
+        final r = await _addOne(link.url,
+            name: link.name.isNotEmpty ? link.name : name,
+            group: group,
+            confirm: false);
+        switch (r.$2) {
+          case 'added':
+            added++;
+          case 'updated':
+            updated++;
+          case 'skipped':
+            skipped++;
+          default:
+            failed++;
+            failures.add('${link.url}：${r.$3}');
+        }
+      }
+      skipped += extracted.duplicateCount;
+      _toast('批量导入完成：新增 $added'
+          '${updated > 0 ? '，覆盖更新 $updated' : ''}'
+          '${skipped > 0 ? '，跳过 $skipped' : ''}'
+          '${failed > 0 ? '，失败 $failed（${failures.join('；')}）' : ''}');
       return null;
+    }
+    final single = extracted.links.isEmpty ? url : extracted.links.single.url;
+    final singleName = name.isNotEmpty
+        ? name
+        : (extracted.links.isEmpty ? '' : extracted.links.single.name);
+    final r = await _addOne(single,
+        name: singleName, group: group, openAfter: openAfter);
+    return r.$1;
+  }
+
+  /// 添加单个源，返回 (订阅或 null, 状态, 说明)。
+  static Future<(Subscription?, String, String)> _addOne(String url,
+      {String name = '',
+      String group = '',
+      bool openAfter = false,
+      bool confirm = true}) async {
+    if (confirm &&
+        !await _confirm(
+        openAfter ? '打开并添加这个源？' : '添加这个源？', url, name)) {
+      return (null, 'skipped', '已取消');
     }
     final asked = Subscription(
       name: name.isEmpty ? url : name,
@@ -250,6 +304,28 @@ class DeepLink {
         final entries = await MediaSources.load(mediaKind);
         final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
         if (oldIdx >= 0) {
+          final ctx = _ctx;
+          final overwrite = ctx == null
+              ? false
+              : await showDialog<bool>(
+                  context: ctx,
+                  builder: (dctx) => AlertDialog(
+                    title: const Text('该源已存在'),
+                    content: Text(
+                        '「${entries[oldIdx].name}」已经添加过了，链接相同。是否覆盖更新？'),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(dctx, false),
+                          child: const Text('取消')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(dctx, true),
+                          child: const Text('覆盖')),
+                    ],
+                  ),
+                );
+          if (overwrite != true) return (null, 'skipped', '已存在，未覆盖');
+        }
+        if (oldIdx >= 0) {
           final old = entries[oldIdx];
           entries[oldIdx] = entry.copyWith(
               group: old.group,
@@ -265,35 +341,35 @@ class DeepLink {
         MediaSources.invalidateCaches();
         revision.value++;
         _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
-        return null;
+        return (null, oldIdx >= 0 ? 'updated' : 'added', '');
       }
       if (detected.isEncrypted) {
         _toast(detected.encryptedMessage);
-        return null;
+        return (null, 'failed', detected.encryptedMessage);
       }
       if (detected.target == 'live') {
-        await _saveLive(asked);
+        final status = await _saveLive(asked);
         revision.value++;
         _toast('已导入${detected.label}，到直播源打开');
-        return null;
+        return (null, status, status == 'skipped' ? '已存在，未覆盖' : '');
       }
-      if (detected.format == 'html') {
+      if (detected.format == 'html' || detected.format == 'webhome') {
         // 网页链接：不存成订阅，直接 App 内打开
         _nav?.push(MaterialPageRoute(
             builder: (_) => HtmlPage(
                 title: name.isEmpty ? '网页' : name,
                 url: TvBox.normalizeUrl(url))));
-        return null;
+        return (null, 'added', '网页链接已在 App 内打开');
       }
     } catch (_) {
       // 拉取/识别失败按后缀兜底，再不行走订阅流程不阻断
       final lowerPath =
           (Uri.tryParse(TvBox.normalizeUrl(url))?.path ?? '').toLowerCase();
       if (lowerPath.endsWith('.m3u')) {
-        await _saveLive(asked);
+        final status = await _saveLive(asked);
         revision.value++;
         _toast('已导入直播源，到直播源打开');
-        return null;
+        return (null, status, status == 'skipped' ? '已存在，未覆盖' : '');
       }
     }
     var sub = asked;
@@ -308,7 +384,7 @@ class DeepLink {
     final idx = subs.indexWhere((s) => _normKey(s.url) == _normKey(sub.url));
     if (idx >= 0) {
       final ctx = _ctx;
-      if (ctx == null) return null;
+      if (ctx == null) return (null, 'failed', '页面未就绪');
       final overwrite = await showDialog<bool>(
         context: ctx,
         builder: (dctx) => AlertDialog(
@@ -324,7 +400,7 @@ class DeepLink {
           ],
         ),
       );
-      if (overwrite != true) return subs[idx];
+      if (overwrite != true) return (subs[idx], 'skipped', '已存在，未覆盖');
       sub = sub.copyWith(
           pinned: subs[idx].pinned,
           enabled: subs[idx].enabled,
@@ -341,13 +417,33 @@ class DeepLink {
     }
     revision.value++;
     _toast('已添加订阅「${sub.name}」');
-    return sub;
+    return (sub, idx >= 0 ? 'updated' : 'added', '');
   }
 
-  static Future<void> _saveLive(Subscription live) async {
+  static Future<String> _saveLive(Subscription live) async {
     final lives = await Store.loadLiveSources();
     final idx = lives.indexWhere((s) => _normKey(s.url) == _normKey(live.url));
     if (idx >= 0) {
+      final ctx = _ctx;
+      final overwrite = ctx == null
+          ? false
+          : await showDialog<bool>(
+              context: ctx,
+              builder: (dctx) => AlertDialog(
+                title: const Text('该直播源已存在'),
+                content: Text(
+                    '「${lives[idx].name}」已经添加过了，链接相同。是否覆盖更新？'),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(dctx, false),
+                      child: const Text('取消')),
+                  FilledButton(
+                      onPressed: () => Navigator.pop(dctx, true),
+                      child: const Text('覆盖')),
+                ],
+              ),
+            );
+      if (overwrite != true) return 'skipped';
       lives[idx] = live.copyWith(
           pinned: lives[idx].pinned,
           enabled: lives[idx].enabled,
@@ -355,10 +451,12 @@ class DeepLink {
           remark: lives[idx].remark,
           name: lives[idx].userNamed ? lives[idx].name : live.name,
           userNamed: lives[idx].userNamed || live.userNamed);
-    } else {
-      lives.add(live);
+      await Store.saveLiveSources(lives);
+      return 'updated';
     }
+    lives.add(live);
     await Store.saveLiveSources(lives);
+    return 'added';
   }
 
   /// 打开订阅：已添加直接进站点列表；未添加先确认添加再打开。

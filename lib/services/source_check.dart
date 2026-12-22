@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
@@ -50,6 +51,10 @@ class SourceCheckResult {
 /// 命中直接标黄「需验证/需授权」，免得批量检测连环弹窗。
 class SourceChecker {
   static const _storeKey = 'source_check_results';
+
+  /// 结果落盘版本号：自动检测在后台写结果时 +1，点播源页
+  /// 监听后重读状态点，不用退出重进才看到新状态。
+  static final resultsRevision = ValueNotifier<int>(0);
 
   static bool _isPy(Site s) =>
       s.type == 3 && s.api.trim().toLowerCase().endsWith('.py');
@@ -114,6 +119,26 @@ class SourceChecker {
         if (spider is CatvodJsSpider) {
           spider.freshProbe = true;
           spider.probeDeadline = probeDeadline;
+        }
+        // iDuanju 音乐插件没有视频 home：用 charts 探针判可用，
+        // 不误判失效（纯音乐订阅进点播列表时同理）。
+        if (site.type == 7 &&
+            (site.ext ?? '').trim().toLowerCase() == 'music' &&
+            spider is IdjSpider) {
+          phase = 'charts';
+          final r = await spider.invokeRaw('charts', {});
+          final list = ((r as Map?)?['charts'] as List?) ??
+              ((r as Map?)?['items'] as List?) ??
+              [];
+          final tracks = list
+              .whereType<Map>()
+              .expand((c) => ((c['tracks'] as List?) ?? []))
+              .length;
+          if (list.isEmpty) {
+            throw const _CheckFail('失效 · 音乐插件榜单为空（源站可能已挂或改版）');
+          }
+          return '${speedLabel()} · ${sw.elapsedMilliseconds}ms · '
+              '音乐榜单 ${list.length} 个 · 曲目 $tracks 首';
         }
         Future<List<Vod>> catOf(Category c) => spider != null
             ? spider.category(c.id, 1)
@@ -425,5 +450,6 @@ class SourceChecker {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_storeKey,
         jsonEncode({for (final e in entries) e.key: e.value.toJson()}));
+    resultsRevision.value++;
   }
 }

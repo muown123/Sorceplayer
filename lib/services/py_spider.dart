@@ -43,7 +43,7 @@ class PySpider implements Spider {
   }
 
   /// 检测模式：单站全程 15 秒封顶，内层按 probeDeadline
-  /// 剩余预算封顶；日常打开 20 秒封顶。
+  /// 剩余预算封顶；日常打开列表/详情/搜索 15 秒封顶。
   bool freshProbe = false;
   /// 检测单站总截止（source_check 注入，开始+14 秒）：
   /// 内层每步超时按剩余预算封顶，串行叠加也不破 15 秒。
@@ -362,7 +362,7 @@ class PySpider implements Spider {
       try {
         resp = await http
             .get(Uri.parse(apiUrl), headers: {'User-Agent': _ua})
-            .timeout(_probeCap(const Duration(seconds: 20)));
+            .timeout(_probeCap(const Duration(seconds: 15)));
       } on TimeoutException {
         throw PySpiderException('下载 py 源「$name」超时：脚本源响应太慢，请检查网络/代理后重试。');
       } catch (e) {
@@ -467,7 +467,7 @@ class PySpider implements Spider {
   Future<(List<Category>, List<Vod>)> home() async {
     final data = await _call('/home', {},
         what: 'py 源「$name」加载首页',
-        timeout: Duration(seconds: freshProbe ? 15 : 20));
+        timeout: const Duration(seconds: 15));
     final cats = <Category>[];
     for (final c in (data['class'] as List?) ?? []) {
       if (c is Map) {
@@ -487,14 +487,15 @@ class PySpider implements Spider {
       '/category',
       {'tid': typeId, 'pg': page},
       what: 'py 源「$name」加载分类',
-      timeout: Duration(seconds: freshProbe ? 15 : 20),
+      timeout: const Duration(seconds: 15),
     );
     return _vodList(data);
   }
 
   @override
   Future<Vod?> detail(String id) async {
-    final data = await _call('/detail', {'id': id}, what: 'py 源「$name」加载详情');
+    final data = await _call('/detail', {'id': id},
+        what: 'py 源「$name」加载详情', timeout: const Duration(seconds: 15));
     final list = _vodList(data);
     return list.isEmpty ? null : list.first;
   }
@@ -505,7 +506,7 @@ class PySpider implements Spider {
       '/search',
       {'key': keyword, 'pg': 1},
       what: 'py 源「$name」搜索',
-      timeout: const Duration(seconds: 45),
+      timeout: const Duration(seconds: 15),
     );
     return _vodList(data);
   }

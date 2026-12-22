@@ -127,14 +127,14 @@ function __call(method, args){ return module.exports[method](args); }
 ''';
   }
 
-  // 超时分级：日常列表类 20 秒、详情/播放 25 秒；检测
+  // 超时分级：日常列表/详情 15 秒、播放 25 秒；检测
   // 模式单站全程 15 秒封顶，内层按剩余预算封顶。
   Future<dynamic> _invoke(String method, Map<String, dynamic> args) {
     final secs = freshProbe
         ? 15
-        : (method == 'detail' || method == 'playback')
+        : method == 'playback'
             ? 25
-            : 20;
+            : 15;
     return _bridge
           .call(
               bootstrap: _bootstrap,

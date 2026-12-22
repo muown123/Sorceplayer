@@ -509,6 +509,15 @@ class MediaSources {
         }
       }
     } catch (_) {}
+    if (format == 'webhome' || format == 'html') {
+      // 网页/WebHome 用 <title> 命名（如「宝宝巴士」），
+      // 不用域名/文件名冒充。
+      final title = RegExp(r'<title[^>]*>([^<]+)</title>', caseSensitive: false)
+          .firstMatch(text)
+          ?.group(1)
+          ?.trim();
+      if (title != null && title.isNotEmpty) return title;
+    }
     if (format == 'podcast' || format == 'rss') {
       final title = RssSpider.parseFeed(text, baseUrl: origin).title;
       if (title.isNotEmpty) return title;
@@ -1414,12 +1423,12 @@ class IdjMedia {
     }
     final dynamic r;
     try {
-      // 总封顶 20 秒：内层请求不取消，迟到成功仍回写缓存，
+      // 总封顶 15 秒：内层请求不取消，迟到成功仍回写缓存，
       // 点重试多半直接命中，不用从零再等一轮。
       r = await _cached('pages', {'id': id, 'chapterId': chapterId})
-          .timeout(const Duration(seconds: 20));
+          .timeout(const Duration(seconds: 15));
     } on TimeoutException {
-      throw Exception('章节加载超时（20 秒），源站响应太慢，点重试再试或换个源');
+      throw Exception('章节加载超时（15 秒），源站响应太慢，点重试再试或换个源');
     } catch (e) {
       final msg = cleanError(e);
       if (isBlockedError(msg)) {
@@ -1502,10 +1511,15 @@ class IdjMedia {
   Future<List<({String name, List<Map<String, dynamic>> tracks})>>
       charts() async {
     final r = await _invokeMusic('charts', {});
-    return (((r as Map?)?['charts'] as List?) ?? [])
+    // 榜单字段两形态：{charts:[...]} 与缝合版音乐插件的
+    // {items:[{name,tracks}]}，都认，不让榜单空白。
+    final rawCharts = ((r as Map?)?['charts'] as List?) ??
+        ((r as Map?)?['items'] as List?) ??
+        [];
+    return rawCharts
         .whereType<Map>()
         .map((c) => (
-              name: '${c['name'] ?? '榜单'}',
+              name: '${c['name'] ?? c['title'] ?? '榜单'}',
               tracks: (((c['tracks'] as List?) ?? []))
                   .whereType<Map>()
                   .map((e) => Map<String, dynamic>.from(e))

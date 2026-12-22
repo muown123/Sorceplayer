@@ -588,8 +588,8 @@ class LegadoSpider {
       return method == 'POST'
           ? http
               .post(uri, headers: h, body: _encodeBytes(body, charset))
-              .timeout(const Duration(seconds: 25))
-          : http.get(uri, headers: h).timeout(const Duration(seconds: 25));
+              .timeout(const Duration(seconds: 15))
+          : http.get(uri, headers: h).timeout(const Duration(seconds: 15));
     }
 
     var resp = await send();

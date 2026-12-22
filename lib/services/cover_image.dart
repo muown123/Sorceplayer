@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
@@ -170,6 +171,37 @@ class _CoverImageState extends State<CoverImage> {
   /// 手动点按重试会清掉（旧实现重试被负缓存挡住、点了没反应）。
   static final _failedUntil = <String, DateTime>{};
   static Future<Directory>? _docsDir;
+
+  /// 本次运行学到的假封面域名：同域名封面图 404 满 5 次后，
+  /// 该域名条目（有播放直链时）直接截帧，不再每张先等一轮
+  /// 图片 404。已知假图模式见 VideoCover.isKnownFakePic。
+  static final _host404 = <String, int>{};
+  static final _learnedFakeHosts = <String>{};
+
+  static void _note404(String url) {
+    final host = Uri.tryParse(url)?.host ?? '';
+    if (host.isEmpty) return;
+    final n = (_host404[host] ?? 0) + 1;
+    _host404[host] = n;
+    if (n >= 5) _learnedFakeHosts.add(host);
+  }
+
+  bool get _isFakePic =>
+      VideoCover.isKnownFakePic(_url) ||
+      _learnedFakeHosts.contains(Uri.tryParse(_url)?.host ?? '');
+
+  /// 当前格子是否在视口内（截帧队列可见优先用）。
+  bool _onScreen() {
+    if (!mounted) return false;
+    final box = context.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || !box.attached) return false;
+    final offset = box.localToGlobal(Offset.zero);
+    final screen = MediaQuery.sizeOf(context);
+    return offset.dy + box.size.height > 0 &&
+        offset.dy < screen.height &&
+        offset.dx + box.size.width > 0 &&
+        offset.dx < screen.width;
+  }
 
   /// 缓存键：只认 URL 本身，剥掉易变鉴权参数（Emby api_key
   /// 每次登录都变、签名 URL 每会话变），请求头不进键。
@@ -417,10 +449,9 @@ class _CoverImageState extends State<CoverImage> {
     if (force) _failedUntil.remove(_key);
     // 无封面地址、或已知假封面图（瑟瑟.db vod_pic 95% 404）
     // 且有播放直链：直接截帧，不先白等一轮图片 404。
-    if ((!_cacheable || VideoCover.isKnownFakePic(_url)) &&
-        widget.videoUrl.isNotEmpty) {
+    if ((!_cacheable || _isFakePic) && widget.videoUrl.isNotEmpty) {
       final thumb = await VideoCover.thumb(widget.videoUrl,
-          isCancelled: () => !mounted);
+          isCancelled: () => !mounted, isOnScreen: _onScreen);
       final aspect = await _aspectOf(thumb);
       if (!mounted) return;
       setState(() {
@@ -464,7 +495,7 @@ class _CoverImageState extends State<CoverImage> {
     var result = f;
     if (result == null && widget.videoUrl.isNotEmpty) {
       result = await VideoCover.thumb(widget.videoUrl,
-          isCancelled: () => !mounted);
+          isCancelled: () => !mounted, isOnScreen: _onScreen);
       if (!mounted) return;
     }
     final aspect = await _aspectOf(result);
@@ -587,6 +618,7 @@ class _CoverImageState extends State<CoverImage> {
               if (bytes != null) break outer;
               break; // 200 但不是图/超限：换 Referer 也没用
             } on _HttpStatus catch (e) {
+              if (e.code == 404) _note404(u);
               if (e.code == 403 || e.code == 429) continue;
               if (e.code >= 500) {
                 await Future<void>.delayed(
@@ -694,7 +726,7 @@ class _CoverImageState extends State<CoverImage> {
       }
       final cap = widget.cacheWidth > 1920 ? widget.cacheWidth : 1920;
       if (decodeW > cap) decodeW = cap;
-      return _buildImage(decodeW);
+      return _buildImage(decodeW, dispW, dispH);
     });
   }
 
@@ -707,7 +739,7 @@ class _CoverImageState extends State<CoverImage> {
       builder: (ctx) => AlertDialog(
         title: const Text('封面诊断'),
         content: Text('封面图：$picHost'
-            '${VideoCover.isKnownFakePic(_url) ? '（已知假地址，直接截帧）' : ''}\n'
+            '${_isFakePic ? '（已知假地址，直接截帧）' : ''}\n'
             '截帧直链：$vidHost\n'
             '截帧结果：${reason.isEmpty ? '未记录（可能还在排队/负缓存中）' : reason}'),
         actions: [
@@ -729,7 +761,7 @@ class _CoverImageState extends State<CoverImage> {
     );
   }
 
-  Widget _buildImage(int decodeW) {
+  Widget _buildImage(int decodeW, double? dispW, double? dispH) {
     // 截帧封面已落盘时优先显示（无封面地址/假地址走这条）。
     if (!_cacheable && _file == null && widget.videoUrl.isEmpty) {
       return Image.network(
@@ -770,49 +802,157 @@ class _CoverImageState extends State<CoverImage> {
                 child: Center(child: CircularProgressIndicator()))
             : widget.placeholder,
       );
-      // 截帧兜底也失败：占位右下角给个 ⓘ，点开看失败原因
-      // （封面假地址源专用诊断，正常封面不出现）。
-      if (_failed && widget.videoUrl.isNotEmpty) {
+      // 截帧封面（假地址源）：占位区分排队/截帧中/失败，
+      // 不再和「没有封面」长一个样。失败给重试+ⓘ 诊断。
+      if (widget.videoUrl.isNotEmpty) {
         return Stack(
           fit: StackFit.passthrough,
           children: [
             body,
-            Positioned(
-              right: 2,
-              bottom: 2,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: _showCoverDiag,
-                child: const Padding(
-                  padding: EdgeInsets.all(4),
-                  child: Icon(Icons.info_outline,
-                      size: 16, color: Colors.white54),
+            if (!_failed)
+              Positioned(
+                left: 4,
+                bottom: 4,
+                child: ValueListenableBuilder<int>(
+                  valueListenable: VideoCover.revision,
+                  builder: (_, __, ___) {
+                    final s = VideoCover.statusOf(widget.videoUrl);
+                    // 正常封面图下载中不加标签，只截帧路径显示。
+                    if (s == null && !_isFakePic) {
+                      return const SizedBox.shrink();
+                    }
+                    final label = switch (s) {
+                      ThumbStatus.queued => '排队中',
+                      ThumbStatus.grabbing => '截帧中',
+                      _ => '加载中',
+                    };
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.black45,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const SizedBox(
+                            width: 9,
+                            height: 9,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 1.6, color: Colors.white70),
+                          ),
+                          const SizedBox(width: 4),
+                          Text(label,
+                              style: const TextStyle(
+                                  fontSize: 10, color: Colors.white70)),
+                        ],
+                      ),
+                    );
+                  },
                 ),
               ),
-            ),
+            if (_failed) ...[
+              Positioned(
+                right: 24,
+                bottom: 2,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    VideoCover.clearFailure(widget.videoUrl);
+                    setState(() => _failed = false);
+                    _load(force: true);
+                  },
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(Icons.refresh,
+                        size: 16, color: Colors.white54),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: 2,
+                bottom: 2,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _showCoverDiag,
+                  child: const Padding(
+                    padding: EdgeInsets.all(4),
+                    child: Icon(Icons.info_outline,
+                        size: 16, color: Colors.white54),
+                  ),
+                ),
+              ),
+            ],
           ],
         );
       }
       return body;
     }
-    return Image.file(
-      f,
-      width: widget.width,
-      height: widget.height,
-      fit: widget.fit,
-      cacheWidth: decodeW,
-      filterQuality: FilterQuality.medium,
-      frameBuilder: (ctx, child, frame, wasSync) {
-        if (wasSync || frame != null) return child;
-        return widget.placeholder;
-      },
-      errorBuilder: (_, __, ___) {
-        // 缓存文件损坏/不可解码：删掉并负缓存，别每次进页都解毒图。
-        unawaited(f.delete().catchError((_) => f));
-        _failedUntil[_key] = DateTime.now().add(const Duration(minutes: 2));
-        return widget.placeholder;
-      },
-    );
+    Widget img(BoxFit fit, int cw) => Image.file(
+          f,
+          width: widget.width,
+          height: widget.height,
+          fit: fit,
+          cacheWidth: cw,
+          filterQuality: FilterQuality.medium,
+          frameBuilder: (ctx, child, frame, wasSync) {
+            if (wasSync || frame != null) return child;
+            return widget.placeholder;
+          },
+          errorBuilder: (_, __, ___) {
+            // 缓存文件损坏/不可解码：删掉并负缓存，别每次进页都解毒图。
+            unawaited(f.delete().catchError((_) => f));
+            _failedUntil[_key] =
+                DateTime.now().add(const Duration(minutes: 2));
+            return widget.placeholder;
+          },
+        );
+    // 显示不全修复（2026-12-22）：横图/方图进竖版海报框（或竖图
+    // 进横框）cover 会裁掉三成以上内容，封面上的剧名常被切没。
+    // 裁切损失 >25% 时改「模糊填充底 + 完整图 contain」：剧名
+    // 完整可见，上下/左右是同图模糊色彩不是黑边。只管卡片级
+    // 尺寸（宽<=240、高<=360、短边>64 排除头像图标），轮播/
+    // 详情头图等大图 cacheWidth>=900 保持 cover 全幅不回退。
+    final smart = widget.fit == BoxFit.cover &&
+        widget.cacheWidth < 900 &&
+        _imgAspect > 0 &&
+        dispW != null &&
+        dispH != null &&
+        dispW <= 240 &&
+        dispH <= 360 &&
+        dispW > 64 &&
+        dispH > 64;
+    if (smart) {
+      final boxAspect = dispW / dispH;
+      final kept = boxAspect < _imgAspect
+          ? boxAspect / _imgAspect
+          : _imgAspect / boxAspect;
+      if (kept < 0.75) {
+        final scheme = Theme.of(context).colorScheme;
+        return SizedBox(
+          width: dispW,
+          height: dispH,
+          child: Stack(
+          fit: StackFit.expand,
+          children: [
+            // 模糊底：同图 cover 放大 1.15 盖住模糊边缘，低清
+            // 解码省内存；罩一层主题色，两主题占位底都自然。
+            Transform.scale(
+              scale: 1.15,
+              child: ImageFiltered(
+                imageFilter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+                child: img(BoxFit.cover, 240),
+              ),
+            ),
+            ColoredBox(color: scheme.surface.withValues(alpha: 0.18)),
+            img(BoxFit.contain, decodeW),
+          ],
+          ),
+        );
+      }
+    }
+    return img(widget.fit, decodeW);
   }
 }
 

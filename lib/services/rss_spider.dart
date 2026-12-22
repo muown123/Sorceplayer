@@ -60,7 +60,7 @@ class RssSpider implements Spider {
         'Accept':
             'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
         if (cfg.cookie.isNotEmpty) 'Cookie': cfg.cookie,
-      }).timeout(const Duration(seconds: 25));
+      }).timeout(const Duration(seconds: 15));
       if (cfg.debug) {
         SourceDebugLog.add(url, 'GET RSS -> HTTP ${resp.statusCode}');
       }

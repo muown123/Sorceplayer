@@ -23,6 +23,9 @@ class CoverProxy {
     _server!.listen(_handle);
   }
 
+  /// 本地代理根地址（未启动为空串），供 WebHome fm.res 拼图。
+  static String get baseUrl => _port == 0 ? '' : 'http://127.0.0.1:$_port';
+
   /// 把加密封面改写成本地代理地址；未启动时返回原地址。
   static String wrap(String url, String key, String iv) {
     if (url.isEmpty || _port == 0) return url;
@@ -47,6 +50,7 @@ class CoverProxy {
 
   static Future<void> _handle(HttpRequest req) async {
     if (req.uri.path == '/vimg') return _handleVenera(req);
+    if (req.uri.path == '/img') return _handleImg(req);
     try {
       final u = req.uri.queryParameters['u'] ?? '';
       final key = req.uri.queryParameters['k'] ?? '';
@@ -120,3 +124,26 @@ class CoverProxy {
     return cipher.process(data);
   }
 }
+
+Future<void> _handleImg(HttpRequest req) async {
+    try {
+      final u = req.uri.queryParameters['u'] ?? '';
+      final headers = <String, String>{};
+      try {
+        (jsonDecode(req.uri.queryParameters['h'] ?? '{}') as Map)
+            .forEach((k, v) => headers['$k'] = '$v');
+      } catch (_) {}
+      final resp = await http
+          .get(Uri.parse(u), headers: headers)
+          .timeout(const Duration(seconds: 20));
+      if (resp.statusCode != 200) throw Exception('img ${resp.statusCode}');
+      final ct = resp.headers['content-type'];
+      if (ct != null) {
+        req.response.headers.contentType = ContentType.parse(ct);
+      }
+      req.response.add(resp.bodyBytes);
+    } catch (_) {
+      req.response.statusCode = 502;
+    }
+    await req.response.close();
+  }

@@ -175,8 +175,13 @@ class JsBridge {
     // 队列等的是内层真实执行而非超时包装：超时只让调用方先
     // 拿到错误，内层未结束前下一 call 不得并发进同一 runtime
     // （复用 runtime 时并发 evaluate 会互相踩状态）。
+    // 超时从真正拿到执行闸开始计，不含同桥排队/全桥闸等待：
+    // CMS 订阅里 JS 站多、预取并发时，排队就把 15 秒耗光，
+    // 还没开始执行就报超时/加载失败（2026-12-22 真机反馈）。
+    final started = Completer<void>();
     final inner = _queue.then((_) async {
       await _acquireGate();
+      if (!started.isCompleted) started.complete();
       try {
       await _ensureStorageLoaded();
       try {
@@ -216,21 +221,27 @@ class JsBridge {
       }
     });
     _queue = inner.then((_) {}, onError: (_) {});
-    return _withGuardTimeout(inner, timeout);
+    return _withGuardTimeout(inner, timeout, started.future);
   }
 
   /// 超时计时在等用户操作（新域名弹窗/真人验证页）时暂停：
-  /// 否则用户验证到一半插件先报执行超时。
+  /// 否则用户验证到一半插件先报执行超时。started 未完成
+  /// （还在排队等执行闸）时同样不计时。
   Future<dynamic> _withGuardTimeout(
-      Future<dynamic> future, Duration timeout) {
+      Future<dynamic> future, Duration timeout, Future<void> started) {
     final completer = Completer<dynamic>();
     var deadline = DateTime.now().add(timeout);
+    var running = false;
+    started.then((_) {
+      running = true;
+      deadline = DateTime.now().add(timeout);
+    });
     final timer = Timer.periodic(const Duration(milliseconds: 500), (t) {
       if (completer.isCompleted) {
         t.cancel();
         return;
       }
-      if (PluginGuard.isInteracting) {
+      if (!running || PluginGuard.isInteracting) {
         deadline = DateTime.now().add(timeout);
       } else if (DateTime.now().isAfter(deadline)) {
         t.cancel();
@@ -263,6 +274,10 @@ class JsBridge {
   }) async {
     // 插件代码体积上限：超大脚本 evaluate 会长时间占主线程，
     // 直接报错提示而不是拖死进程（音乐源已有同类上限）。
+    // UTF-8 BOM 开头 JSCore 直接 SyntaxError，整源加载失败。
+    if (pluginCode.startsWith('\uFEFF')) {
+      pluginCode = pluginCode.substring(1);
+    }
     if (pluginCode.length > 2 * 1024 * 1024) {
       throw Exception('插件代码过大（${pluginCode.length ~/ 1024}KB），已中止执行');
     }
@@ -490,7 +505,9 @@ $pluginCode
                 '})();'
             : initCode(const []));
         if (initRes.isError) {
-          throw Exception('JS 插件加载失败: ${initRes.stringResult}');
+          throw Exception('JS 插件加载失败（执行插件代码阶段，'
+              '方法 $method，代码 ${pluginCode.length ~/ 1024}KB）：'
+              '${_sanitizeError(initRes.stringResult)}');
         }
         if (canReuse) _reusedKey = reuseKey;
       }
@@ -525,7 +542,9 @@ $pluginCode
                 'return __call;\n})();';
             final initRes = rt.evaluate(wrapped);
             if (initRes.isError) {
-              throw Exception('JS 插件加载失败: ${initRes.stringResult}');
+              throw Exception('JS 插件加载失败（执行插件代码阶段，'
+                  '方法 $method，代码 ${pluginCode.length ~/ 1024}KB）：'
+                  '${_sanitizeError(initRes.stringResult)}');
             }
           }
           // 重放一轮：只重置序号/storage，cache 已在 runtime 里。
@@ -765,6 +784,7 @@ try {
             caseSensitive: false),
         r'$1=***');
     s = s.replaceFirst(RegExp(r'^Exception:\s*'), '');
+    if (s.length > 300) s = '${s.substring(0, 300)}…';
     return s;
   }
 

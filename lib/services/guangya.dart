@@ -45,12 +45,16 @@ class Guangya {
   static const _kRefresh = 'guangya_refresh_token';
   static const _kDevice = 'guangya_device_id';
   static const _kPhone = 'guangya_phone_masked';
+  static const _kLastLogin = 'guangya_last_login';
 
   static String _access = '';
   static String _refresh = '';
   static String _deviceId = '';
   static String phoneMasked = '';
   static bool _loaded = false;
+
+  /// 最近一次登录成功时间（落盘，卡片显示用）；0 = 无记录。
+  static int lastLoginMs = 0;
 
   static bool get loggedIn => _access.isNotEmpty || _refresh.isNotEmpty;
 
@@ -62,6 +66,7 @@ class Guangya {
     _refresh = p.getString(_kRefresh) ?? '';
     _deviceId = p.getString(_kDevice) ?? '';
     phoneMasked = p.getString(_kPhone) ?? '';
+    lastLoginMs = p.getInt(_kLastLogin) ?? 0;
     if (_deviceId.isEmpty) {
       final r = Random.secure();
       _deviceId = List.generate(
@@ -82,6 +87,28 @@ class Guangya {
     await p.setString(_kRefresh, _refresh);
   }
 
+  static Future<void> _markLoggedIn() async {
+    lastLoginMs = DateTime.now().millisecondsSinceEpoch;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setInt(_kLastLogin, lastLoginMs);
+    } catch (_) {}
+  }
+
+  /// 多账号槽位切换时恢复该账号自己的登录时间（不算新登录）。
+  static Future<void> setLastLoginMs(int ms) async {
+    await load();
+    lastLoginMs = ms;
+    try {
+      final p = await SharedPreferences.getInstance();
+      if (ms > 0) {
+        await p.setInt(_kLastLogin, ms);
+      } else {
+        await p.remove(_kLastLogin);
+      }
+    } catch (_) {}
+  }
+
   static Future<void> logout() async {
     await load();
     try {
@@ -91,10 +118,12 @@ class Guangya {
     _access = '';
     _refresh = '';
     phoneMasked = '';
+    lastLoginMs = 0;
     final p = await SharedPreferences.getInstance();
     await p.remove(_kAccess);
     await p.remove(_kRefresh);
     await p.remove(_kPhone);
+    await p.remove(_kLastLogin);
   }
 
   /// 多账号实例凭据槽位切换（library_instances.dart）：
@@ -234,6 +263,7 @@ class Guangya {
       'username': phone,
     }, account: true);
     await _saveTokens(s);
+    await _markLoggedIn();
     final p = await SharedPreferences.getInstance();
     await p.setString(_kPhone, phoneMasked);
   }
@@ -266,6 +296,7 @@ class Guangya {
       throw Exception(_errText(j, '二维码已失效，请刷新'));
     }
     await _saveTokens(j);
+    await _markLoggedIn();
     return true;
   }
 

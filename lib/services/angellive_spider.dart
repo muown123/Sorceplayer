@@ -120,7 +120,7 @@ class AngelLiveSpider {
         'User-Agent':
             'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 '
                 'Chrome/130 Mobile Safari/537.36',
-      }).timeout(const Duration(seconds: 25));
+      }).timeout(const Duration(seconds: 15));
       if (resp.statusCode != 200) {
         throw Exception('AngelLive 源下载失败 HTTP ${resp.statusCode}');
       }
