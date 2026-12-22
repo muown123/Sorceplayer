@@ -467,25 +467,36 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: 插件 compileSdk 统一 36（AGP9 写法）
+      - name: 插件 compileSdk 统一 36（Groovy 方法式 / kts 赋值式）
         run: |
           python3 - <<'PYEOF'
-          import glob, os, re, pathlib, sys
-          roots = glob.glob(os.path.expanduser("~/.pub-cache/hosted/pub.dev/*/android/build.gradle*"))
+          import glob, os, re, pathlib
+          roots = glob.glob(os.path.expanduser(
+              "~/.pub-cache/hosted/pub.dev/*/android/build.gradle*"))
           patched = []
           for f in roots:
               p = pathlib.Path(f); t = p.read_text(errors="replace"); orig = t
-              t = re.sub(r"compileSdk(?:Version)?\s*=?\s*[^\s\n}]+", "compileSdk = 36", t)
-              if "compileSdk = 36" not in t and "android {" in t:
-                  t = t.replace("android {", "android {\n    compileSdk = 36", 1)
+              is_kts = f.endswith(".kts")
+              want = "compileSdk = 36" if is_kts else "compileSdk 36"
+              t = re.sub(
+                  r"(?m)^([ \t]*)compileSdk(?:Version)?[ \t]*=?[ \t]*[^\s\n}]+",
+                  r"\g<1>" + want, t)
+              if want not in t and "android {" in t:
+                  t = t.replace("android {", "android {\n    " + want, 1)
               if t != orig:
                   p.write_text(t); patched.append(f)
           print("patched plugins:", len(patched))
           for f in patched: print(" ", f)
           mk = [f for f in roots if "media_kit_libs_android_video" in f]
           assert mk, "media_kit_libs_android_video not in pub cache"
-          assert "compileSdk = 36" in pathlib.Path(mk[0]).read_text(), "media_kit compileSdk patch missed: " + mk[0]
-          print("media_kit compileSdk ok:", mk[0])
+          mk_text = pathlib.Path(mk[0]).read_text()
+          assert re.search(r"(?m)^[ \t]*compileSdk 36[ \t]*$", mk_text), \
+              "media_kit compileSdk method-form patch missed: " + mk[0]
+          assert "compileSdk = 36" not in mk_text, \
+              "media_kit still has assignment form (legacy DSL swallows it)"
+          print("media_kit compileSdk ok (method form):", mk[0])
+          m = re.search(r"android \{.*?\n\}", mk_text, re.S)
+          print(m.group(0)[:800] if m else mk_text[:800])
           PYEOF
           ls "$ANDROID_HOME/platforms" || ls "$ANDROID_SDK_ROOT/platforms"
       - name: 打包 Python 运行时与 app/src
