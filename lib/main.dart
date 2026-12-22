@@ -92,12 +92,19 @@ class SorceApp extends StatelessWidget {
           },
         ),
         chipTheme: ChipThemeData(
+          // 历史词胶囊参考图：浅色淡灰实心感、深色半透明白，
+          // 发丝高光边；成排出现不上 blur。
           backgroundColor: dark
-              ? Colors.white.withValues(alpha: 0.10)
-              : Colors.white.withValues(alpha: 0.55),
-          selectedColor: scheme.primaryContainer.withValues(alpha: 0.80),
+              ? Colors.white.withValues(alpha: 0.12)
+              : const Color(0xFFE9E9EE).withValues(alpha: 0.92),
+          selectedColor: scheme.primaryContainer.withValues(alpha: 0.85),
           checkmarkColor: scheme.onPrimaryContainer,
-          side: glassSide,
+          side: BorderSide(
+            color: dark
+                ? Colors.white.withValues(alpha: 0.16)
+                : Colors.white.withValues(alpha: 0.9),
+            width: 0.7,
+          ),
           shape: const StadiumBorder(),
           elevation: 0,
           pressElevation: 0,
@@ -220,22 +227,29 @@ class SorceApp extends StatelessWidget {
         ),
         inputDecorationTheme: InputDecorationTheme(
           filled: true,
-          fillColor: scheme.surfaceContainer,
+          // 半透明玻璃底（真模糊只给搜索页大搜索框单块，
+          // 普通表单框靠半透明+发丝边同族质感）。
+          fillColor: dark
+              ? Colors.white.withValues(alpha: 0.10)
+              : Colors.white.withValues(alpha: 0.72),
           hintStyle: TextStyle(color: scheme.onSurfaceVariant),
           contentPadding:
               const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
           border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(18),
             borderSide: BorderSide.none,
           ),
           enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
-            borderSide: dark
-                ? BorderSide(color: scheme.outlineVariant, width: 0.8)
-                : BorderSide.none,
+            borderRadius: BorderRadius.circular(18),
+            borderSide: BorderSide(
+              color: dark
+                  ? Colors.white.withValues(alpha: 0.16)
+                  : Colors.white.withValues(alpha: 0.95),
+              width: 0.8,
+            ),
           ),
           focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(14),
+            borderRadius: BorderRadius.circular(18),
             borderSide: BorderSide(color: scheme.primary, width: 1.4),
           ),
         ),
