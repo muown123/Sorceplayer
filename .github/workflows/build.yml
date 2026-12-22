@@ -392,12 +392,12 @@ jobs:
                   t=f.read_text(); o=t
                   for m in list(re.finditer(r"(com\.android\.(?:application|library)[^\n]*?version\s*\(?\s*[\"'])(\d+\.\d+\.\d+)([\"'])",t)):
                       print(f,'AGP',m.group(2))
-                      if ver(m.group(2))!=(8,13,2): t=t.replace(m.group(0),m.group(1)+'9.3.1'+m.group(3)); print('AGP set to 9.3.1')
+                      if ver(m.group(2))!=(9,3,1): t=t.replace(m.group(0),m.group(1)+'9.3.1'+m.group(3)); print('AGP set to 9.3.1')
                   if t!=o: f.write_text(t)
           w=pathlib.Path('android/gradle/wrapper/gradle-wrapper.properties')
           if w.exists():
               t=w.read_text(); m=re.search(r'gradle-(\d+\.\d+(?:\.\d+)?)-',t); print('Gradle wrapper',m.group(1) if m else t)
-              if m and ver(m.group(1))!=(8,13): w.write_text(t.replace('gradle-'+m.group(1)+'-','gradle-8.13-')); print('Gradle set to 8.13')
+              if m and ver(m.group(1))!=(9,5,0): w.write_text(t.replace('gradle-'+m.group(1)+'-','gradle-9.5.0-')); print('Gradle set to 9.5.0')
           for name in ('android/app/build.gradle.kts','android/app/build.gradle'):
               p=pathlib.Path(name)
               if p.exists():
@@ -459,7 +459,7 @@ jobs:
             # Build #2: AGP 9.0 默认 android.newDsl=true, 模板 android {} 及追加的 kotlinOptions {} 均报 deprecated 脚本编译错误; 模板已是 17, 不再追加, 改关闭 newDsl。
           gp = pathlib.Path("android/gradle.properties")
           g = gp.read_text() if gp.exists() else ""
-          if "android.newDsl" not in g:
+          if "android.builtInKotlin" not in g:
                 gp.write_text(g.rstrip() + "\nandroid.newDsl=false\n")
           print(gp.read_text()); mf = pathlib.Path("android/app/src/main/AndroidManifest.xml"); mt = re.sub(r'android:label="[^"]*"', 'android:label="Sorce"', mf.read_text()); mf.write_text(mt); print(mt); rb = pathlib.Path("android/build.gradle.kts"); rb = rb if rb.exists() else pathlib.Path("android/build.gradle"); rt = rb.read_text(); kb = chr(10).join(["", "// SorceJvm17", "gradle.projectsEvaluated {", "    allprojects {", "        tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {", "            compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }", "        }", "        tasks.withType<org.gradle.api.tasks.compile.JavaCompile>().configureEach {", '            sourceCompatibility = "17"', '            targetCompatibility = "17"', "        }", "        tasks.configureEach {", '            if (name.startsWith("lint")) {', "                enabled = false", "            }", "        }", "    }", "}", ""]); gb = chr(10).join(["", "// SorceJvm17", "gradle.projectsEvaluated {", "    allprojects {", "        tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {", "            compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }", "        }", "        tasks.withType(JavaCompile).configureEach {", "            sourceCompatibility = JavaVersion.VERSION_17", "            targetCompatibility = JavaVersion.VERSION_17", "        }", "        tasks.configureEach {", '            if (name.startsWith("lint")) {', "                enabled = false", "            }", "        }", "    }", "}", ""]); block = kb if rb.suffix == ".kts" else gb; rb.write_text(rt if "SorceJvm17" in rt else rt + block); print(rb.read_text())
           PY
@@ -503,7 +503,7 @@ jobs:
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
       - name: 编译 APK
-        run: flutter build apk --android-skip-build-dependency-validation --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
+        run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
       - name: 改名 APK
         run: cp build/app/outputs/flutter-apk/app-release.apk "Sorce-v${APP_VERSION}.apk"
       - uses: actions/upload-artifact@v7
