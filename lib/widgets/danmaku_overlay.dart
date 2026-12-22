@@ -12,7 +12,8 @@ import '../services/danmaku.dart';
 /// - 轨道/文本宽/密度限流全部预计算，绘制只查窗口内条目；
 /// - TextPainter 只为同屏条目建并缓存，单阴影；
 /// - 缓冲/暂停不重绘，同屏多时自动降帧；
-/// - 防挡人：轨道优先顶部，中间人脸带降透明，密度自适应限流。
+/// - 防挡人：中间人脸带不排弹幕（不靠降透明，免得中间弹幕
+///   发灰看不清），轨道只用顶部+底部，密度自适应限流。
 class DanmakuOverlay extends StatefulWidget {
   final KernelVideoController controller;
   final List<DanmakuItem> items;
@@ -32,6 +33,8 @@ class DanmakuOverlay extends StatefulWidget {
 class _DanmakuOverlayState extends State<DanmakuOverlay> {
   Timer? _timer;
   double _posSec = 0;
+  // 位置变化只通知 CustomPaint 重绘，不 setState 重建整层
+  final _posNotifier = ValueNotifier<double>(0);
   DateTime _lastPaint = DateTime.fromMillisecondsSinceEpoch(0);
 
   String _laneKey = '';
@@ -42,7 +45,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
   int _onScreen = 0;
 
   // TextPainter 缓存：key=条目下标+透明档，设置变化随轨道一起清
-  final Map<String, TextPainter> _painters = {};
+  final Map<String, (TextPainter, TextPainter?)> _painters = {};
 
   static const _fixedDuration = 4.0;
 
@@ -63,7 +66,9 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
       final pos = _readPos();
       if ((pos - _posSec).abs() < 0.01) return;
       _lastPaint = now;
-      setState(() => _posSec = pos);
+      _posSec = pos;
+      _posNotifier.value = pos;
+      _prewarm();
     });
   }
 
@@ -84,10 +89,33 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
   @override
   void dispose() {
     _timer?.cancel();
+    _posNotifier.dispose();
     for (final p in _painters.values) {
-      p.dispose();
+      p.$1.dispose();
+      p.$2?.dispose();
     }
     super.dispose();
+  }
+
+  /// 预热未来 2 秒内要上屏条目的 TextPainter（每 tick 最多
+  /// 8 个），避免弹幕入场那一帧集中 layout 造成卡顿。
+  void _prewarm() {
+    if (_filtered.isEmpty) return;
+    final pos = _effPos;
+    var lo = 0, hi = _filtered.length;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (_filtered[mid].time < pos) { lo = mid + 1; } else { hi = mid; }
+    }
+    var made = 0;
+    for (var i = lo; i < _filtered.length && made < 8; i++) {
+      final it = _filtered[i];
+      if (it.time > pos + 2) break;
+      if (_lanes[i] < 0) continue;
+      if (_painters.containsKey('$i')) continue;
+      _painter(i, it, _opacity);
+      made++;
+    }
   }
 
   double get _fontSize => widget.settings.fontSize.clamp(10, 36);
@@ -133,33 +161,33 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
       ..sort((a, b) => a.time.compareTo(b.time));
   }
 
-  /// 轨道优先级：顶部 > 上沿 > 下部 > 中间人脸带（最后才用）。
+  /// 防挡脸：中间人脸带（画面高 30%~70%）整段不排弹幕，
+  /// 只用顶部+底部轨道。旧做法中间带降透明到 0.30 再叠
+  /// 中央横扫 0.55，中间弹幕只剩约 16% 不透明发灰看不清，
+  /// 且弹幕仍压在脸上——两头不讨好，改整段避让。
+  /// 可用轨道太少（小窗/区域太小）时退回全轨道不避让，
+  /// 免得弹幕全被丢掉。
   List<int> _laneOrder(double height) {
     final lanes = List<int>.generate(_laneCount, (i) => i);
     if (!widget.settings.antiBlock) return lanes;
+    bool inFaceBand(int lane) {
+      final f = (lane * _laneHeight) / height;
+      return f >= 0.30 && f < 0.70;
+    }
+    final usable = lanes.where((l) => !inFaceBand(l)).toList();
+    if (usable.length < 3) return lanes;
     int rank(int lane) {
       final f = (lane * _laneHeight) / height;
       if (f < 0.22) return 0;
-      if (f < 0.32) return 1;
-      if (f >= 0.68 && f < 0.85) return 2;
-      if (f >= 0.85) return 3;
-      return 4; // 0.32~0.68 人脸/主体带
+      if (f < 0.30) return 1;
+      if (f >= 0.70 && f < 0.85) return 2;
+      return 3;
     }
-
-    lanes.sort((a, b) {
+    usable.sort((a, b) {
       final r = rank(a).compareTo(rank(b));
       return r != 0 ? r : a.compareTo(b);
     });
-    return lanes;
-  }
-
-  /// 某轨的透明系数：中间带大幅降透明，不挡人脸。
-  double _laneAlpha(int lane, double height) {
-    if (!widget.settings.antiBlock) return 1.0;
-    final f = (lane * _laneHeight) / height;
-    if (f >= 0.32 && f < 0.68) return 0.30;
-    if ((f >= 0.22 && f < 0.32) || (f >= 0.68 && f < 0.78)) return 0.62;
-    return 1.0;
+    return usable;
   }
 
   void _assignLanes(double width, double height) {
@@ -172,7 +200,8 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
     if (key == _laneKey) return;
     _laneKey = key;
     for (final p in _painters.values) {
-      p.dispose();
+      p.$1.dispose();
+      p.$2?.dispose();
     }
     _painters.clear();
     _filtered = _applyFilters();
@@ -185,7 +214,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
     final topFreeAt = List<double>.filled(_laneCount, -1e9);
     final bottomFreeAt = List<double>.filled(_laneCount, -1e9);
     // 密度限流：每秒新出发滚动弹幕上限，随轨道数自适应
-    final perSecondCap = math.max(6, math.min(18, _laneCount * 2));
+    final perSecondCap = math.max(6, math.min(16, order.length * 2));
     final startsInSecond = <int, int>{};
 
     for (var i = 0; i < _filtered.length; i++) {
@@ -215,63 +244,91 @@ class _DanmakuOverlayState extends State<DanmakuOverlay> {
     }
   }
 
-  TextPainter _painter(int index, DanmakuItem it, double alpha) {
-    final bucket = (alpha * 10).round();
-    final key = '$index|$bucket';
+  /// 源自带颜色提亮提饱和（参考图彩色字）：暗色/灰色源色
+  /// 在亮背景和暗背景都容易糊，色相保留、明度拉到可读带；
+  /// 白色保持白色靠深描边区分；纯黑源色改白色。
+  Color _vivid(int rgb, double alpha) {
+    final c = Color(0xFF000000 | rgb);
+    final hsl = HSLColor.fromColor(c);
+    final a = alpha.clamp(0.03, 1.0);
+    if (hsl.saturation < 0.12) {
+      return (hsl.lightness < 0.35 ? Colors.white : c)
+          .withValues(alpha: a);
+    }
+    return hsl
+        .withSaturation(hsl.saturation.clamp(0.55, 1.0))
+        .withLightness(hsl.lightness.clamp(0.58, 0.82))
+        .toColor()
+        .withValues(alpha: a);
+  }
+
+  (TextPainter, TextPainter?) _painter(
+      int index, DanmakuItem it, double alpha) {
+    // alpha 现恒为设置不透明度（不再按轨道降透明），
+    // 缓存键只用下标，命中率最高；设置变化随轨道一起清。
+    final key = '$index';
     final hit = _painters[key];
     if (hit != null) return hit;
-    if (_painters.length > 180) {
-      for (final p in _painters.values) {
-        p.dispose();
+    if (_painters.length > 220) {
+      // 只淘汰最旧四分之一，不全清（全清后同屏条目要
+      // 重新 layout，卡顿尖峰就是这么来的）
+      final evict = _painters.keys.take(55).toList();
+      for (final k in evict) {
+        final old = _painters.remove(k);
+        old?.$1.dispose();
+        old?.$2?.dispose();
       }
-      _painters.clear();
     }
     final s = widget.settings;
-    // 弹幕颜色：自动=原色，其余强制单色
+    // 弹幕颜色：自动=保留源自带颜色（提饱和保可读），
+    // 其余强制单色
     const forced = <String, int>{
       'white': 0xFFFFFF, 'yellow': 0xFFE45C, 'cyan': 0x5CE1E6,
       'green': 0x7CFC90, 'pink': 0xFF8FB2,
     };
-    final rgb = forced[s.colorMode] ?? (it.color & 0xFFFFFF);
-    final color = Color(0xFF000000 | rgb)
-        .withValues(alpha: alpha.clamp(0.03, 1.0));
-    // 描边：四向阴影模拟，0=无描边
+    final forcedRgb = forced[s.colorMode];
+    final color = forcedRgb != null
+        ? Color(0xFF000000 | forcedRgb)
+            .withValues(alpha: alpha.clamp(0.03, 1.0))
+        : _vivid(it.color & 0xFFFFFF, alpha);
     final stroke = s.strokeWidth.clamp(0, 3).toDouble();
-    final shadowColor =
-        Colors.black.withValues(alpha: (alpha * 0.9).clamp(0.03, 1.0));
-    final tp = TextPainter(
-      text: TextSpan(
-        text: it.text,
-        style: TextStyle(
-          color: color,
-          fontSize: _fontSize,
-          height: 1.2,
-          fontFamily: switch (s.fontFamily) {
-            'monospace' => 'monospace',
-            'serif' => 'serif',
-            _ => null,
-          },
-          shadows: stroke <= 0
-              ? null
-              : [
-                  for (final o in const [
-                    Offset(1, 0), Offset(-1, 0),
-                    Offset(0, 1), Offset(0, -1),
-                    Offset(1, 1),
-                  ])
-                    Shadow(
-                      color: shadowColor,
-                      offset: o * (stroke * 0.7),
-                      blurRadius: stroke,
-                    ),
-                ],
-        ),
-      ),
-      textDirection: TextDirection.ltr,
-      maxLines: 1,
-    )..layout();
-    _painters[key] = tp;
-    return tp;
+    final family = switch (s.fontFamily) {
+      'monospace' => 'monospace',
+      'serif' => 'serif',
+      _ => null,
+    };
+    TextPainter make(TextStyle style) => TextPainter(
+          text: TextSpan(text: it.text, style: style),
+          textDirection: TextDirection.ltr,
+          maxLines: 1,
+        )..layout();
+    final fill = make(TextStyle(
+      color: color,
+      fontSize: _fontSize,
+      height: 1.2,
+      fontWeight: FontWeight.w500,
+      fontFamily: family,
+    ));
+    // 真描边：foreground stroke 先画、填充盖上，外侧露出
+    // 约 stroke/2 深色边，亮背景也读得清；只多画一遍，
+    // 比四向阴影（画五遍）还省。描边不透明度跟随设置。
+    final outline = stroke <= 0
+        ? null
+        : make(TextStyle(
+            fontSize: _fontSize,
+            height: 1.2,
+            fontWeight: FontWeight.w500,
+            fontFamily: family,
+            foreground: Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = stroke
+              ..strokeJoin = StrokeJoin.round
+              ..color = Colors.black
+                  .withValues(alpha: alpha.clamp(0.03, 1.0)),
+          ));
+    final pair = (fill, outline);
+    _painters[key] = pair;
+    return pair;
   }
 
   @override
@@ -302,7 +359,8 @@ class _DanmakuPainter extends CustomPainter {
   final _DanmakuOverlayState s;
   final double width;
   final double height;
-  _DanmakuPainter(this.s, this.width, this.height);
+  _DanmakuPainter(this.s, this.width, this.height)
+      : super(repaint: s._posNotifier);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -322,7 +380,7 @@ class _DanmakuPainter extends CustomPainter {
       }
     }
     // 同屏上限随轨道数自适应，硬顶 70 保播放流畅
-    final maxOnScreen = math.min(70, math.max(24, s._laneCount * 6));
+    final maxOnScreen = math.min(56, math.max(24, s._laneCount * 5));
     var drawn = 0;
     for (var i = lo; i < s._filtered.length && drawn < maxOnScreen; i++) {
       final it = s._filtered[i];
@@ -330,28 +388,25 @@ class _DanmakuPainter extends CustomPainter {
       final lane = s._lanes[i];
       if (lane < 0) continue;
       final elapsed = pos - it.time;
-      final alpha = s._opacity * s._laneAlpha(lane, height);
+      final alpha = s._opacity;
       if (it.mode == 1) {
         final x = width - elapsed * velocity;
         if (x < -s._widths[i]) continue;
-        // 防挡人加强：弹幕扫过画面中央横带时再降一档
-        var a = alpha;
-        if (s.widget.settings.antiBlock &&
-            x < width * 0.72 &&
-            x + s._widths[i] > width * 0.28) {
-          final f = (lane * s._laneHeight) / height;
-          if (f >= 0.22 && f < 0.78) a *= 0.55;
-        }
-        s._painter(i, it, a).paint(canvas, Offset(x, 4 + lane * s._laneHeight));
+        final pair = s._painter(i, it, alpha);
+        final at = Offset(x, 4 + lane * s._laneHeight);
+        pair.$2?.paint(canvas, at);
+        pair.$1.paint(canvas, at);
         drawn++;
       } else if (elapsed < _DanmakuOverlayState._fixedDuration) {
-        final tp = s._painter(i, it, alpha);
+        final pair = s._painter(i, it, alpha);
+        final tp = pair.$1;
         final top = it.mode == 5
             ? 4 + lane * s._laneHeight
             : height - 4 - (lane + 1) * s._laneHeight;
         final x = math.max(0.0, (width - tp.width) / 2);
         canvas.save();
         canvas.clipRect(Rect.fromLTWH(0, top, width, s._laneHeight + 4));
+        pair.$2?.paint(canvas, Offset(x, top));
         tp.paint(canvas, Offset(x, top));
         canvas.restore();
         drawn++;

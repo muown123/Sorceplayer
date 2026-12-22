@@ -34,6 +34,25 @@ Uint8List? cloudIconBytes(String key) {
 
 /// 官方原图标小部件：圆角裁切 + 发丝边（白底图标在浅色卡上也看得清）。
 /// key 不存在时回退 [fallback]。
+/// 品牌图标主色（卡片底色按图标颜色渐变用，2026-12-22）。
+/// 取各品牌图标的主导色，卡片右上图标周边淡渐变。
+const brandIconColors = <String, Color>{
+  'quark': Color(0xFF2E7CF6),
+  'uc': Color(0xFFFF7A00),
+  'pan115': Color(0xFF1B7FD4),
+  'tianyi': Color(0xFF2E9BE6),
+  'baidu': Color(0xFF306EFF),
+  'pikpak': Color(0xFF5B8DEF),
+  'ali': Color(0xFF6C5CE7),
+  'pan123': Color(0xFF12B76A),
+  'xunlei': Color(0xFF2E7CF6),
+  'yidong': Color(0xFF2E9BE6),
+  'guangya': Color(0xFFFF7A00),
+  'bilibili': Color(0xFFFB7299),
+  'douyin': Color(0xFF25F4EE),
+  'hongguo': Color(0xFFFF3B30),
+};
+
 class BrandIcon extends StatelessWidget {
   final String iconKey;
   final double size;

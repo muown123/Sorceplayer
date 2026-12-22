@@ -23,8 +23,8 @@ _GlassColors _glassColors(BuildContext context,
   if (overlay) {
     return _GlassColors(
       [
-        Colors.white.withValues(alpha: 0.30),
-        Colors.white.withValues(alpha: 0.14),
+        Colors.white.withValues(alpha: 0.34),
+        Colors.white.withValues(alpha: 0.16),
       ],
       Colors.white.withValues(alpha: 0.40),
       Colors.white,
@@ -39,10 +39,10 @@ _GlassColors _glassColors(BuildContext context,
               cs.primary.withValues(alpha: 0.26),
             ]
           : [
-              Colors.white.withValues(alpha: 0.18),
-              Colors.white.withValues(alpha: 0.09),
+              Colors.white.withValues(alpha: 0.20),
+              Colors.white.withValues(alpha: 0.10),
             ],
-      Colors.white.withValues(alpha: selected ? 0.50 : 0.38),
+      Colors.white.withValues(alpha: selected ? 0.50 : 0.34),
       Colors.white,
       Colors.black.withValues(alpha: 0.35),
     );
@@ -54,10 +54,10 @@ _GlassColors _glassColors(BuildContext context,
             cs.primaryContainer.withValues(alpha: 0.60),
           ]
         : [
-            Colors.white.withValues(alpha: 0.72),
-            Colors.white.withValues(alpha: 0.45),
+            Colors.white.withValues(alpha: 0.78),
+            Colors.white.withValues(alpha: 0.52),
           ],
-    Colors.white.withValues(alpha: 0.85),
+    Colors.white.withValues(alpha: 0.95),
     selected ? cs.onPrimaryContainer : cs.onSurface,
     cs.primary.withValues(alpha: 0.16),
   );
@@ -78,7 +78,8 @@ Widget _glassSurface(
       boxShadow: [
         BoxShadow(
           color: colors.shadow,
-          blurRadius: 14,
+          blurRadius: 18,
+          spreadRadius: -2,
           offset: const Offset(0, 6),
         ),
       ],
@@ -86,7 +87,7 @@ Widget _glassSurface(
     child: ClipRRect(
       borderRadius: radius,
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
         child: Material(
           color: Colors.transparent,
           child: Ink(
@@ -97,7 +98,7 @@ Widget _glassSurface(
                 colors: colors.gradient,
               ),
               borderRadius: radius,
-              border: Border.all(color: colors.border, width: 1.0),
+              border: Border.all(color: colors.border, width: 0.8),
             ),
             child: InkWell(
               borderRadius: radius,
@@ -263,16 +264,18 @@ class StickyGlassTopBar extends StatelessWidget {
         includeTopInset ? MediaQuery.paddingOf(context).top : 0.0;
     return ClipRect(
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+        filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
         child: Container(
           padding: EdgeInsets.fromLTRB(16, topInset + 4, 16, 8),
           decoration: BoxDecoration(
             color: cs.surface.withValues(
-                alpha: cs.brightness == Brightness.dark ? 0.42 : 0.45),
+                alpha: cs.brightness == Brightness.dark ? 0.38 : 0.40),
             border: Border(
               bottom: BorderSide(
-                  color: cs.outlineVariant.withValues(alpha: 0.9),
-                  width: 0.8),
+                  color: cs.brightness == Brightness.dark
+                      ? Colors.white.withValues(alpha: 0.14)
+                      : Colors.white.withValues(alpha: 0.7),
+                  width: 0.6),
             ),
           ),
           child: child,
@@ -280,4 +283,86 @@ class StickyGlassTopBar extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 通用毛玻璃容器（搜索框、底栏、顶部胶囊等大面积单块）：
+/// 真模糊 + 半透明渐变 + 发丝高光边 + 柔影。成排小胶囊
+/// 不要逐个用（性能），走主题 ChipTheme 半透明样式。
+class GlassSurface extends StatelessWidget {
+  final Widget child;
+  final BorderRadius radius;
+  final VoidCallback? onTap;
+  final bool overlay;
+  final bool selected;
+  const GlassSurface({
+    super.key,
+    required this.child,
+    this.radius = const BorderRadius.all(Radius.circular(999)),
+    this.onTap,
+    this.overlay = false,
+    this.selected = false,
+  });
+
+  @override
+  Widget build(BuildContext context) => _glassSurface(
+        context,
+        radius: radius,
+        overlay: overlay,
+        selected: selected,
+        onTap: onTap,
+        child: child,
+      );
+}
+
+/// 搜索框内清除 ×：参考图式实心圆（浅色黑圆白 ×、
+/// 深色白圆黑 ×），小而明确，不占大面积。
+class GlassClearButton extends StatelessWidget {
+  final VoidCallback onPressed;
+  final double size;
+  const GlassClearButton(
+      {super.key, required this.onPressed, this.size = 24});
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return IconButton(
+      tooltip: '清空',
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+      onPressed: onPressed,
+      icon: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: dark ? Colors.white : const Color(0xFF111114),
+        ),
+        child: Icon(Icons.close,
+            size: size * 0.62,
+            color: dark ? const Color(0xFF111114) : Colors.white),
+      ),
+    );
+  }
+}
+
+/// 成排胶囊（历史词/分类）用的半透明底色+发丝边，
+/// 不上 blur 保性能，视觉与真玻璃同族。
+BoxDecoration glassChipDecoration(BuildContext context,
+    {bool selected = false}) {
+  final cs = Theme.of(context).colorScheme;
+  final dark = cs.brightness == Brightness.dark;
+  return BoxDecoration(
+    color: selected
+        ? cs.primaryContainer.withValues(alpha: dark ? 0.55 : 0.85)
+        : dark
+            ? Colors.white.withValues(alpha: 0.12)
+            : const Color(0xFFE9E9EE).withValues(alpha: 0.92),
+    borderRadius: BorderRadius.circular(999),
+    border: Border.all(
+      color: dark
+          ? Colors.white.withValues(alpha: 0.16)
+          : Colors.white.withValues(alpha: 0.9),
+      width: 0.7,
+    ),
+  );
 }

@@ -1,8 +1,8 @@
 import 'package:flutter/material.dart';
 
 /// 状态呼吸灯（Emby 服务器卡与网盘卡共用同一组件/参数）：
-/// 明暗+光晕+大小同步周期呼吸，实体圆圈 5↔10dp 胀缩
-/// （最大值 10，2026-12-21 反馈最大时偏大后收到 10），
+/// 明暗+光晕+大小同步周期呼吸，实体圆圈 4↔7dp 胀缩
+/// （2026-12-22 反馈最大时圈再缩小，10→7），
 /// 周期 1100ms。外层固定 14dp 占位，防缩放顶动布局；
 /// RepaintBoundary 隔离，呼吸不连带列表重绘。
 /// animate=false 时静态停在中间大小（未登录灰点/页面不可见）。
@@ -64,7 +64,7 @@ class _BreathingDotState extends State<BreathingDot>
             // 静态（未登录/不可见）停在中间大小，不靠变淡冒充。
             final t =
                 widget.animate ? Curves.easeInOut.transform(_c.value) : 0.5;
-            final d = 5.0 + 5.0 * t;
+            final d = 4.0 + 3.0 * t;
             return SizedBox(
               width: 14,
               height: 14,

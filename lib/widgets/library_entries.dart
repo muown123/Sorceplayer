@@ -389,7 +389,7 @@ List<LibraryGridItem> libraryCloudItems(BuildContext context,
             iconKey: key, cloudKind: kind, footerLeft: kind.label),
     if (shown('guangya'))
       _item('cloud:guangya', Icons.wb_sunny, Colors.amber, '光鸭云盘', '',
-          () => push(const GuangyaPage()),
+          () { Guangya.markOpened(); push(const GuangyaPage()); },
           iconKey: 'guangya', guangya: true, footerLeft: '光鸭云盘'),
   ];
 }
@@ -735,7 +735,8 @@ class _LibraryCardState extends State<_LibraryCard> {
   @override
   Widget build(BuildContext context) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final tint = widget.color;
+    // 卡片底色按图标颜色渐变：品牌图标用品牌主色，其余用卡片色。
+    final tint = brandIconColors[widget.iconKey] ?? widget.color;
     final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
     final sub = fg.withValues(alpha: 0.62);
 
@@ -746,7 +747,6 @@ class _LibraryCardState extends State<_LibraryCard> {
     var expired = false;
     var mid = widget.subtitle;
     var relative = '';
-    var loginText = '';
     final k = widget.cloudKind;
     if (k != null) {
       if (!_cloudReady) {
@@ -764,10 +764,12 @@ class _LibraryCardState extends State<_LibraryCard> {
         mid = q != null
             ? '${_fmtBytes(q.used)} / ${_fmtBytes(q.total)}'
             : '已登录';
-        loginText =
-            LibraryInstances.formatLoginTime(CloudDrives.lastLoginMs(k));
       }
-      if (_cloudReady) relative = _relative(CloudDrives.lastOpenedMs(k));
+      // 时间：上次打开优先，没打开过显示登录时间（相对）。
+      if (_cloudReady) {
+        relative = _relative(CloudDrives.lastOpenedMs(k));
+        if (relative.isEmpty) relative = _relative(CloudDrives.lastLoginMs(k));
+      }
     } else if (widget.guangya) {
       if (!_cloudReady) {
         mid = '';
@@ -775,7 +777,8 @@ class _LibraryCardState extends State<_LibraryCard> {
         online = Guangya.loggedIn;
         mid = Guangya.loggedIn ? '已登录' : '未登录';
         if (Guangya.loggedIn) {
-          loginText = LibraryInstances.formatLoginTime(Guangya.lastLoginMs);
+          relative = _relative(Guangya.lastOpenedMs);
+          if (relative.isEmpty) relative = _relative(Guangya.lastLoginMs);
         }
       }
     }
@@ -786,21 +789,23 @@ class _LibraryCardState extends State<_LibraryCard> {
         padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(26),
-          gradient: LinearGradient(
-            begin: Alignment.centerLeft,
-            end: Alignment.centerRight,
+          // 图标周边按图标颜色渐变（参考图）：右上图标处
+          // 图标色最浓，向左下淡出到近底色。深浅主题同构。
+          gradient: RadialGradient(
+            center: const Alignment(0.85, -0.75),
+            radius: 1.5,
             colors: dark
                 ? [
                     Color.alphaBlend(
-                        tint.withValues(alpha: 0.16),
-                        const Color(0xFF1B1C1E)),
-                    Color.alphaBlend(
-                        tint.withValues(alpha: 0.42),
+                        tint.withValues(alpha: 0.48),
                         const Color(0xFF141516)),
+                    Color.alphaBlend(
+                        tint.withValues(alpha: 0.14),
+                        const Color(0xFF1B1C1E)),
                   ]
                 : [
-                    Color.alphaBlend(tint.withValues(alpha: 0.10), Colors.white),
-                    Color.alphaBlend(tint.withValues(alpha: 0.22), Colors.white),
+                    Color.alphaBlend(tint.withValues(alpha: 0.30), Colors.white),
+                    Color.alphaBlend(tint.withValues(alpha: 0.05), Colors.white),
                   ],
           ),
         ),
@@ -816,7 +821,7 @@ class _LibraryCardState extends State<_LibraryCard> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                             color: fg,
-                            fontSize: 17,
+                            fontSize: 15,
                             height: 1.15,
                             fontWeight: FontWeight.w600)),
                   ),
@@ -864,44 +869,26 @@ class _LibraryCardState extends State<_LibraryCard> {
             // 显示「已登录」）。不再显示类型/最近打开/未打开。
             // 全卡小字统一小半号并下移（底边距 12→8）。
             // 未登录/已过期及其余卡片保持中下行 + 底行原样。
-            if (online == true && loginText.isNotEmpty && mid != '已登录') ...[
+            // 容量/副信息居左小字（2026-12-22 字号再减小）；
+            // 已登录网盘容量一行，底行左类型、右时间。
+            if (mid.isNotEmpty)
               Text(mid,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: sub, fontSize: 11.5)),
-              const SizedBox(height: 2),
-            ],
-            if (online != true && mid.isNotEmpty)
-              Text(mid,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: sub, fontSize: 13.5)),
-            if (online != true) const SizedBox(height: 2),
+                  style: TextStyle(
+                      color: sub, fontSize: online == true ? 10.5 : 12)),
+            const SizedBox(height: 2),
             Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
               Expanded(
-                child: Text(
-                    online == true
-                        ? (loginText.isEmpty ? mid : loginText)
-                        : widget.footerLeft,
+                child: Text(widget.footerLeft,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        color: sub, fontSize: online == true ? 11.5 : 12.5)),
+                    style: TextStyle(color: sub, fontSize: 11)),
               ),
-              if (online != true && relative.isNotEmpty)
-                Text(relative, style: TextStyle(color: sub, fontSize: 12.5)),
-              const SizedBox(width: 2),
-              // ⋯ 点击区放大到 36×28（旧版只有图标大小，点不准
-              // 也像没反应）；长按卡片同样弹此菜单。
-              InkWell(
-                onTap: showMenu,
-                borderRadius: BorderRadius.circular(12),
-                child: SizedBox(
-                  width: 36,
-                  height: 28,
-                  child: Icon(Icons.more_horiz, size: 20, color: sub),
-                ),
-              ),
+              // ⋯ 取消（2026-12-22）：原位置放时间，编辑菜单
+              // 靠长按原地松手（拖动排序不变）。
+              if (relative.isNotEmpty)
+                Text(relative, style: TextStyle(color: sub, fontSize: 11)),
             ]),
           ],
         ),
