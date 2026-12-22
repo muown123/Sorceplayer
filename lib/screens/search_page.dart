@@ -28,7 +28,9 @@ import 'detail_page.dart';
 /// 共用 JS 重放桥 / py 单实例，串行跑，避免互相打架。
 /// 每站 15 秒超时，失败/无结果不打扰，只在顶部计数里体现；可随时取消。
 class SearchPage extends StatefulWidget {
-  const SearchPage({super.key});
+  /// 外部带词进入（如 WebHome fm.search）：打开即搜该词。
+  final String initialKeyword;
+  const SearchPage({super.key, this.initialKeyword = ''});
 
   @override
   State<SearchPage> createState() => _SearchPageState();
@@ -188,6 +190,13 @@ class _SearchPageState extends State<SearchPage> {
         });
       }
     }).catchError((_) {});
+    final kw = widget.initialKeyword.trim();
+    if (kw.isNotEmpty) {
+      _ctl.text = kw;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _search(kw);
+      });
+    }
   }
 
   @override
@@ -250,7 +259,7 @@ class _SearchPageState extends State<SearchPage> {
     final perSub = await Future.wait(subs.map((sub) async {
       try {
         final sites = await TvBox.fetchSites(sub.url)
-            .timeout(const Duration(seconds: 20));
+            .timeout(const Duration(seconds: 15));
         return [
           for (final site in sites)
             if (site.searchable &&
@@ -785,7 +794,7 @@ class _SearchPageState extends State<SearchPage> {
                                 crossAxisCount: isWide(context)
                                     ? posterColumns(context)
                                     : 2,
-                                childAspectRatio: 0.53,
+                                childAspectRatio: 0.56,
                                 crossAxisSpacing: 10,
                                 mainAxisSpacing: 10,
                               ),
@@ -840,8 +849,7 @@ class _SearchPageState extends State<SearchPage> {
                           fit: BoxFit.cover,
                           // 两列网格小图按显示尺寸解码，不整张原图
                           // 进内存，滑动结果更顺（任务8 同款）。
-                          cacheWidth: 420,
-                          hdUpgrade: false,
+                          cacheWidth: 540,
                           placeholder: placeholder,
                         ),
                 ),

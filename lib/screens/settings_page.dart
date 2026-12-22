@@ -22,7 +22,9 @@ import 'source_manage_page.dart';
 import '../services/player_controls.dart';
 import '../services/player_kernel.dart';
 import '../services/poster_badge.dart';
+import '../services/source_check_schedule.dart';
 import '../services/source_overview.dart';
+import '../widgets/option_sheet.dart';
 
 /// 设置页：只放大类入口——主题、首页（收起，点击展开）、播放器设置（点进去）、
 /// 数据与资源、缓存与数据、关于。默认倍速等播放相关项都在播放器设置里。
@@ -40,6 +42,9 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _mediaContinue = true;
   bool _mediaFavorites = true;
   bool _checking = false;
+  bool _checkAuto = false;
+  String _checkInterval = '1d';
+  int _checkLastAtMs = 0;
 
   @override
   void initState() {
@@ -53,6 +58,15 @@ class _SettingsPageState extends State<SettingsPage> {
         });
       }
     });
+    SourceCheckSchedule.load().then((c) {
+      if (mounted) {
+        setState(() {
+          _checkAuto = c.auto;
+          _checkInterval = c.interval;
+          _checkLastAtMs = c.lastAtMs;
+        });
+      }
+    });
     DiscoverLayout.loadMediaHomeToggles().then((t) {
       if (mounted) {
         setState(() {
@@ -61,6 +75,36 @@ class _SettingsPageState extends State<SettingsPage> {
         });
       }
     });
+  }
+
+  Future<void> _pickCheckInterval() async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => OptionSheetBody(
+        title: '源检测间隔',
+        children: [
+          for (final e in SourceCheckSchedule.intervals.entries)
+            OptionTile(
+              icon: Icons.schedule_outlined,
+              title: e.value,
+              subtitle: e.key == 'never'
+                  ? '不自动检测，只手动检测'
+                  : '打开 App 时距上次检测超过 ${e.value} 就自动检测',
+              selected: e.key == _checkInterval,
+              showChevron: false,
+              trailing: e.key == _checkInterval
+                  ? const Icon(Icons.check)
+                  : null,
+              onTap: () => Navigator.pop(ctx, e.key),
+            ),
+        ],
+      ),
+    );
+    if (picked == null || picked == _checkInterval) return;
+    setState(() => _checkInterval = picked);
+    await SourceCheckSchedule.saveInterval(picked);
+    // 改短间隔后若已超过，马上补测一轮（永不档不测）。
+    SourceCheckSchedule.maybeRun(coldStart: false);
   }
 
   void _toast(String msg) {
@@ -459,6 +503,47 @@ class _SettingsPageState extends State<SettingsPage> {
                 MaterialPageRoute(builder: (_) => const SourceManagePage()),
               ),
                 ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.fact_check_outlined),
+                  title: const Text('打开 App 自动检测源'),
+                  subtitle: Text('后台静默检测全部订阅的源，不打扰使用；'
+                      '上次检测：${SourceCheckSchedule.lastLabel(_checkLastAtMs)}'),
+                  value: _checkAuto,
+                  onChanged: (v) async {
+                    setState(() => _checkAuto = v);
+                    await SourceCheckSchedule.saveAuto(v);
+                    // 刚打开且已超过间隔（如从未检测）就先测一轮；
+                    // 选了「永不」则不测。
+                    if (v) {
+                      SourceCheckSchedule.maybeRun(coldStart: false);
+                    }
+                  },
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.schedule_outlined),
+                  title: const Text('源检测间隔'),
+                  subtitle: Text(_checkAuto
+                      ? '打开 App 时距上次检测超过这个间隔就自动检测；选「永不」不自动'
+                      : '先打开上方开关，再选间隔'),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                          SourceCheckSchedule.intervals[_checkInterval] ??
+                              '1 天',
+                          style: TextStyle(
+                              color: _checkAuto
+                                  ? null
+                                  : Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant)),
+                      const Icon(Icons.chevron_right),
+                    ],
+                  ),
+                  onTap: _checkAuto ? _pickCheckInterval : null,
+                ),
               ],
             ),
           ),
@@ -852,7 +937,7 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
                   secondary: const Icon(Icons.picture_in_picture_alt_outlined),
                   title: const Text('画中画'),
                   subtitle: const Text(
-                      '看剧时退出或切到桌面自动小窗播放；关闭后不自动进入，播放页也不显示画中画按钮'),
+                      '看剧时切到桌面自动小窗播放，点关闭直接退出；关闭后不自动进入，播放页也不显示画中画按钮'),
                   value: _pipEnabled,
                   onChanged: (v) async {
                     setState(() => _pipEnabled = v);

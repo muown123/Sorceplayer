@@ -1,5 +1,7 @@
-import 'dart:typed_data';
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../services/cover_image.dart';
 import '../services/icon_library.dart';
@@ -7,8 +9,9 @@ import '../widgets/confirm_delete.dart';
 
 /// 自定义图标库：添加图标库 JSON 链接（如 Rex-icons.json），
 /// 图标清单本地缓存，网格点选返回图标图片地址。
-/// [pick] 为 true 时是选择模式（点图标 pop 返回 url），
-/// false 时是管理模式（设置里进来，只增删/刷新库）。
+/// [pick] 为 true 时是选择模式（点图标 pop 返回 url，顶部
+/// 「从相册选择」pop 返回 data URI），false 时是管理模式
+/// （设置里进来，只增删/刷新库，无相册入口）。
 class IconLibraryPage extends StatefulWidget {
   final bool pick;
   const IconLibraryPage({super.key, this.pick = true});
@@ -137,6 +140,31 @@ class _IconLibraryPageState extends State<IconLibraryPage> {
     }
   }
 
+  /// 从相册选择（原卡片菜单并列入口，2026-12-22 移到这里）：
+  /// 选图参数与原逻辑一致（256 上限、质量 85），返回
+  /// data URI，调用方原样落盘显示。
+  Future<void> _pickFromAlbum() async {
+    try {
+      final picked = await ImagePicker().pickImage(
+          source: ImageSource.gallery,
+          maxWidth: 256,
+          maxHeight: 256,
+          imageQuality: 85);
+      if (picked == null) return;
+      final bytes = await picked.readAsBytes();
+      if (bytes.isEmpty) {
+        _toast('没读到这张图片，换一张试试');
+        return;
+      }
+      if (!mounted) return;
+      Navigator.pop(
+          context, 'data:image/jpeg;base64,${base64Encode(bytes)}');
+    } catch (_) {
+      // 相册权限被拒/选图失败不能装没事，明示原因。
+      _toast('打开相册失败，请在系统设置里允许访问照片后重试');
+    }
+  }
+
   Future<void> _deleteLibrary(IconLibrary lib) async {
     final ok = await confirmDelete(context,
         title: '删除图标库', content: '删除「${lib.name}」？已选用的图标不受影响。');
@@ -158,9 +186,19 @@ class _IconLibraryPageState extends State<IconLibraryPage> {
           ),
         ],
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _libs.isEmpty
+      body: Column(children: [
+        if (widget.pick)
+          ListTile(
+            leading: const Icon(Icons.photo_library_outlined),
+            title: const Text('从相册选择'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: _pickFromAlbum,
+          ),
+        if (widget.pick) const Divider(height: 1, indent: 16, endIndent: 16),
+        Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _libs.isEmpty
               ? Center(
                   child: Padding(
                     padding: const EdgeInsets.all(24),
@@ -232,7 +270,8 @@ class _IconLibraryPageState extends State<IconLibraryPage> {
                       },
                     );
                   },
-                ),
+                )),
+      ]),
     );
   }
 }

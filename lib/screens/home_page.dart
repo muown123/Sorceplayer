@@ -16,6 +16,7 @@ import '../services/deep_link.dart';
 import '../services/file_pick.dart';
 import '../services/source_router.dart';
 import '../services/source_check.dart';
+import '../services/source_check_schedule.dart';
 import '../services/store.dart';
 import '../services/media_sources.dart';
 import '../services/source_detect.dart';
@@ -23,6 +24,7 @@ import '../services/zip_import.dart';
 import '../services/tvbox.dart';
 import '../services/jar_hint.dart';
 import '../services/local_files.dart';
+import '../services/link_extract.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
 import 'group_picker.dart';
@@ -241,29 +243,82 @@ class _HomePageState extends State<HomePage> {
   /// Rex/py/js/AList/RSS）进点播订阅。识别/拉取失败时按
   /// 后缀兜底（.py/.m3u），再不行走原订阅流程不阻断添加。
   Future<void> _addSubscription() async {
-    final asked = await _askSource('添加来源', '粘贴任意包含链接的内容');
+    final asked = await _askSource(
+        '添加来源', '粘贴链接，可一次多个（换行/空格/逗号分隔，或名称+链接）');
     if (asked == null) return;
-    final links = RegExp(r"https?://[^\s<>，。；、）】]+")
-        .allMatches(asked.url)
-        .map((m) => m[0]!.replaceAll(RegExp(r'[.,;]+$'), ''))
-        .toSet()
-        .toList();
-    if (links.length <= 1) {
-      await _addOneSource(links.isEmpty
+    final extracted = LinkExtract.extract(asked.url);
+    if (extracted.links.length <= 1) {
+      final link = extracted.links.isEmpty ? null : extracted.links.single;
+      await _addOneSource(link == null
           ? asked
           : asked.copyWith(
-              url: links.single,
-              name: asked.userNamed ? asked.name : links.single));
+              url: link.url,
+              name: asked.userNamed
+                  ? asked.name
+                  : (link.name.isNotEmpty ? link.name : link.url),
+              userNamed: asked.userNamed || link.name.isNotEmpty));
       return;
     }
-    for (final link in links) {
-      await _addOneSource(Subscription(
-          name: link, url: link, group: asked.group));
+    // 批量：逐个识别导入，重复只问是否覆盖（可全部覆盖/全部跳过），
+    // 逐个提示静默，最后汇总成功/重复跳过/失败及原因。
+    _batchQuiet = true;
+    _batchOverwriteAll = null;
+    final progress = ValueNotifier<String>('准备导入…');
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => AlertDialog(
+        title: const Text('批量导入'),
+        content: ValueListenableBuilder<String>(
+          valueListenable: progress,
+          builder: (_, v, __) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const LinearProgressIndicator(),
+              const SizedBox(height: 12),
+              Text(v, maxLines: 2, overflow: TextOverflow.ellipsis),
+            ],
+          ),
+        ),
+      ),
+    );
+    final outcomes = <(String, String, String)>[];
+    try {
+      for (var i = 0; i < extracted.links.length; i++) {
+        final link = extracted.links[i];
+        progress.value =
+            '正在导入 ${i + 1}/${extracted.links.length}：${link.name.isNotEmpty ? link.name : link.url}';
+        final (status, detail) = await _addOneSource(Subscription(
+          name: link.name.isNotEmpty ? link.name : link.url,
+          url: link.url,
+          group: asked.group,
+          userNamed: link.name.isNotEmpty,
+        ));
+        outcomes.add((
+          link.name.isNotEmpty ? link.name : link.url,
+          status,
+          detail,
+        ));
+        if (!mounted) break;
+      }
+      // 输入内重复链接不重复导入，计入跳过并说明
+      for (var i = 0; i < extracted.duplicateCount; i++) {
+        outcomes.add(('重复链接', 'skipped', '粘贴内容里重复，未重复导入'));
+      }
+    } finally {
+      _batchQuiet = false;
+      _batchOverwriteAll = null;
+      if (mounted) Navigator.of(context, rootNavigator: true).pop();
+      progress.dispose();
     }
-    _toast('已按所选分组导入 ${links.length} 个链接');
+    await _load();
+    if (!mounted) return;
+    await _showImportSummary(outcomes);
   }
 
-  Future<void> _addOneSource(Subscription asked) async {
+  /// 导入单个链接，返回 (状态, 说明)：added/updated/skipped/failed。
+  Future<(String, String)> _addOneSource(Subscription asked) async {
     final lowerPath =
         (Uri.tryParse(TvBox.normalizeUrl(asked.url))?.path ?? '')
             .toLowerCase();
@@ -287,7 +342,7 @@ class _HomePageState extends State<HomePage> {
         } finally {
           client.close(force: true);
         }
-        await _saveSub(Subscription(
+        final status = await _saveSub(Subscription(
           name: asked.userNamed
               ? asked.name
               : fileName.replaceAll(
@@ -298,11 +353,13 @@ class _HomePageState extends State<HomePage> {
         ));
         await _load();
         _toast('已导入 SQLite 本地源库');
+        return (status, status == 'skipped' ? '已存在，未覆盖' : '');
       } catch (e) {
         _toast('源库下载失败：$e');
+        return ('failed', '源库下载失败：$e');
       }
-      return;
     }
+    var fetchError = '';
     try {
       final text = await MediaSources.fetchText(asked.url);
       final detected = SourceDetect.detect(text, fileName: asked.url);
@@ -328,6 +385,9 @@ class _HomePageState extends State<HomePage> {
         final entries = await MediaSources.load(mediaKind);
         final oldIdx = entries.indexWhere((e) => e.origin == entry.origin);
         if (oldIdx >= 0) {
+          final overwrite = await _askDuplicate(Subscription(
+              name: entries[oldIdx].name, url: entries[oldIdx].origin));
+          if (overwrite != true) return ('skipped', '已存在，未覆盖');
           final old = entries[oldIdx];
           entries[oldIdx] = entry.copyWith(
               group: old.group,
@@ -343,13 +403,14 @@ class _HomePageState extends State<HomePage> {
         MediaSources.invalidateCaches();
         await _load();
         _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
-        return;
+        return (oldIdx >= 0 ? 'updated' : 'added',
+            oldIdx >= 0 ? '已覆盖更新' : '已导入${detected.label}');
       }
       if (detected.isEncrypted) {
         // 确凿加密（文件头/.webox.enc/.sjs）：按实际种类说清，
         // 添加时就拦，不存进去点开才报错。
         _toast(detected.encryptedMessage);
-        return;
+        return ('failed', detected.encryptedMessage);
       }
       if (detected.format == 'rex' && !asked.userNamed) {
         // Rex 明文模块链接：用 WidgetMetadata.title 自动命名
@@ -357,22 +418,24 @@ class _HomePageState extends State<HomePage> {
             .firstMatch(text)
             ?.group(1);
         if (title != null && title.isNotEmpty) {
-          await _saveSub(asked.copyWith(name: title));
+          final status = await _saveSub(asked.copyWith(name: title));
           await _load();
           _toast('已添加 Rex 模块「$title」');
-          return;
+          return (status, status == 'skipped' ? '已存在，未覆盖' : '');
         }
       }
       if (detected.target == 'live') {
-        await _saveLive(asked);
+        final status = await _saveLive(asked);
         _toast('已导入${detected.label}，到直播源打开');
-        return;
+        return (status, status == 'skipped' ? '已存在，未覆盖' : '已导入${detected.label}');
       }
-    } catch (_) {
-      // 拉取/识别失败按后缀兜底，再不行走原订阅流程
+    } catch (e) {
+      // 拉取/识别失败按后缀兜底，再不行走原订阅流程不阻断添加，
+      // 但汇总里如实标注拉取失败原因，不冒充识别成功。
+      fetchError = '$e'.replaceFirst('Exception: ', '');
       if (lowerPath.endsWith('.m3u')) {
-        await _saveLive(asked);
-        return;
+        final status = await _saveLive(asked);
+        return (status, status == 'skipped' ? '已存在，未覆盖' : '');
       }
     }
     var sub = await _withAutoName(asked);
@@ -381,7 +444,7 @@ class _HomePageState extends State<HomePage> {
     if (idx >= 0) {
       final overwrite =
           await _askDuplicate(_subs[idx], newVersion: sub.version);
-      if (overwrite != true) return;
+      if (overwrite != true) return ('skipped', '已存在，未覆盖');
       sub = sub.copyWith(
           pinned: _subs[idx].pinned,
           enabled: _subs[idx].enabled,
@@ -393,10 +456,12 @@ class _HomePageState extends State<HomePage> {
       await Store.saveSubscriptions(_subs);
       await TvBox.invalidateCache(sub.url);
       _showUpdatedToast(sub);
-      return;
+      return ('updated', '已覆盖更新');
     }
     setState(() => _subs = [..._subs, sub]);
     await Store.saveSubscriptions(_subs);
+    return ('added',
+        fetchError.isEmpty ? '' : '拉取识别失败（$fetchError），已按订阅保存');
   }
 
   /// 添加源菜单：一个链接入口自动识别全格式分流 + 导入文件
@@ -1073,14 +1138,14 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 保存直播源条目（统一链接入口分流进来，含重复覆盖提示）。
-  Future<void> _saveLive(Subscription asked) async {
+  Future<String> _saveLive(Subscription asked) async {
     var live = await _withAutoName(asked);
     final key = _normKey(live.url);
     final idx = _lives.indexWhere((s) => _normKey(s.url) == key);
     if (idx >= 0) {
       final overwrite =
           await _askDuplicate(_lives[idx], newVersion: live.version);
-      if (overwrite != true) return;
+      if (overwrite != true) return 'skipped';
       live = live.copyWith(
           pinned: _lives[idx].pinned,
           enabled: _lives[idx].enabled,
@@ -1090,10 +1155,11 @@ class _HomePageState extends State<HomePage> {
           userNamed: _lives[idx].userNamed || live.userNamed);
       setState(() => _lives = [..._lives]..[idx] = live);
       await Store.saveLiveSources(_lives);
-      return;
+      return 'updated';
     }
     setState(() => _lives = [..._lives, live]);
     await Store.saveLiveSources(_lives);
+    return 'added';
   }
 
   Future<void> _openSubscription(Subscription sub,
@@ -2342,8 +2408,21 @@ class _SiteListPageState extends State<_SiteListPage> {
     Store.loadHideFailedSubs().then((v) {
       if (mounted) setState(() => _hideFailed = v.contains(widget.sub.url));
     });
+    _reloadResults();
+    // 后台自动检测写新结果时状态点跟着更新，不用重进页面。
+    SourceChecker.resultsRevision.addListener(_reloadResults);
+  }
+
+  @override
+  void dispose() {
+    SourceChecker.resultsRevision.removeListener(_reloadResults);
+    super.dispose();
+  }
+
+  void _reloadResults() {
+    if (_checking) return; // 手动检测进行中以本页进度为准
     SourceChecker.loadAll().then((all) {
-      if (!mounted) return;
+      if (!mounted || _checking) return;
       setState(() {
         for (var i = 0; i < _sites.length; i++) {
           final r = all[SourceChecker.keyOf(widget.sub.url, _sites[i])];
@@ -2475,6 +2554,7 @@ class _SiteListPageState extends State<_SiteListPage> {
     );
     totalSw.stop();
     await _persistResults();
+    if (!_cancel) await SourceCheckSchedule.markCheckedNow();
     if (!mounted) return;
     setState(() => _checking = false);
     final ok = _results.values.where((r) => r.ok).length;

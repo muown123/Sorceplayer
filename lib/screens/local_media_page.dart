@@ -233,7 +233,7 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                                           : Image.file(File(e.path),
                                               width: double.infinity,
                                               fit: BoxFit.cover,
-                                              cacheWidth: 360,
+                                              cacheWidth: 540,
                                               errorBuilder: (_, __, ___) =>
                                                   Container(
                                                 color:

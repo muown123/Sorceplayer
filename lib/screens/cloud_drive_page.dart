@@ -642,6 +642,11 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final dark = cs.brightness == Brightness.dark;
+    // 文件卡/图标框底色：不用 surfaceContainerHighest（浅色 #D1D1D8 中灰太深），
+    // 卡片白/深灰浮在页面底上，图标框再浅一档。
+    final cardColor = dark ? cs.surfaceContainer : cs.surfaceContainerLowest;
+    final iconBoxColor = cs.surfaceContainerLow;
     final files = _visible;
     return PopScope(
       canPop: _stack.length <= 1 && !_selecting,
@@ -682,14 +687,15 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
                 : files.isEmpty
                     ? Center(child: Text('这个文件夹是空的', style: TextStyle(color: cs.onSurfaceVariant)))
                     : RefreshIndicator(onRefresh: _load, child: _layout == 0
-                        ? ListView.builder(itemCount: files.length, itemBuilder: (_, i) { final f = files[i]; return ListTile(
-                            leading: Container(width: 110, height: 64, decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(16)), child: Center(child: _fileIcon(f, 44))),
+                        ? ListView.separated(padding: const EdgeInsets.fromLTRB(16, 4, 16, 16), itemCount: files.length, separatorBuilder: (_, __) => const SizedBox(height: 10), itemBuilder: (_, i) { final f = files[i]; return Container(decoration: BoxDecoration(color: cardColor, borderRadius: BorderRadius.circular(18)), child: ListTile(
+                            contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                            leading: Container(width: 104, height: 60, decoration: BoxDecoration(color: iconBoxColor, borderRadius: BorderRadius.circular(14)), child: Center(child: _fileIcon(f, 44))),
                             title: Text(f.name, maxLines: 2, overflow: TextOverflow.ellipsis),
                             subtitle: f.isDir ? null : Text(_size(f.size)),
                             trailing: _selecting ? Checkbox(value: _selected.contains(f.id), onChanged: (v)=>setState(()=> v==true ? _selected.add(f.id) : _selected.remove(f.id))) : null,
-                            onTap: () => _selecting ? setState(()=> _selected.contains(f.id) ? _selected.remove(f.id) : _selected.add(f.id)) : _open(f)); })
+                            onTap: () => _selecting ? setState(()=> _selected.contains(f.id) ? _selected.remove(f.id) : _selected.add(f.id)) : _open(f))); })
                         : GridView.builder(padding: const EdgeInsets.all(16), gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: _layout==2 ? 1 : 2, crossAxisSpacing: 14, mainAxisSpacing: 14, childAspectRatio: _layout==2 ? 1.9 : 1.25), itemCount: files.length, itemBuilder: (_, i) { final f = files[i]; return InkWell(onTap: () => _selecting ? setState(()=> _selected.contains(f.id) ? _selected.remove(f.id) : _selected.add(f.id)) : _open(f), child: Column(children: [
-                            Expanded(child: Container(width: double.infinity, decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(20)), child: Stack(children: [Center(child: _fileIcon(f, _layout==2 ? 72 : 64)), if (_selecting) Positioned(top: 6, right: 6, child: Checkbox(value: _selected.contains(f.id), onChanged: (v)=>setState(()=> v==true ? _selected.add(f.id) : _selected.remove(f.id))))]))),
+                            Expanded(child: Container(width: double.infinity, decoration: BoxDecoration(color: cardColor, borderRadius: BorderRadius.circular(20)), child: Stack(children: [Center(child: _fileIcon(f, _layout==2 ? 72 : 64)), if (_selecting) Positioned(top: 6, right: 6, child: Checkbox(value: _selected.contains(f.id), onChanged: (v)=>setState(()=> v==true ? _selected.add(f.id) : _selected.remove(f.id))))]))),
                             const SizedBox(height: 6), Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center),
                           ])); }))),
         ]),

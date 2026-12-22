@@ -202,6 +202,7 @@ class _OfflinePageState extends State<OfflinePage> {
                                     ? Image.file(File(e.cover),
                                         width: 48,
                                         height: 64,
+                                        cacheWidth: 240,
                                         fit: BoxFit.cover)
                                     : Container(
                                         width: 48,

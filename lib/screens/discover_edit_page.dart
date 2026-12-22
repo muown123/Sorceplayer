@@ -578,7 +578,7 @@ class _PickTypedSitePageState extends State<_PickTypedSitePage> {
         final sub = missing[i++];
         try {
           final sites = await TvBox.fetchSites(sub.url)
-              .timeout(const Duration(seconds: 30));
+              .timeout(const Duration(seconds: 15));
           _items.addAll(sites.where(_match).map((site) => (sub, site)));
         } catch (_) {}
         _done++;
@@ -695,9 +695,9 @@ class _PickCategoryPageState extends State<_PickCategoryPage> {
     try {
       final spider = await spiderForAsync(widget.site);
       final (cats, _) = spider != null
-          ? await spider.home().timeout(const Duration(seconds: 25))
+          ? await spider.home().timeout(const Duration(seconds: 15))
           : await TvBox.home(widget.site)
-              .timeout(const Duration(seconds: 25));
+              .timeout(const Duration(seconds: 15));
       if (mounted) {
         setState(() {
           _cats = cats;

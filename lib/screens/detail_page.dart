@@ -1532,7 +1532,7 @@ class _DetailPageState extends State<DetailPage> {
                               width: wide ? 160 : 118,
                               height: wide ? 224 : 165,
                               fit: BoxFit.cover,
-                              cacheWidth: 360,
+                              cacheWidth: 540,
                               placeholder: SizedBox(
                                   width: wide ? 160 : 118,
                                   height: wide ? 224 : 165)),

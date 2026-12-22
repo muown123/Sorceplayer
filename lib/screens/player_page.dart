@@ -943,33 +943,39 @@ class _PlayerPageState extends State<PlayerPage>
             for (final (main, sub, color, speaker) in badges)
               // 注意：不能给 Container 加 alignment——会撑满
               // Wrap 给的最大宽度，徽标变全宽竖排（真机截图）。
+              // 徽标统一规格：全部同一高度 28、同一圆角/描边/横向
+              // 内边距，最小宽 46；单行/双行（720/HD）都在统一
+              // 高度内垂直居中，横竖屏一致。
               Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                height: 28,
+                constraints: const BoxConstraints(minWidth: 46),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
                 decoration: BoxDecoration(
                   color: Colors.black45,
                   borderRadius: BorderRadius.circular(999),
                   border: Border.all(color: Colors.white24),
                 ),
-                child: sub.isEmpty
-                    ? Row(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    if (speaker) ...[
+                      Icon(Icons.volume_up, size: 13, color: color),
+                      const SizedBox(width: 3),
+                    ],
+                    if (sub.isEmpty)
+                      Text(main,
+                          style: TextStyle(
+                              color: color,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.5,
+                              height: 1))
+                    else
+                      Column(
                         mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (speaker) ...[
-                            Icon(Icons.volume_up, size: 13, color: color),
-                            const SizedBox(width: 3),
-                          ],
-                          Text(main,
-                        style: TextStyle(
-                            color: color,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                                letterSpacing: 0.5,
-                                height: 1)),
-                        ],
-                      )
-                    : Column(
-                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           Text(main,
@@ -986,6 +992,8 @@ class _PlayerPageState extends State<PlayerPage>
                                   height: 1)),
                         ],
                       ),
+                  ],
+                ),
               ),
           ],
         ),
@@ -1891,7 +1899,7 @@ class _PlayerPageState extends State<PlayerPage>
         // Emby 流不起播即 setup PiP；MPV/KS 内核 PiP 第二播放器
         // 是系统内核，格式可能解不了，不 setup（按钮点时再说）：第二原生播放器会再拉一路
         // 转码/直放，抢带宽甚至顶掉主会话。地址已记下，
-        // _startPip/_exitWithPip/切后台需要时再 setup+start。
+        // _startPip/切后台需要时再 setup+start。
       } else {
         // 非 Emby 保持原行为：PiP 原生播放器提前备好（切后台自动
         // PiP 要求进后台前已 init）；异步不挡播放，失败只隐藏按钮。
@@ -2987,7 +2995,7 @@ class _PlayerPageState extends State<PlayerPage>
       if (pos != null && pos > Duration.zero) await _pip.seekTo(pos);
       // 待命必须暂停：插件并不会静默待命，play 待命会与主
       // 播放器双路出声（实测重复声音主因）。自动 PiP 改由
-      // 切后台/退出时 _startPip 先 play 再 start 触发。
+      // 切后台时 _startPip 先 play 再 start 触发。
       await _pip.pause();
       _lastMainPlaying = v?.value.isPlaying;
       _pipSourceUrl = rawUrl;
@@ -3024,6 +3032,8 @@ class _PlayerPageState extends State<PlayerPage>
   /// 的原生播放器静默失败，Dart 侧在 inactive 时补一脚。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 点关闭真退出途中生命周期变化不算切后台，绝不误进 PiP
+    if (_exiting) return;
     if (state != AppLifecycleState.inactive &&
         state != AppLifecycleState.paused &&
         state != AppLifecycleState.hidden) {
@@ -3054,22 +3064,36 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 返回退出：正在播且 PiP 可用（已就绪或 Emby 延迟待 setup）
-  /// 时先进 PiP 再退出页面，小窗继续播；否则正常返回。
-  /// 开关关/暂停/无 PiP 地址不拦截。pop 前先把方向恢复
-  /// 竖屏并等窗口尺寸变到位，详情页不再按横屏尺寸拉伸。
-  Future<void> _exitWithPip() async {
+  /// 关闭/返回/左滑 = 真退出：停播、关 PiP、回上一页，
+  /// 不自动进画中画。只有主动点 PiP 按钮、或切后台（设置
+  /// 开启时）才进小窗。pop 前先把方向恢复竖屏并等窗口
+  /// 尺寸变到位，详情页不再按横屏尺寸拉伸。
+  Future<void> _exitPlayer() async {
     if (_exiting) return;
     _exiting = true;
-    final v = _video;
-    // Emby 延迟 PiP 未 ready 也走 _startPip（内部先 setup 再 start）
-    final canPip =
-        _pipCanStart && !_pipActive && v != null && v.value.isPlaying;
-    if (canPip) {
-      await _startPip();
-      // 等 PiP 窗口起来再退页面，立刻 pop 会取消 PiP 启动
-      await Future<void>.delayed(const Duration(milliseconds: 350));
+    _save();
+    _stopPipWatch();
+    // 先停主播放器，退出动画期间不出声
+    try {
+      await _video?.pause();
+    } catch (_) {}
+    // 关自动 PiP 防 pop/生命周期变化误触发；在 PiP 中或
+    // PiP 启动中一并停掉小窗。未 setup 过原生播放器则跳过。
+    if (_pipSupported || _pipReady || _pipActive || _pipStarting) {
+      try {
+        await _pip.setAutoPipEnabled(false);
+      } catch (_) {}
+      if (_pipActive || _pipStarting) {
+        try {
+          await _pip.stopPiP();
+        } catch (_) {}
+      }
+      try {
+        await _pip.pause();
+      } catch (_) {}
     }
+    _pipActive = false;
+    _pipStarting = false;
     if (!mounted) return;
     await _restoreOrientationForExit();
     if (!mounted) return;
@@ -3095,10 +3119,10 @@ class _PlayerPageState extends State<PlayerPage>
     final vx = d.velocity.pixelsPerSecond.dx;
     _edgeBackDrag = false;
     // 右滑超过 70dp，或快速右甩（>24dp 且 >350dp/s）即返回，
-    // 走与返回按钮相同的退出路径（含画中画；加载中无视频
+    // 走与返回按钮相同的真退出路径（不进画中画；加载中无视频
     // 直接 pop，后台解析靠 mounted 检查收尾不回填）。
     if (_edgeBackDx > 70 || (_edgeBackDx > 24 && vx > 350)) {
-      unawaited(_exitWithPip());
+      unawaited(_exitPlayer());
     }
     _edgeBackDx = 0;
   }
@@ -3244,6 +3268,14 @@ class _PlayerPageState extends State<PlayerPage>
   void _onPipEvent(PipEvent event) {
     final v = _video;
     if (event == PipEvent.willStart) {
+      // 关闭途中迟到的 willStart：立刻停小窗，不接管播放
+      if (_exiting) {
+        _pipActive = false;
+        _pipStarting = false;
+        unawaited(_pip.stopPiP().catchError((_) {}));
+        unawaited(_pip.pause().catchError((_) {}));
+        return;
+      }
       _pipActive = true;
       PySpider.playbackActive = true;
       _startPipWatch();
@@ -3264,6 +3296,13 @@ class _PlayerPageState extends State<PlayerPage>
         }());
       }
     } else if (event == PipEvent.restoreUI || event == PipEvent.didStop) {
+      // 真退出关 PiP 触发的 didStop 不恢复主播放器
+      if (_exiting) {
+        _pipActive = false;
+        _pipStarting = false;
+        _stopPipWatch();
+        return;
+      }
       _pipActive = false;
       _pipStarting = false;
       _stopPipWatch();
@@ -3283,7 +3322,11 @@ class _PlayerPageState extends State<PlayerPage>
 
   Future<void> _startPip() async {
     final v = _video;
-    if (!_pipCanStart || v == null || _pipActive || _pipStarting) {
+    if (_exiting ||
+        !_pipCanStart ||
+        v == null ||
+        _pipActive ||
+        _pipStarting) {
       return;
     }
     _pipStarting = true;
@@ -3864,14 +3907,12 @@ class _PlayerPageState extends State<PlayerPage>
     _stopPipWatch();
     PySpider.playbackActive = false;
     _pipSub?.cancel();
-    // 退出进 PiP 时页面已销毁但小窗还要继续播，不能 dispose
-    // 原生播放器；用户关小窗后由系统回收，下次进播放页重新 init。
-    if ((Platform.isIOS || Platform.isAndroid) &&
-        !_pipActive &&
-        !_pipStarting) {
+    // 关闭=真退出：页面销毁时原生 PiP 播放器一律释放，
+    // 不留小窗继续播（手动 PiP 时页面不销毁，不受影响）。
+    if (Platform.isIOS || Platform.isAndroid) {
       unawaited(_pip.dispose().catchError((_) {}));
     }
-    if (!_pipActive && !_pipStarting && _isEmbyStream(_url)) {
+    if (_isEmbyStream(_url)) {
       // 报 Stopped 并删转码会话，释放服务器转码名额，
       // 否则下一集可能被残留 ffmpeg 占位顶掉。
       unawaited(EmbySpider.reportPlayback(_url, _headers,
@@ -5172,16 +5213,21 @@ class _PlayerPageState extends State<PlayerPage>
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(2, 14, 2, 6),
+                  padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
                   child: Text(title,
                       style: const TextStyle(
-                          color: Colors.white54, fontSize: 12)),
+                          color: Colors.white70,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600)),
                 ),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                   decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(14),
+                    color: Colors.white.withValues(alpha: 0.07),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.12)),
                   ),
                   child: Column(children: children),
                 ),
@@ -5189,13 +5235,48 @@ class _PlayerPageState extends State<PlayerPage>
             );
           }
 
+          Widget actionBtn(String label, VoidCallback onTap,
+              {bool destructive = false, IconData? icon}) {
+            final color = destructive ? Colors.redAccent : Colors.white;
+            return Expanded(
+              child: Material(
+                color: destructive
+                    ? Colors.redAccent.withValues(alpha: 0.12)
+                    : Colors.white.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: onTap,
+                  child: SizedBox(
+                    height: 44,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (icon != null) ...[
+                          Icon(icon, size: 16, color: color),
+                          const SizedBox(width: 6),
+                        ],
+                        Flexible(
+                          child: Text(label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: color, fontSize: 14)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          }
+
           final width = MediaQuery.of(ctx).size.width;
           return Align(
             alignment: Alignment.centerRight,
             child: Material(
-              color: const Color(0xE61C1C1E),
+              color: const Color(0xFF1C1C1E),
               child: SizedBox(
-                width: width > 420 ? 360 : width * 0.92,
+                width: width > 440 ? 380 : width * 0.94,
                 height: double.infinity,
                 child: SafeArea(
                   child: Padding(
@@ -5207,11 +5288,18 @@ class _PlayerPageState extends State<PlayerPage>
                         Row(
                           children: [
                             const Expanded(
-                              child: Text('弹幕设置',
+                              child: Text('弹幕',
                                   style: TextStyle(
                                       color: Colors.white,
-                                      fontSize: 17,
-                                      fontWeight: FontWeight.w600)),
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w700)),
+                            ),
+                            Switch(
+                              value: _danmakuOn,
+                              onChanged: (v) {
+                                if (v != _danmakuOn) _toggleDanmaku();
+                                setSheet(() {});
+                              },
                             ),
                             IconButton(
                               icon: const Icon(Icons.close,
@@ -5220,43 +5308,6 @@ class _PlayerPageState extends State<PlayerPage>
                             ),
                           ],
                         ),
-                        section('开关', [
-                          switchRow('弹幕开关', _danmakuOn, (v) {
-                            if (v != _danmakuOn) _toggleDanmaku();
-                            setSheet(() {});
-                          }),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextButton(
-                                  onPressed: () {
-                                    if (_danmakuOn) _toggleDanmaku();
-                                    Navigator.pop(ctx);
-                                  },
-                                  child: const Text('禁用弹幕'),
-                                ),
-                              ),
-                              Expanded(
-                                child: TextButton(
-                                  onPressed: () {
-                                    apply(() {
-                                      settings.enabled = false;
-                                      _danmakuOn = false;
-                                    });
-                                    Navigator.pop(ctx);
-                                    _hint('已永久禁用弹幕，设置里可重新开启');
-                                    Future.delayed(
-                                        const Duration(seconds: 2),
-                                        _clearHint);
-                                  },
-                                  child: const Text('永久禁用',
-                                      style:
-                                          TextStyle(color: Colors.redAccent)),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ]),
                         section('搜索弹幕', [
                           Padding(
                             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -5267,14 +5318,23 @@ class _PlayerPageState extends State<PlayerPage>
                                     controller: keywordCtl,
                                     style: const TextStyle(
                                         color: Colors.white, fontSize: 14),
-                                    decoration: const InputDecoration(
-                                      labelText: '弹幕搜索词',
-                                      labelStyle:
-                                          TextStyle(color: Colors.white54),
-                                      hintText: '默认按片名匹配',
-                                      hintStyle:
-                                          TextStyle(color: Colors.white38),
+                                    decoration: InputDecoration(
+                                      hintText: '搜索词，默认按片名匹配',
+                                      hintStyle: const TextStyle(
+                                          color: Colors.white38),
+                                      prefixIcon: const Icon(Icons.search,
+                                          size: 18, color: Colors.white54),
+                                      filled: true,
+                                      fillColor: Colors.white
+                                          .withValues(alpha: 0.08),
                                       isDense: true,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                              horizontal: 12, vertical: 12),
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                        borderSide: BorderSide.none,
+                                      ),
                                     ),
                                     onSubmitted: (_) async {
                                       await DanmakuService.saveKeyword(
@@ -5283,72 +5343,72 @@ class _PlayerPageState extends State<PlayerPage>
                                     },
                                   ),
                                 ),
-                                TextButton(
+                                const SizedBox(width: 10),
+                                FilledButton(
                                   onPressed: () async {
                                     await DanmakuService.saveKeyword(
                                         widget.title, keywordCtl.text, episode: _episode);
                                     await rematch();
                                   },
+                                  style: FilledButton.styleFrom(
+                                    minimumSize: const Size(64, 44),
+                                    shape: RoundedRectangleBorder(
+                                        borderRadius:
+                                            BorderRadius.circular(12)),
+                                  ),
                                   child: const Text('搜索'),
                                 ),
                               ],
                             ),
                           ),
-                          Row(
-                            children: [
-                              Expanded(
-                                child: TextButton(
-                                  onPressed: () async {
-                                    keywordCtl.text =
-                                        DanmakuService.cleanTitle(
-                                            widget.title);
-                                    await DanmakuService.saveKeyword(
-                                        widget.title, '',
-                                        episode: _episode);
-                                    await rematch();
-                                  },
-                                  child: const Text('恢复默认搜索词'),
-                                ),
-                              ),
-                              Expanded(
-                                child: TextButton(
-                                  onPressed: () async {
-                                    try {
-                                      final result = await FilePick.pick(
-                                        type: FileType.custom,
-                                        allowedExtensions: const [
-                                          'xml', 'json', 'ass'
-                                        ],
-                                      );
-                                      final f = result?.files.firstOrNull;
-                                      if (f == null || f.path == null) return;
-                                      final content = utf8.decode(
-                                          await File(f.path!).readAsBytes(),
-                                          allowMalformed: true);
-                                      final n =
-                                          await DanmakuLocal.importForTitle(
-                                              widget.title, f.name, content,
-                                              episode: _episode);
-                                      if (n > 0) {
-                                        await _loadDanmaku(manual: true);
-                                        if (ctx.mounted) setSheet(() {});
-                                      } else {
-                                        _hint('导入失败：文件里没找到弹幕');
-                                        Future.delayed(
-                                            const Duration(seconds: 2),
-                                            _clearHint);
-                                      }
-                                    } catch (e) {
-                                      _hint('导入弹幕失败：$e');
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: Row(
+                              children: [
+                                actionBtn('恢复默认词', () async {
+                                  keywordCtl.text =
+                                      DanmakuService.cleanTitle(widget.title);
+                                  await DanmakuService.saveKeyword(
+                                      widget.title, '',
+                                      episode: _episode);
+                                  await rematch();
+                                }, icon: Icons.restart_alt),
+                                const SizedBox(width: 10),
+                                actionBtn('导入弹幕', () async {
+                                  try {
+                                    final result = await FilePick.pick(
+                                      type: FileType.custom,
+                                      allowedExtensions: const [
+                                        'xml', 'json', 'ass'
+                                      ],
+                                    );
+                                    final f = result?.files.firstOrNull;
+                                    if (f == null || f.path == null) return;
+                                    final content = utf8.decode(
+                                        await File(f.path!).readAsBytes(),
+                                        allowMalformed: true);
+                                    final n =
+                                        await DanmakuLocal.importForTitle(
+                                            widget.title, f.name, content,
+                                            episode: _episode);
+                                    if (n > 0) {
+                                      await _loadDanmaku(manual: true);
+                                      if (ctx.mounted) setSheet(() {});
+                                    } else {
+                                      _hint('导入失败：文件里没找到弹幕');
                                       Future.delayed(
                                           const Duration(seconds: 2),
                                           _clearHint);
                                     }
-                                  },
-                                  child: const Text('导入弹幕'),
-                                ),
-                              ),
-                            ],
+                                  } catch (e) {
+                                    _hint('导入弹幕失败：$e');
+                                    Future.delayed(
+                                        const Duration(seconds: 2),
+                                        _clearHint);
+                                  }
+                                }, icon: Icons.file_upload_outlined),
+                              ],
+                            ),
                           ),
                           if (_danmakuMatched.isNotEmpty)
                             Padding(
@@ -5364,6 +5424,53 @@ class _PlayerPageState extends State<PlayerPage>
                                   style: const TextStyle(
                                       color: Colors.white54, fontSize: 12)),
                             ),
+                        ]),
+                        section('关闭弹幕', [
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 8),
+                            child: Row(
+                              children: [
+                                actionBtn('禁用弹幕', () {
+                                  if (_danmakuOn) _toggleDanmaku();
+                                  Navigator.pop(ctx);
+                                }, icon: Icons.visibility_off_outlined),
+                                const SizedBox(width: 10),
+                                actionBtn('永久禁用', () async {
+                                  final ok = await showDialog<bool>(
+                                    context: ctx,
+                                    builder: (dctx) => AlertDialog(
+                                      title: const Text('永久禁用弹幕？'),
+                                      content: const Text(
+                                          '之后所有视频都不显示弹幕，设置里可重新开启。'),
+                                      actions: [
+                                        TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(dctx, false),
+                                            child: const Text('取消')),
+                                        TextButton(
+                                            onPressed: () =>
+                                                Navigator.pop(dctx, true),
+                                            child: const Text('永久禁用',
+                                                style: TextStyle(
+                                                    color: Colors.redAccent))),
+                                      ],
+                                    ),
+                                  );
+                                  if (ok != true || !ctx.mounted) return;
+                                  apply(() {
+                                    settings.enabled = false;
+                                    _danmakuOn = false;
+                                  });
+                                  Navigator.pop(ctx);
+                                  _hint('已永久禁用弹幕，设置里可重新开启');
+                                  Future.delayed(
+                                      const Duration(seconds: 2), _clearHint);
+                                },
+                                    destructive: true,
+                                    icon: Icons.block_outlined),
+                              ],
+                            ),
+                          ),
                         ]),
                         section('弹幕源（点选单独使用，开关多选）', [
                           ListTile(
@@ -5617,13 +5724,20 @@ class _PlayerPageState extends State<PlayerPage>
                               controller: blockCtl,
                               style: const TextStyle(
                                   color: Colors.white, fontSize: 14),
-                              decoration: const InputDecoration(
-                                labelText: '屏蔽词（逗号分隔）',
-                                labelStyle:
-                                    TextStyle(color: Colors.white54),
-                                hintText: '如：广告,剧透',
-                                hintStyle: TextStyle(color: Colors.white38),
+                              decoration: InputDecoration(
+                                hintText: '屏蔽词，逗号分隔，如：广告,剧透',
+                                hintStyle:
+                                    const TextStyle(color: Colors.white38),
+                                filled: true,
+                                fillColor:
+                                    Colors.white.withValues(alpha: 0.08),
                                 isDense: true,
+                                contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 12, vertical: 12),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(12),
+                                  borderSide: BorderSide.none,
+                                ),
                               ),
                               onChanged: (v) =>
                                   apply(() => settings.blockKeywords = v),
@@ -6181,7 +6295,7 @@ class _PlayerPageState extends State<PlayerPage>
     return PopScope(
       canPop: _allowPop,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) unawaited(_exitWithPip());
+        if (!didPop) unawaited(_exitPlayer());
       },
       child: Scaffold(
       backgroundColor: Colors.black,
@@ -6194,7 +6308,7 @@ class _PlayerPageState extends State<PlayerPage>
                     left: 0,
                     child: IconButton(
                       icon: const Icon(Icons.arrow_back, color: Colors.white),
-                      onPressed: () => unawaited(_exitWithPip()),
+                      onPressed: () => unawaited(_exitPlayer()),
                     ),
                   ),
                   Center(
@@ -6236,7 +6350,7 @@ class _PlayerPageState extends State<PlayerPage>
                         child: IconButton(
                           icon:
                               const Icon(Icons.arrow_back, color: Colors.white),
-                          onPressed: () => unawaited(_exitWithPip()),
+                          onPressed: () => unawaited(_exitPlayer()),
                         ),
                       ),
                       // 开播/解析中：只保留加载圈圈，无文字提示
@@ -6780,7 +6894,7 @@ class _PlayerPageState extends State<PlayerPage>
                         tooltip: '关闭',
                         icon: const Icon(Icons.close,
                             color: Colors.white, size: 22),
-                        onPressed: () => unawaited(_exitWithPip()),
+                        onPressed: () => unawaited(_exitPlayer()),
                       ),
                       if (_controls.buttonVisible('cast'))
                         _customButton('cast', v),
@@ -6911,8 +7025,10 @@ class _PlayerPageState extends State<PlayerPage>
                         ),
                         _circleBarButton(
                             Icons.graphic_eq, '音轨', _showAudioTracks),
+                        const SizedBox(width: 10),
                         _circleBarButton(Icons.subtitles_outlined, '字幕轨',
                             _showSubtitleTracks),
+                        const SizedBox(width: 10),
                         if (widget.record &&
                             _danmakuSettings != null &&
                             _danmakuSettings!.enabled)
@@ -6953,6 +7069,7 @@ class _PlayerPageState extends State<PlayerPage>
                               ),
                             ),
                           ),
+                        const SizedBox(width: 10),
                         PopupMenuButton<String>(
                           padding: EdgeInsets.zero,
                           tooltip: '更多',
@@ -7178,7 +7295,7 @@ class _PlayerPageState extends State<PlayerPage>
                       ),
                       GestureDetector(
                         onLongPress: _controls.longPressPlayPauseExit
-                            ? () => unawaited(_exitWithPip())
+                            ? () => unawaited(_exitPlayer())
                             : null,
                         child: IconButton(
                         padding: EdgeInsets.zero,

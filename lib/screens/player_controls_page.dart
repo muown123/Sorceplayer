@@ -249,7 +249,7 @@ class _PlayerControlsPageState extends State<PlayerControlsPage> {
                   ),
                   _switch(
                     'App 内画中画',
-                    '退出或切到桌面自动小窗播放；关闭后不显示画中画按钮',
+                    '切到桌面自动小窗播放，点关闭直接退出；关闭后不显示画中画按钮',
                     _pipEnabled,
                     (v) async {
                       setState(() => _pipEnabled = v);

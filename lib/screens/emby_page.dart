@@ -17,6 +17,7 @@ import '../services/library_instances.dart';
 import '../services/source_config.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
+import '../widgets/breathing_dot.dart';
 import '../widgets/cloud_icons.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/expandable_title.dart';
@@ -24,10 +25,13 @@ import '../widgets/glass.dart';
 import '../widgets/library_entries.dart';
 import '../widgets/responsive.dart';
 import 'cloud_drive_page.dart';
+import 'extra_drive_page.dart';
 import 'emby_add_page.dart';
 import 'guangya_page.dart';
 import 'icon_library_page.dart';
+import 'local_media_page.dart';
 import 'player_page.dart';
+import 'site_page.dart';
 import 'source_config_page.dart';
 
 /// 千分位：7561 -> 7,561（分类数量/底部统计共用）。
@@ -87,96 +91,6 @@ class _PosterBadges extends StatelessWidget {
   }
 }
 
-/// 服务器连接呼吸灯：连接成功绿色、失败红色、探测中灰色，
-/// 明暗+光晕+大小同步周期呼吸（圆圈随呼吸变大变小）；
-/// 页面不可见时停动画省电。
-class _BreathingDot extends StatefulWidget {
-  final bool? online; // null=探测中
-  final bool animate;
-  const _BreathingDot({required this.online, this.animate = true});
-
-  @override
-  State<_BreathingDot> createState() => _BreathingDotState();
-}
-
-class _BreathingDotState extends State<_BreathingDot>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(
-      vsync: this, duration: const Duration(milliseconds: 1100));
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.animate) _c.repeat(reverse: true);
-  }
-
-  @override
-  void didUpdateWidget(_BreathingDot old) {
-    super.didUpdateWidget(old);
-    if (widget.animate && !_c.isAnimating) {
-      _c.repeat(reverse: true);
-    } else if (!widget.animate && _c.isAnimating) {
-      _c.stop();
-    }
-  }
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final color = widget.online == null
-        ? Colors.grey
-        : widget.online!
-            ? const Color(0xFF2ECC71)
-            : const Color(0xFFE5484D);
-    return Semantics(
-      label: widget.online == null
-          ? '正在检测连接'
-          : widget.online!
-              ? '连接成功'
-              : '连接失败',
-      child: AnimatedBuilder(
-        animation: _c,
-        builder: (_, __) {
-          final t = Curves.easeInOut.transform(_c.value);
-          // 实体圆圈本身随呼吸明显胀缩：5↔10dp（2 倍），
-          // 不是只变光晕/透明度。最大值由 12.5 收到 10
-          // （2026-12-21 反馈最大时偏大）。外层固定 14dp
-          // 占位，防缩放时把服名/卡片布局顶来顶去。
-          final d = 5.0 + 5.0 * t;
-          return SizedBox(
-            width: 14,
-            height: 14,
-            child: Center(
-              child: Container(
-            width: d,
-            height: d,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              // 实体保持接近不透明，胀缩一眼可见；
-              // 明暗只做辅助，不靠变淡冒充变小。
-              color: color.withValues(alpha: 0.8 + 0.2 * t),
-              boxShadow: [
-                BoxShadow(
-                  color: color.withValues(alpha: 0.2 + 0.5 * t),
-                  blurRadius: 3 + 4.5 * t,
-                  spreadRadius: 0.5 + 1.5 * t,
-                ),
-              ],
-            ),
-              ),
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
 /// 资源库：Emby/Jellyfin 独立分类页（不进点播源）。
 /// 先列已创建的服务器，点某个服务器直接进入其首页（不用再点一次）；
 /// 首页左上角可切换服务器，大图轮播 + 我的媒体库卡片 + 分区横滑，
@@ -225,12 +139,25 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
   final Map<String, int> _historyPlayedAt = {};
   bool _metaRefreshing = false;
   int _lastProbeAtMs = 0;
-  final _carousel = PageController();
+  // 首页纵向滚动 + 轮播：按服务器保存/恢复离开位置
+  // （2026-12-22 反馈：返回后再进入不要到顶部）。
+  // 进入前以保存的偏移新建控制器，首帧就在原位，不闪跳。
+  ScrollController _homeScroll = ScrollController();
+  PageController _carousel = PageController();
+  Timer? _savePosTimer;
+  // 数据渐进填充时内容高度还没长够，目标偏移先挂着，
+  // 每批数据上屏后往目标靠，够高了再清；用户手动拖动即取消。
+  double? _pendingOffset;
+  String _posServer = '';
   // 已添加的 AList 等服务器类站点（订阅缓存里 type 10），
   // 与网盘/Emby 卡片同网格按添加顺序排列。
   List<Site> _alistSites = [];
   // 同网盘多账号的额外实例（library_instances.dart）
   List<LibraryInstance> _instances = [];
+  // 资源库默认只展示已登录网盘（失效保留红呼吸灯）：
+  // 未登录内置网盘不展示，右上角添加登录后才出现。
+  // 初始为空集，登录态读完前不闪现未登录卡。
+  Set<String> _shownCloudKeys = {};
   int _carouselPage = 0;
   Timer? _carouselTimer;
 
@@ -250,6 +177,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _homeScroll.addListener(_onHomeScroll);
     if (widget.active) _start();
   }
 
@@ -261,6 +189,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     } else if (widget.active && !old.active && !_entered) {
       // 每次切回资源库界面自动检测服务器连接，不用点进服内
       _autoProbe();
+      _refreshShownClouds();
     }
   }
 
@@ -272,6 +201,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         _started &&
         !_entered) {
       _autoProbe();
+      _refreshShownClouds();
     }
   }
 
@@ -288,10 +218,84 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _savePosition(immediate: true);
     WidgetsBinding.instance.removeObserver(this);
     _carouselTimer?.cancel();
+    _savePosTimer?.cancel();
+    _homeScroll.dispose();
     _carousel.dispose();
     super.dispose();
+  }
+
+  void _onHomeScroll() {
+    // 恢复中途的钳制位置不能覆盖保存的目标位置
+    if (!_entered || _pendingOffset != null) return;
+    _savePosition();
+  }
+
+  /// 保存当前服首页位置（滚动偏移 + 轮播张号）落盘，
+  /// 滚动中节流 500ms，离开/切服/销毁时立即写。
+  void _savePosition({bool immediate = false}) {
+    final server = _posServer.isNotEmpty ? _posServer : (_current?.server ?? '');
+    if (server.isEmpty || !_entered) return;
+    final offset = _pendingOffset ??
+        (_homeScroll.hasClients ? _homeScroll.offset : 0.0);
+    final carousel = _carouselPage;
+    _savePosTimer?.cancel();
+    if (immediate) {
+      Store.saveEmbyHomePosition(server, offset, carousel);
+    } else {
+      _savePosTimer = Timer(const Duration(milliseconds: 500),
+          () => Store.saveEmbyHomePosition(server, offset, carousel));
+    }
+  }
+
+  /// 进入某服前准备恢复：读保存位置，以初始偏移/初始页
+  /// 新建控制器（旧控制器帧后释放），首帧即原位。
+  Future<void> _prepareEnter(String server) async {
+    if (_entered && _posServer.isNotEmpty && _posServer != server) {
+      _savePosition(immediate: true);
+    }
+    final saved = await Store.loadEmbyHomePosition(server);
+    if (!mounted) return;
+    final oldScroll = _homeScroll;
+    final oldCarousel = _carousel;
+    _posServer = server;
+    _carouselPage = saved?.carousel ?? 0;
+    _pendingOffset =
+        (saved != null && saved.offset > 0) ? saved.offset : null;
+    _homeScroll =
+        ScrollController(initialScrollOffset: saved?.offset ?? 0)
+          ..addListener(_onHomeScroll);
+    _carousel = PageController(initialPage: _carouselPage);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      oldScroll.dispose();
+      oldCarousel.dispose();
+    });
+  }
+
+  /// 数据上屏后把滚动靠向恢复目标：内容还不够高时先钳到
+  /// 底部，分区渐进填充后再继续靠；全量加载完仍不够高
+  /// 就钳在底部收尾。轮播张号超界钳到最后一张。
+  void _applyPendingRestore({bool finish = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final items = _carouselItems;
+      if (items.isNotEmpty && _carouselPage >= items.length) {
+        _carouselPage = items.length - 1;
+        if (_carousel.hasClients) _carousel.jumpToPage(_carouselPage);
+      }
+      final target = _pendingOffset;
+      if (target == null) return;
+      if (!_homeScroll.hasClients) {
+        if (finish) _pendingOffset = null;
+        return;
+      }
+      final pos = _homeScroll.position;
+      final dest = target.clamp(0.0, pos.maxScrollExtent);
+      if ((pos.pixels - dest).abs() > 0.5) _homeScroll.jumpTo(dest);
+      if (pos.maxScrollExtent >= target || finish) _pendingOffset = null;
+    });
   }
 
   void _start() {
@@ -320,6 +324,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     _refreshServerMeta();
     _loadAlistSites();
     _loadInstances();
+    _refreshShownClouds();
     // 首页选源指定了服务器：直接进入其首页（加密服仍先验 PIN，
     // 取消则停在服务器列表）。
     if (widget.initialServer.isNotEmpty && !_entered) {
@@ -452,6 +457,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
 
   /// 从服务器首页返回列表时刷新卡片（上次播放/统计可能已更新）。
   Future<void> _backToList() async {
+    _savePosition(immediate: true);
     final servers = await Store.loadEmbyServers();
     if (!mounted) return;
     setState(() {
@@ -459,6 +465,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       _entered = false;
     });
     _loadAlistSites();
+    _refreshShownClouds();
     // 回到资源库列表即自动重测连接（呼吸灯先灰后绿/红）
     _autoProbe(force: true);
   }
@@ -475,6 +482,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     _backing = true;
     try {
       if (widget.initialServer.isNotEmpty && Navigator.canPop(context)) {
+        _savePosition(immediate: true);
         Navigator.pop(context);
       } else {
         await _backToList();
@@ -506,6 +514,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         _loading = false;
         _error = null;
       });
+      _applyPendingRestore();
       _armCarousel();
     } else {
       setState(() {
@@ -545,8 +554,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         }
         _loading = false;
         _error = null;
-        _carouselPage = 0;
+        // 轮播不重置回第一张：恢复离开时那张，超界在
+        // _applyPendingRestore 里钳制。
       });
+      _applyPendingRestore();
       _armCarousel();
       final sec = await spider.homeSections(core.libraries,
           onSection: (libId, items, total) {
@@ -555,6 +566,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
           _sections = {..._sections, libId: items};
           if (total > 0) _totals = {..._totals, libId: total};
         });
+        _applyPendingRestore();
       });
       if (!mounted || seq != _loadSeq) return;
       EmbySpider.cacheHome(spider.server, (
@@ -565,8 +577,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         totals: sec.totals,
         counts: core.counts ?? _counts,
       ));
+      _applyPendingRestore(finish: true);
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      _applyPendingRestore(finish: true);
       // 已有缓存内容时刷新失败不挡页面
       if (cached != null) return;
       setState(() {
@@ -603,13 +617,24 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
 
   // ---------- 资源库右上角添加（照参考图） ----------
   // WebDAV/SMB/FTP | Emby/Jellyfin/Plex/绿联/飞牛 | 各网盘。
-  // 已接入的真添加（Emby/Jellyfin 多服务器、网盘多账号实例），
-  // 未接入的明示「未接入」，不冒充、不建假卡。
+  // 全部真添加：Emby/Jellyfin 多服务器、网盘多账号实例、
+  // WebDAV/SMB/FTP/Plex/绿联/飞牛/OneDrive/Dropbox/GDrive
+  // 通用实例（extra_drive_page.dart，绿联/飞牛走 WebDAV 文件层）。
 
   Future<void> _loadInstances() async {
     final list = await LibraryInstances.load();
     if (!mounted) return;
     setState(() => _instances = list);
+  }
+
+  /// 刷新已展示网盘集合（已登录含失效）：登录/退出登录/
+  /// 切回资源库/从网盘页返回后调用，卡片随即出现/消失。
+  Future<void> _refreshShownClouds() async {
+    try {
+      final keys = await loadShownLibraryCloudKeys();
+      if (!mounted) return;
+      setState(() => _shownCloudKeys = keys);
+    } catch (_) {}
   }
 
   Future<void> _addMenu() async {
@@ -672,13 +697,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                       padding: const EdgeInsets.symmetric(vertical: 14),
                       children: [
                         row('webdav', glyph(Icons.folder, Colors.green),
-                            'WebDAV',
-                            ready: false),
+                            'WebDAV' ),
                         row('smb', glyph(Icons.folder, Colors.redAccent),
-                            'SMB',
-                            ready: false),
-                        row('ftp', glyph(Icons.folder, Colors.orange), 'FTP',
-                            ready: false),
+                            'SMB' ),
+                        row('ftp', glyph(Icons.folder, Colors.orange), 'FTP' ),
                         divider,
                         row(
                             'emby',
@@ -690,13 +712,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                             'Jellyfin'),
                         row('plex',
                             glyph(Icons.play_arrow, const Color(0xFFE5A00D)),
-                            'Plex',
-                            ready: false),
-                        row('ugreen', glyph(Icons.dns, Colors.white70), '绿联云',
-                            ready: false),
+                            'Plex' ),
+                        row('ugreen', glyph(Icons.dns, Colors.white70), '绿联云' ),
                         row('fnos', glyph(Icons.movie, Colors.blueAccent),
-                            '飞牛影视',
-                            ready: false),
+                            '飞牛影视' ),
                         divider,
                         row('cloud:115',
                             brand('pan115', Icons.storage, Colors.teal),
@@ -732,16 +751,13 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                             '移动云盘'),
                         row('onedrive',
                             glyph(Icons.cloud, const Color(0xFF28A8EA)),
-                            'OneDrive',
-                            ready: false),
+                            'OneDrive' ),
                         row('dropbox',
                             glyph(Icons.cloud, const Color(0xFF0061FF)),
-                            'Dropbox',
-                            ready: false),
+                            'Dropbox' ),
                         row('gdrive',
                             glyph(Icons.cloud, const Color(0xFF34A853)),
-                            'Google Drive',
-                            ready: false),
+                            'Google Drive' ),
                       ],
                     ),
                   ),
@@ -759,29 +775,47 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     }
     if (action.startsWith('cloud:')) {
       final id = action.substring(6);
+      // 默认不展示未登录网盘：未登录时从这里登录内置账号，
+      // 登录成功卡片出现在列表；已登录再点是添加多账号实例。
+      await _refreshShownClouds();
+      if (!mounted) return;
       if (id == 'guangya') {
-        final inst = await LibraryInstances.createGuangya();
-        await _openInstance(inst, isNew: true);
+        if (!_shownCloudKeys.contains('guangya')) {
+          await Navigator.push(context,
+              MaterialPageRoute(builder: (_) => const GuangyaPage()));
+          await _refreshShownClouds();
+          if (mounted && _shownCloudKeys.contains('guangya')) {
+            _toast('已添加「光鸭云盘」');
+          }
+        } else {
+          final inst = await LibraryInstances.createGuangya();
+          await _openInstance(inst, isNew: true);
+        }
       } else {
         final kind = cloudKindFromId(id);
         if (kind == null) return;
-        final inst = await LibraryInstances.create(kind);
-        await _openInstance(inst, isNew: true);
+        if (!_shownCloudKeys.contains(libraryCloudKey(kind))) {
+          CloudDrives.markOpened(kind);
+          await Navigator.push(context,
+              MaterialPageRoute(builder: (_) => CloudDrivePage(kind: kind)));
+          await _refreshShownClouds();
+          if (mounted &&
+              _shownCloudKeys.contains(libraryCloudKey(kind))) {
+            _toast('已添加「${kind.label}」');
+          }
+        } else {
+          final inst = await LibraryInstances.create(kind);
+          await _openInstance(inst, isNew: true);
+        }
       }
       return;
     }
-    const names = {
-      'webdav': 'WebDAV',
-      'smb': 'SMB',
-      'ftp': 'FTP',
-      'plex': 'Plex',
-      'ugreen': '绿联云',
-      'fnos': '飞牛影视',
-      'onedrive': 'OneDrive',
-      'dropbox': 'Dropbox',
-      'gdrive': 'Google Drive',
-    };
-    _toast('${names[action] ?? action} 未接入，暂不能添加');
+    if (LibraryInstance.extraKindLabels.containsKey(action)) {
+      final inst = await LibraryInstances.createExtra(action);
+      await _openInstance(inst, isNew: true);
+      return;
+    }
+    _toast('暂不能添加');
   }
 
   /// 打开多账号实例：凭据换入引擎 → 进网盘页 →
@@ -795,9 +829,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     await Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (_) => inst.isGuangya
-            ? const GuangyaPage()
-            : CloudDrivePage(kind: kind!),
+        builder: (_) => inst.isExtra
+            ? ExtraDrivePage(inst: inst)
+            : inst.isGuangya
+                ? const GuangyaPage()
+                : CloudDrivePage(kind: kind!),
       ),
     );
     final loggedIn = await LibraryInstances.deactivate(inst);
@@ -808,6 +844,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       _toast('已添加「${inst.name}」');
     }
     await _loadInstances();
+    await _refreshShownClouds();
   }
 
   Widget _instanceCard(LibraryInstance inst) {
@@ -820,10 +857,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     final quota = inst.quotaTotal > 0
         ? LibraryInstances.formatQuota(inst.quotaUsed, inst.quotaTotal)
         : '已登录';
+    final loginText = LibraryInstances.formatLoginTime(inst.lastLoginMs);
     return GestureDetector(
       onTap: () => _openInstance(inst),
       child: Container(
-        padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+        padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
         decoration: BoxDecoration(
           color: cs.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(26),
@@ -833,13 +871,27 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
           children: [
             Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Expanded(
-                child: Text(inst.name,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        fontSize: 15,
-                        height: 1.15,
-                        fontWeight: FontWeight.w700)),
+                child: Row(children: [
+                  Flexible(
+                    child: Text(inst.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 15,
+                            height: 1.15,
+                            fontWeight: FontWeight.w700)),
+                  ),
+                  const SizedBox(width: 5),
+                  // 实例卡呼吸灯：实例只在登录成功后存在，
+                  // 绿呼吸与内置网盘/服务器卡同一组件。
+                  // 单实例是否失效暂无记录（过期标记只认当前
+                  // 凭据槽），不冒充红灯。
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 10),
+                    child: BreathingDot(
+                        color: BreathingDot.okColor, semanticsLabel: '已登录'),
+                  ),
+                ]),
               ),
               const SizedBox(width: 8),
               BrandIcon(iconKey,
@@ -848,25 +900,25 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                       size: 32, color: cs.onSurfaceVariant)),
             ]),
             const Spacer(),
-            Text(quota,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
-            const SizedBox(height: 4),
-            Row(children: [
+            // 多账号实例卡同内置已登录网盘：小字显示容量 +
+            // 最近登录时间（无容量快照/无登录记录不编造），
+            // 11.5 号贴卡底，不显示类型/最近打开/未打开。
+            if (loginText.isNotEmpty && quota != '已登录') ...[
+              Text(quota,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style:
+                      TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+              const SizedBox(height: 2),
+            ],
+            Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
               Expanded(
-                child: Text(inst.typeLabel,
+                child: Text(loginText.isEmpty ? quota : loginText,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style:
                         TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
               ),
-              Text(
-                  inst.lastOpenedMs > 0
-                      ? _relativeTime(inst.lastOpenedMs)
-                      : '未打开',
-                  style:
-                      TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
               const SizedBox(width: 2),
               InkWell(
                 onTap: () => _instanceMenu(inst),
@@ -986,6 +1038,8 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       await Store.saveEmbyServers(servers);
       await Store.saveEmbyCurrent(r.server);
       if (!mounted) return;
+      await _prepareEnter(entry.server);
+      if (!mounted) return;
       setState(() {
         _servers = servers;
         _current = entry;
@@ -998,124 +1052,314 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _switchServer() async {
-    final picked = await showModalBottomSheet<String>(
+  /// 左上角胶囊菜单（参考 Okemby）：毛玻璃大圆角面板从
+  /// 左上展开——刷新首页 / 媒体管理 / 切换线路 / 分隔线 /
+  /// 媒体库（全部服务器，当前打勾）/ 资源库全部条目。
+  /// 点任意一项直达对应页面。返回键已取消，靠左边缘右滑
+  /// 返回（见 build 里边缘条 + PopScope）。
+  Future<void> _capsuleMenu() async {
+    final cur = _current;
+    // 菜单要罗列资源库全部：实例/AList 可能还没加载
+    // （首页选源直达时），打开前补齐；备用线路读当前服配置。
+    await Future.wait(
+        [_loadInstances(), _loadAlistSites(), _refreshShownClouds()]);
+    final cfg =
+        cur == null ? null : await SourceConfigs.load(cur.server);
+    if (!mounted) return;
+    final backups = [
+      for (final b in cfg?.backupServers ?? const <String>[])
+        if (b.trim().isNotEmpty) b.trim(),
+    ];
+    final lines = [if (cur != null) cur.server, ...backups];
+    final currentBase = _spider?.currentBase ?? cur?.server ?? '';
+    var linesOpen = false;
+    final action = await showDialog<String>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          const Padding(
-            padding: EdgeInsets.fromLTRB(20, 16, 20, 4),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text('切换服务器',
-                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-            ),
-          ),
-          ListTile(
-            leading: const Icon(Icons.arrow_back),
-            title: const Text('返回资源库列表'),
-            onTap: () => Navigator.pop(ctx, '__back__'),
-          ),
-          for (final s in _servers)
-            ListTile(
-              leading: EmbyServerIcon(server: s),
-              title: Text(s.name),
-              subtitle: s.remark.isEmpty
-                  ? null
-                  : Text(s.remark,
-                      maxLines: 1, overflow: TextOverflow.ellipsis),
-              trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                if (s.server == _current?.server)
-                  Icon(Icons.check,
-                      color: Theme.of(ctx).colorScheme.primary),
-                IconButton(
-                  icon: const Icon(Icons.tune),
-                  tooltip: '源配置',
-                  onPressed: () {
-                    Navigator.pop(ctx);
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => SourceConfigPage(
-                            title: s.name,
-                            configKey: s.server,
-                            isServer: true,
-                            needs: SourceConfigNeeds.server),
-                      ),
-                    );
-                  },
+      barrierColor: Colors.black.withValues(alpha: 0.18),
+      builder: (ctx) {
+        final dark = Theme.of(ctx).brightness == Brightness.dark;
+        final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
+        final sub = fg.withValues(alpha: 0.55);
+        Widget row(String? value, String label,
+            {bool check = false,
+            bool chevron = false,
+            bool enabled = true,
+            String? trailing}) {
+          return InkWell(
+            onTap: enabled && value != null
+                ? () => Navigator.pop(ctx, value)
+                : null,
+            child: Padding(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 22, vertical: 13),
+              child: Row(children: [
+                SizedBox(
+                  width: 28,
+                  child: check
+                      ? Icon(Icons.check, size: 20, color: fg)
+                      : null,
                 ),
-                IconButton(
-                  icon: const Icon(Icons.delete_outline),
-                  tooltip: '删除服务器',
-                  onPressed: () => Navigator.pop(ctx, 'delete:${s.server}'),
+                Expanded(
+                  child: Text(label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          fontSize: 17,
+                          color: enabled ? fg : sub)),
                 ),
+                if (trailing != null)
+                  Text(trailing,
+                      style: TextStyle(fontSize: 13, color: sub)),
+                if (chevron)
+                  Icon(Icons.chevron_right, size: 20, color: sub),
               ]),
-              onTap: () => Navigator.pop(ctx, s.server),
             ),
-          ListTile(
-            leading: const Icon(Icons.add),
-            title: const Text('添加服务器'),
-            subtitle: const Text('Emby / Jellyfin，地址 + 账号密码'),
-            onTap: () => Navigator.pop(ctx, '__add__'),
+          );
+        }
+
+        Widget section(String label) => Padding(
+              padding: const EdgeInsets.fromLTRB(50, 14, 22, 4),
+              child: Text(label,
+                  style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                      color: sub)),
+            );
+        const divider = Padding(
+          padding: EdgeInsets.symmetric(horizontal: 22, vertical: 6),
+          child: Divider(height: 1),
+        );
+        String hostOf(String url) =>
+            Uri.tryParse(url)?.host ?? url;
+        return StatefulBuilder(
+          builder: (ctx, setLocal) => Align(
+            alignment: Alignment.topLeft,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                  12,
+                  MediaQuery.paddingOf(ctx).top + 6,
+                  24,
+                  24),
+              child: Material(
+                color: Colors.transparent,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(28),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+                    child: Container(
+                      width: 330,
+                      constraints: BoxConstraints(
+                          maxWidth: MediaQuery.sizeOf(ctx).width * 0.86,
+                          maxHeight:
+                              MediaQuery.sizeOf(ctx).height * 0.84),
+                      decoration: BoxDecoration(
+                        color: (dark
+                                ? const Color(0xFF242428)
+                                : Colors.white)
+                            .withValues(alpha: dark ? 0.78 : 0.72),
+                        borderRadius: BorderRadius.circular(28),
+                        border: Border.all(
+                            color: fg.withValues(alpha: 0.10)),
+                      ),
+                      child: ListView(
+                        shrinkWrap: true,
+                        padding:
+                            const EdgeInsets.symmetric(vertical: 12),
+                        children: [
+                          row('refresh', '刷新首页'),
+                          row('manage', '媒体管理'),
+                          InkWell(
+                            onTap: backups.isEmpty
+                                ? null
+                                : () => setLocal(
+                                    () => linesOpen = !linesOpen),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 22, vertical: 13),
+                              child: Row(children: [
+                                const SizedBox(width: 28),
+                                Expanded(
+                                  child: Text('切换线路',
+                                      style: TextStyle(
+                                          fontSize: 17,
+                                          color: backups.isEmpty
+                                              ? sub
+                                              : fg)),
+                                ),
+                                if (backups.isEmpty)
+                                  Text('无备用线路',
+                                      style: TextStyle(
+                                          fontSize: 13, color: sub))
+                                else
+                                  Icon(
+                                      linesOpen
+                                          ? Icons.expand_more
+                                          : Icons.chevron_right,
+                                      size: 20,
+                                      color: sub),
+                              ]),
+                            ),
+                          ),
+                          if (linesOpen)
+                            for (var i = 0; i < lines.length; i++)
+                              row('line:${lines[i]}',
+                                  i == 0
+                                      ? '主线路 · ${hostOf(lines[i])}'
+                                      : '备用线路$i · ${hostOf(lines[i])}',
+                                  check: lines[i] == currentBase),
+                          divider,
+                          section('媒体库'),
+                          for (final s in _servers)
+                            row('server:${s.server}', s.name,
+                                check: s.server == cur?.server),
+                          row('add', '添加服务器'),
+                          divider,
+                          section('资源库'),
+                          row('local', '本地文件'),
+                          row('photos', '相册视频'),
+                          row('link', '网络链接'),
+                          // 与资源库列表一致：未登录网盘不罗列，
+                          // 想展示去资源库右上角添加登录。
+                          for (final kind in CloudKind.values)
+                            if (_shownCloudKeys
+                                .contains(libraryCloudKey(kind)))
+                              row('cloud:${kind.id}', kind.label),
+                          if (_shownCloudKeys.contains('guangya'))
+                            row('guangya', '光鸭云盘'),
+                          for (final inst in _instances)
+                            row('inst:${inst.id}', inst.name,
+                                trailing: inst.typeLabel),
+                          for (final site in _alistSites)
+                            row('alist:${site.key}', site.name,
+                                trailing: 'AList'),
+                          row('private', '本地私密'),
+                          row('iptv', 'IPTV'),
+                          row('bilibili', '哔哩哔哩'),
+                          row('douyin', '抖音'),
+                          row('hongguo', '红果短剧'),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-          const SizedBox(height: 8),
-        ]),
-      ),
+        );
+      },
     );
-    if (picked == null || !mounted) return;
-    if (picked == '__back__') {
+    if (action == null || !mounted) return;
+    // 等菜单关闭动画走完再跳转，避免点了像没反应。
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    if (!mounted) return;
+    if (action == 'refresh') {
+      await _loadHome();
+      return;
+    }
+    if (action == 'manage') {
+      // 媒体管理 = 回资源库列表（卡片 ⋯ 管理、右上添加）
       await _backToList();
       return;
     }
-    if (picked == '__add__') {
+    if (action == 'add') {
       await _addServer();
       return;
     }
-    if (picked.startsWith('delete:')) {
-      final server = picked.substring(7);
-      final target = _servers.where((e) => e.server == server).firstOrNull;
-      if (target == null) return;
-      final ok = await confirmDelete(context,
-          title: '删除服务器',
-          content: '删除「${target.name}」？只删本机记录，服务器上的媒体不受影响。');
-      if (!ok || !mounted) return;
-      final servers = _servers.where((e) => e.server != server).toList();
-      await Store.saveEmbyServers(servers);
+    if (action.startsWith('line:')) {
+      final line = action.substring(5);
+      _spider?.useBase(line);
+      _toast('已切换线路');
+      await _loadHome();
+      return;
+    }
+    if (action.startsWith('server:')) {
+      final target =
+          _servers.where((e) => e.server == action.substring(7)).firstOrNull;
+      if (target == null || target.server == _current?.server) return;
+      // 点服务器直接进入其首页并恢复其位置（加密服先验 PIN）
+      if (!await _ensureUnlocked(target)) return;
+      if (mounted) await _prepareEnter(target.server);
+      if (!mounted) return;
       setState(() {
-        _servers = servers;
-        if (_current?.server == server) {
-          _current = servers.firstOrNull;
-          _libraries = [];
-          _resume = [];
-          _latest = [];
-          _sections = {};
-          _totals = {};
-          _counts = null;
-        }
+        _current = target;
+        _entered = true;
       });
-      if (_current != null && _entered) {
-        await Store.saveEmbyCurrent(_current!.server);
-        await _loadHome();
-      } else {
-        setState(() {
-          _loading = false;
-          if (_current == null) _entered = false;
-        });
+      await Store.saveEmbyCurrent(target.server);
+      await _loadHome();
+      return;
+    }
+    if (action.startsWith('cloud:')) {
+      final kind = cloudKindFromId(action.substring(6));
+      if (kind == null) return;
+      CloudDrives.markOpened(kind);
+      await Navigator.push(
+          context, MaterialPageRoute(builder: (_) => CloudDrivePage(kind: kind)));
+      await _refreshShownClouds();
+      return;
+    }
+    if (action == 'guangya') {
+      await Navigator.push(
+          context, MaterialPageRoute(builder: (_) => const GuangyaPage()));
+      await _refreshShownClouds();
+      return;
+    }
+    if (action.startsWith('inst:')) {
+      final inst =
+          _instances.where((e) => e.id == action.substring(5)).firstOrNull;
+      if (inst != null) await _openInstance(inst);
+      return;
+    }
+    if (action.startsWith('alist:')) {
+      final site =
+          _alistSites.where((e) => e.key == action.substring(6)).firstOrNull;
+      if (site != null) {
+        await Navigator.push(
+            context, MaterialPageRoute(builder: (_) => SitePage(site: site)));
       }
       return;
     }
-    // 点某个服务器直接进入其首页，不再多点一次（加密服先验 PIN）。
-    final target = _servers.where((e) => e.server == picked).firstOrNull;
-    if (target != null && target.server != _current?.server) {
-      if (!await _ensureUnlocked(target)) return;
+    switch (action) {
+      case 'local':
+        openLibraryLocalSheet(context);
+      case 'photos':
+        playFromPhotos(context);
+      case 'link':
+        playFromLink(context);
+      case 'private':
+        openLocalPrivate(context);
+      case 'iptv':
+        openLibraryIptv(context);
+      case 'bilibili':
+        await Navigator.push(
+            context,
+            MaterialPageRoute(
+                builder: (_) => const SitePage(
+                    site: Site(
+                        key: 'bilibili',
+                        name: '哔哩哔哩',
+                        type: 14,
+                        api: 'bilibili://'))));
+      case 'douyin':
+        await Navigator.push(
+            context,
+            MaterialPageRoute(
+                builder: (_) => const SitePage(
+                    site: Site(
+                        key: 'douyin',
+                        name: '抖音',
+                        type: 15,
+                        api: 'douyin://'))));
+      case 'hongguo':
+        await Navigator.push(
+            context,
+            MaterialPageRoute(
+                builder: (_) => const SitePage(
+                    site: Site(
+                        key: 'hongguo',
+                        name: '红果短剧',
+                        type: 16,
+                        api: 'hongguo://'))));
     }
-    setState(() {
-      _current = target;
-      _entered = true;
-    });
-    await Store.saveEmbyCurrent(picked);
-    await _loadHome();
   }
 
   Future<void> _search() async {
@@ -1189,7 +1433,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         width: width,
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           AspectRatio(
-            aspectRatio: 2 / 3,
+            aspectRatio: 0.70,
             child: Stack(children: [
               Positioned.fill(
                 child: ClipRRect(
@@ -1252,7 +1496,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _rail(List<EmbyItem> items) {
+  Widget _rail(List<EmbyItem> items, String storageId) {
     // 左右留白收窄到 12，按屏宽反算卡宽：手机正好完整露出三列，
     // 左右对称，第三张右边不被裁切；宽屏露出更多列，同样整列对齐。
     return LayoutBuilder(builder: (context, constraints) {
@@ -1264,6 +1508,9 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       return SizedBox(
         height: cardW * 1.5 + 46,
         child: ListView.separated(
+          // 横滑位置按服+分区记，返回/重进不回最左
+          key: PageStorageKey(
+              'emby-rail-${_current?.server ?? ''}-$storageId'),
           scrollDirection: Axis.horizontal,
           padding: const EdgeInsets.symmetric(horizontal: side),
           itemCount: items.length,
@@ -1274,23 +1521,61 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     });
   }
 
+  /// 轮播图 URL 抬档：只改 maxWidth/quality 数值，
+  /// 同服务器同图；无尺寸参数原样返回。
+  String _carouselHdUrl(String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || !uri.queryParameters.containsKey('maxWidth')) {
+      return url;
+    }
+    final q = Map<String, String>.from(uri.queryParameters);
+    final cur = int.tryParse(q['maxWidth'] ?? '') ?? 0;
+    final target = cur >= 1000 ? 1920 : 900;
+    if (cur > 0 && cur < target) q['maxWidth'] = '$target';
+    final qual = int.tryParse(q['quality'] ?? '') ?? 0;
+    if (qual > 0 && qual < 90) q['quality'] = '90';
+    return uri.replace(queryParameters: q).toString();
+  }
+
   Widget _carouselView() {
     final items = _carouselItems;
     if (items.isEmpty) return const SizedBox(height: 90);
-    return Column(children: [
+    // 指示点收进轮播图内底部叠加（2026-12-22），下方不再占一行。
+    return Stack(children: [
       SizedBox(
         height: 430,
         child: PageView.builder(
           controller: _carousel,
           itemCount: items.length,
-          onPageChanged: (i) => setState(() => _carouselPage = i),
-          itemBuilder: (_, i) {
-            final item = items[i];
+          onPageChanged: (page) {
+            setState(() => _carouselPage = page);
+            _savePosition();
+          },
+          itemBuilder: (_, idx) {
+            final item = items[idx];
             return GestureDetector(
               onTap: () => _openItem(item),
               child: Stack(fit: StackFit.expand, children: [
-                _img(item.backdrop.isNotEmpty ? item.backdrop : item.poster,
-                    cacheWidth: 1280),
+                // 大图下缘渐隐溶入下方模糊色彩层，无硬轮廓：
+                // 上 55% 清晰，往下 alpha 渐到 0（参考图）。
+                ShaderMask(
+                  blendMode: BlendMode.dstIn,
+                  shaderCallback: (rect) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.white, Colors.white, Colors.transparent],
+                    stops: [0, 0.55, 1],
+                  ).createShader(rect),
+                  // 轮播大图要高清：backdrop 源 URL 只下发
+                  // 1280/q80，全屏高裁切不够，轮播处抬到
+                  // 1920/q90（poster 兜底 400 抬 900），
+                  // 其他小卡仍用原尺寸不浪费流量。
+                  child: _img(
+                      _carouselHdUrl(item.backdrop.isNotEmpty
+                          ? item.backdrop
+                          : item.poster),
+                      cacheWidth: 1920),
+                ),
                 DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: LinearGradient(
@@ -1299,21 +1584,15 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                       colors: [
                         Colors.black.withValues(alpha: 0.18),
                         Colors.transparent,
-                        Theme.of(context)
-                            .scaffoldBackgroundColor
-                            .withValues(alpha: 0.12),
-                        Theme.of(context)
-                            .scaffoldBackgroundColor
-                            .withValues(alpha: 0.28),
                       ],
-                      stops: const [0, 0.35, 0.78, 1],
+                      stops: const [0, 0.35],
                     ),
                   ),
                 ),
                 Positioned(
                   left: 24,
                   right: 24,
-                  bottom: 34,
+                  bottom: 46,
                   child: Column(children: [
                     Text(item.name,
                         textAlign: TextAlign.center,
@@ -1325,7 +1604,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                       Padding(
                         padding: const EdgeInsets.only(top: 4),
                         child: Text('${item.year}',
-                            style: const TextStyle(fontSize: 15, color: Colors.white)),
+                            style: TextStyle(
+                                fontSize: 15,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurfaceVariant)),
                       ),
                     if (item.overview.isNotEmpty)
                       Padding(
@@ -1346,25 +1629,33 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
           },
         ),
       ),
-      Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          for (var i = 0; i < items.length; i++)
-            Container(
-              width: i == _carouselPage ? 18 : 7,
-              height: 7,
-              margin: const EdgeInsets.symmetric(horizontal: 3),
-              decoration: BoxDecoration(
-                color: i == _carouselPage
-                    ? Theme.of(context).colorScheme.primary
-                    : Theme.of(context)
-                        .colorScheme
-                        .onSurfaceVariant
-                        .withValues(alpha: 0.4),
-                borderRadius: BorderRadius.circular(4),
-              ),
-            ),
-        ],
+      Positioned(
+        left: 0,
+        right: 0,
+        bottom: 14,
+        child: IgnorePointer(
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              for (var i = 0; i < items.length; i++)
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 250),
+                  width: i == _carouselPage ? 18 : 7,
+                  height: 7,
+                  margin: const EdgeInsets.symmetric(horizontal: 3),
+                  decoration: BoxDecoration(
+                    color: i == _carouselPage
+                        ? Theme.of(context).colorScheme.primary
+                        : Theme.of(context)
+                            .colorScheme
+                            .onSurfaceVariant
+                            .withValues(alpha: 0.55),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     ]);
   }
@@ -1467,6 +1758,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     return SizedBox(
       height: 168,
       child: ListView.separated(
+        key: PageStorageKey('emby-libs-${_current?.server ?? ''}'),
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 12),
         itemCount: _libraries.length,
@@ -1529,6 +1821,8 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
 
   Future<void> _enterServer(EmbyServer s) async {
     if (!await _ensureUnlocked(s)) return;
+    if (!mounted) return;
+    await _prepareEnter(s.server);
     if (!mounted) return;
     setState(() {
       _current = s;
@@ -1595,7 +1889,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         onTap: () => _enterServer(s),
         // 长按留给拖动排序，服务器菜单改卡右下「⋯」。
         child: Container(
-          padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+          padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
             gradient: LinearGradient(
@@ -1645,9 +1939,18 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                       // 探测中灰；不在资源库页时停动画
                       Padding(
                         padding: const EdgeInsets.only(bottom: 9),
-                        child: _BreathingDot(
-                            online: online,
-                            animate: widget.active && !_entered),
+                        child: BreathingDot(
+                            color: online == null
+                                ? Colors.grey
+                                : online!
+                                    ? BreathingDot.okColor
+                                    : BreathingDot.badColor,
+                            animate: widget.active && !_entered,
+                            semanticsLabel: online == null
+                                ? '正在检测连接'
+                                : online!
+                                    ? '连接成功'
+                                    : '连接失败'),
                       ),
                       if (s.locked) ...[
                         const SizedBox(width: 4),
@@ -1670,7 +1973,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         child: Text(s.remark,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: sub, fontSize: 12.5)),
+                            style: TextStyle(color: sub, fontSize: 12)),
                       ),
               ),
               const Spacer(),
@@ -1678,23 +1981,23 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                 Icon(Icons.movie_outlined, size: 16, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.movieCount),
-                    style: TextStyle(color: sub, fontSize: 14)),
+                    style: TextStyle(color: sub, fontSize: 13.5)),
                 const SizedBox(width: 14),
                 Icon(Icons.live_tv_outlined, size: 16, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.seriesCount),
-                    style: TextStyle(color: sub, fontSize: 14)),
+                    style: TextStyle(color: sub, fontSize: 13.5)),
               ]),
-              const SizedBox(height: 4),
-              Row(children: [
+              const SizedBox(height: 2),
+              Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
                 Expanded(
                   child: Text(backups > 0 ? '主线路 · 备用$backups' : '主线路',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: sub, fontSize: 13)),
+                      style: TextStyle(color: sub, fontSize: 12.5)),
                 ),
                 Text(_relativeTime(_lastPlayedMs(s)),
-                    style: TextStyle(color: sub, fontSize: 13)),
+                    style: TextStyle(color: sub, fontSize: 12.5)),
                 const SizedBox(width: 2),
                 InkWell(
                   onTap: () => _serverMenu(s),
@@ -1754,10 +2057,15 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         return ListView(
           padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
           children: [
-            LibraryReorderGrid(columns: cols, items: [
+            // 不在资源库列表时停全部卡片呼吸灯动画省电。
+            TickerMode(
+              enabled: widget.active && !_entered,
+              child: LibraryReorderGrid(columns: cols, items: [
               ...libraryTopItems(context,
                   onMediaLibrary: _mediaLibrarySheet),
-              ...libraryCloudItems(context),
+              ...libraryCloudItems(context,
+                  onlyKeys: _shownCloudKeys,
+                  onReturned: _refreshShownClouds),
               for (final inst in _instances)
                 LibraryGridItem('inst:${inst.id}', _instanceCard(inst),
                     onMenu: () => _instanceMenu(inst)),
@@ -1770,7 +2078,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                     GestureDetector(
                       onTap: _addServer,
                       child: Container(
-                        padding: const EdgeInsets.fromLTRB(16, 14, 14, 12),
+                        padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(26),
                           gradient: LinearGradient(
@@ -1819,12 +2127,12 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                             const Spacer(),
                             Text('Emby / Jellyfin',
                                 style: TextStyle(
-                                    fontSize: 14,
+                                    fontSize: 13.5,
                                     color: cs.onSurfaceVariant)),
-                            const SizedBox(height: 4),
+                            const SizedBox(height: 2),
                             Text('媒体库',
                                 style: TextStyle(
-                                    fontSize: 13,
+                                    fontSize: 12.5,
                                     color: cs.onSurfaceVariant)),
                           ],
                         ),
@@ -1832,7 +2140,8 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                     )),
               ...librarySiteItems(context, _alistSites),
               ...libraryExtraItems(context),
-            ]),
+              ]),
+            ),
             Padding(
               padding: const EdgeInsets.only(top: 14),
               child: Text('长按任意卡片拖动到目标位置排序；网盘凭据只存本机，密码不保存。',
@@ -2245,7 +2554,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       // 返回先回服务器列表。
       canPop: widget.initialServer.isNotEmpty,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _backToList();
+        if (didPop) {
+          _savePosition(immediate: true);
+        } else {
+          _backToList();
+        }
       },
       child: Scaffold(
       body: Stack(children: [
@@ -2259,30 +2572,51 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                   key: ValueKey(_carouselPage),
                   fit: StackFit.expand,
                   children: [
-                    _img(
-                        _carouselItems[_carouselPage.clamp(0, _carouselItems.length - 1)]
-                                    .backdrop
-                                    .isNotEmpty
-                                ? _carouselItems[_carouselPage.clamp(0, _carouselItems.length - 1)].backdrop
-                                : _carouselItems[_carouselPage.clamp(0, _carouselItems.length - 1)].poster,
-                        cacheWidth: 720),
-                    BackdropFilter(
-                      filter: ImageFilter.blur(sigmaX: 55, sigmaY: 55),
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            // 旧值底部 0.94 几乎全遮，虚化等于没做；
-                            // 压低不透明度让封面色蔓延到页面底部，
-                            // 仅渐强保证下方文字可读。
-                            colors: [
-                              Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.15),
-                              Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.38),
-                              Theme.of(context).scaffoldBackgroundColor.withValues(alpha: 0.58),
-                            ],
-                            stops: const [0, 0.5, 1],
-                          ),
+                    // 极模糊色彩层：小尺寸缓存图放大铺满再大 sigma
+                    // 模糊，只剩色彩晕染、无轮廓；ImageFiltered
+                    // 只算这一层（RepaintBoundary 隔离），滚动时
+                    // 不随列表重算。罩色往下渐强到接近页面底色，
+                    // 分区文字可读、色彩延伸到底无分界。
+                    RepaintBoundary(
+                      child: ImageFiltered(
+                        imageFilter:
+                            ImageFilter.blur(sigmaX: 60, sigmaY: 60),
+                        child: CoverImage(
+                          url: _carouselItems[_carouselPage.clamp(
+                                      0, _carouselItems.length - 1)]
+                                  .backdrop
+                                  .isNotEmpty
+                              ? _carouselItems[_carouselPage.clamp(
+                                      0, _carouselItems.length - 1)]
+                                  .backdrop
+                              : _carouselItems[_carouselPage.clamp(
+                                      0, _carouselItems.length - 1)]
+                                  .poster,
+                          cacheWidth: 160,
+                          hdUpgrade: false,
+                          placeholder: Container(
+                              color: Theme.of(context)
+                                  .scaffoldBackgroundColor),
+                        ),
+                      ),
+                    ),
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Theme.of(context)
+                                .scaffoldBackgroundColor
+                                .withValues(alpha: 0.05),
+                            Theme.of(context)
+                                .scaffoldBackgroundColor
+                                .withValues(alpha: 0.55),
+                            Theme.of(context)
+                                .scaffoldBackgroundColor
+                                .withValues(alpha: 0.85),
+                          ],
+                          stops: const [0, 0.45, 1],
                         ),
                       ),
                     ),
@@ -2331,13 +2665,22 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         else
           RefreshIndicator(
             onRefresh: _loadHome,
-            child: ListView(
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (n) {
+                // 恢复途中用户手动拖动：以用户为准，取消待恢复
+                if (n is ScrollStartNotification && n.dragDetails != null) {
+                  _pendingOffset = null;
+                }
+                return false;
+              },
+              child: ListView(
+              controller: _homeScroll,
               padding: const EdgeInsets.only(bottom: 120),
               children: [
                 _carouselView(),
                 if (_resume.isNotEmpty) ...[
                   _sectionHead('继续观看'),
-                  _rail(_resume),
+                  _rail(_resume, 'resume'),
                 ],
                 if (_libraries.isNotEmpty) ...[
                   _sectionHead('我的媒体',
@@ -2361,7 +2704,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                                     library: lib),
                               ),
                             )),
-                    _rail(_sections[lib.id]!),
+                    _rail(_sections[lib.id]!, lib.id),
                   ],
                 _statsCards(),
                 if (_libraries.isEmpty && _latest.isEmpty)
@@ -2371,6 +2714,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         textAlign: TextAlign.center),
                   ),
               ],
+              ),
             ),
           ),
         // 左边缘返回手势：服首页不是新路由，系统边缘左滑
@@ -2383,7 +2727,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
             left: 0,
             top: 0,
             bottom: 0,
-            width: 24,
+            width: 28,
             child: GestureDetector(
               behavior: HitTestBehavior.translucent,
               onHorizontalDragStart: (_) => _edgeDragDx = 0,
@@ -2398,39 +2742,37 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
               onHorizontalDragCancel: () => _edgeDragDx = 0,
             ),
           ),
-        // 顶栏：返回圆钮 + 服名胶囊左上（左距 16、高 44），
-        // 右侧搜索+收藏心圆形按钮同高对齐。紧贴状态栏下方
-        // 4dp，不与时间/电池重叠，也不再空出一大截。无整条
-        // 底栏，海报从其下透出。返回按钮常驻可见，不再只藏
-        // 在服名菜单里。
+        // 顶栏：服名胶囊左上（左距 16、上下收窄高 36，
+        // 点开参考式菜单罗列资源库全部），右侧搜索+收藏心
+        // 圆形按钮。无返回键：左边缘右滑返回资源库（上方
+        // 边缘条），直达路由靠系统边缘手势。紧贴状态栏
+        // 下方 4dp，无整条底栏，海报从其下透出。
         Positioned(
           top: MediaQuery.paddingOf(context).top + 2,
           left: 16,
           right: 16,
           child: Row(children: [
-            _topCircle(Icons.arrow_back, '返回', _handleBack),
-            const SizedBox(width: 10),
             GestureDetector(
-              onTap: _switchServer,
+              onTap: _capsuleMenu,
               child: ClipRRect(
-                borderRadius: BorderRadius.circular(22),
+                borderRadius: BorderRadius.circular(18),
                 child: BackdropFilter(
                   filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
                   child: Container(
-                    height: 44,
+                    height: 36,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     decoration: BoxDecoration(
                       color: cs.surface.withValues(alpha: 0.55),
-                      borderRadius: BorderRadius.circular(22),
+                      borderRadius: BorderRadius.circular(18),
                       border: Border.all(
                           color: cs.outlineVariant.withValues(alpha: 0.45)),
                     ),
                     child: Row(mainAxisSize: MainAxisSize.min, children: [
                       if (_current != null)
-                        EmbyServerIcon(server: _current!, size: 30)
+                        EmbyServerIcon(server: _current!, size: 26)
                       else
                         const Icon(Icons.play_circle_fill,
-                            color: Color(0xFF1FA855), size: 30),
+                            color: Color(0xFF1FA855), size: 26),
                       const SizedBox(width: 6),
                       ConstrainedBox(
                         constraints: const BoxConstraints(maxWidth: 96),
@@ -2440,7 +2782,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                             style: const TextStyle(
                                 fontSize: 14, fontWeight: FontWeight.w700)),
                       ),
-                      const Icon(Icons.keyboard_arrow_down, size: 19),
+                      const Icon(Icons.keyboard_arrow_down, size: 17),
                     ]),
                   ),
                 ),
@@ -2518,13 +2860,16 @@ class _EmbyLibraryPageState extends State<_EmbyLibraryPage> {
       body: _error != null && _items.isEmpty
           ? Center(child: Text(_error!))
           : GridView.builder(
+              // 详情返回/重进同一媒体库恢复滚动位置
+              key: PageStorageKey(
+                  'emby-lib-${widget.server.server}-${widget.library.id}'),
               padding: centeredPadding(context, maxWidth: 1100)
                   .add(const EdgeInsets.only(bottom: 110)),
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: posterColumns(context),
                 mainAxisSpacing: 10,
                 crossAxisSpacing: 12,
-                childAspectRatio: 0.54,
+                childAspectRatio: 0.57,
               ),
               itemCount: _items.length + 1,
               itemBuilder: (_, i) {
@@ -2632,6 +2977,8 @@ class _EmbyFavoritesPageState extends State<_EmbyFavoritesPage> {
               : _items!.isEmpty
                   ? const Center(child: Text('服务器上还没有收藏'))
                   : GridView.builder(
+                      key: PageStorageKey(
+                          'emby-fav-${widget.server.server}'),
                       padding: centeredPadding(context, maxWidth: 1100)
                           .add(const EdgeInsets.only(bottom: 110)),
                       gridDelegate:
@@ -2639,7 +2986,7 @@ class _EmbyFavoritesPageState extends State<_EmbyFavoritesPage> {
                         crossAxisCount: posterColumns(context),
                         mainAxisSpacing: 10,
                         crossAxisSpacing: 12,
-                        childAspectRatio: 0.54,
+                        childAspectRatio: 0.57,
                       ),
                       itemCount: _items!.length,
                       itemBuilder: (_, i) {
@@ -2740,6 +3087,8 @@ class _EmbySearchPageState extends State<_EmbySearchPage> {
               : _items!.isEmpty
                   ? const Center(child: Text('没有找到'))
                   : ListView.builder(
+                      key: PageStorageKey(
+                          'emby-search-${widget.server.server}-${widget.keyword}'),
                       padding: const EdgeInsets.only(bottom: 110),
                       itemCount: _items!.length,
                       itemBuilder: (_, i) {
@@ -3442,14 +3791,26 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     return Scaffold(
       backgroundColor: const Color(0xFF262A3D),
       body: Stack(children: [
-        // 全页背景：封面模糊铺满 + 深色渐变（参考图效果）
+        // 全页背景：极模糊色彩（小图放大+大 sigma，只剩晕染
+        // 无人物轮廓）+ 往下渐隐到页面深底色，简介/选集区
+        // 干净、白色文字可读（参考图：上清下糊渐隐）。
         Positioned.fill(child: Stack(fit: StackFit.expand, children: [
-          CoverImage(url: _item.backdrop.isNotEmpty ? _item.backdrop : _item.poster,
-              cacheWidth: 780, placeholder: Container(color: const Color(0xFF262A3D))),
+          RepaintBoundary(
+            child: ImageFiltered(
+              imageFilter: ImageFilter.blur(sigmaX: 60, sigmaY: 60),
+              child: CoverImage(
+                  url: _item.backdrop.isNotEmpty
+                      ? _item.backdrop
+                      : _item.poster,
+                  cacheWidth: 160,
+                  hdUpgrade: false,
+                  placeholder: Container(color: const Color(0xFF262A3D))),
+            ),
+          ),
           DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(
             begin: Alignment.topCenter, end: Alignment.bottomCenter,
-            colors: [Colors.black.withValues(alpha: .25), const Color(0xFF262A3D).withValues(alpha: .82), const Color(0xFF262A3D)],
-            stops: const [0, .45, .75]))),
+            colors: [const Color(0xFF262A3D).withValues(alpha: .35), const Color(0xFF262A3D).withValues(alpha: .88), const Color(0xFF262A3D)],
+            stops: const [0, .5, .8]))),
         ])),
         ListView(
         controller: _pageScroll,
@@ -3461,12 +3822,23 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             AspectRatio(
               aspectRatio: 0.82,
               child: Stack(fit: StackFit.expand, children: [
-                CoverImage(
-                  url: _item.backdrop.isNotEmpty
-                      ? _item.backdrop
-                      : _item.poster,
-                  cacheWidth: 1280,
-                  placeholder: Container(color: const Color(0xFF2A2A2E)),
+                // 头图上部清晰、下缘渐隐溶入模糊底，无横向
+                // 硬分界（旧版渐到浅色 scaffold 与深底打架）。
+                ShaderMask(
+                  blendMode: BlendMode.dstIn,
+                  shaderCallback: (rect) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [Colors.white, Colors.white, Colors.transparent],
+                    stops: [0, 0.6, 1],
+                  ).createShader(rect),
+                  child: CoverImage(
+                    url: _item.backdrop.isNotEmpty
+                        ? _item.backdrop
+                        : _item.poster,
+                    cacheWidth: 1280,
+                    placeholder: Container(color: const Color(0xFF2A2A2E)),
+                  ),
                 ),
                 DecoratedBox(
                   decoration: BoxDecoration(
@@ -3476,12 +3848,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                       colors: [
                         Colors.black.withValues(alpha: 0.35),
                         Colors.transparent,
-                        Theme.of(context)
-                            .scaffoldBackgroundColor
-                            .withValues(alpha: 0.55),
-                        Theme.of(context).scaffoldBackgroundColor,
                       ],
-                      stops: const [0, 0.4, 0.8, 1],
+                      stops: const [0, 0.4],
                     ),
                   ),
                 ),
@@ -3813,7 +4181,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             AspectRatio(
-                              aspectRatio: 2 / 3,
+                              aspectRatio: 0.70,
                               child: Stack(children: [
                                 Positioned.fill(
                                   child: ClipRRect(

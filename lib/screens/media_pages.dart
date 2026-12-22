@@ -25,6 +25,7 @@ import '../services/favorites.dart';
 import '../services/plugin_registry.dart';
 import '../services/file_pick.dart';
 import '../services/local_files.dart';
+import '../services/link_extract.dart';
 import '../services/media_sources.dart';
 import '../services/music_player_service.dart';
 import '../services/tvbox.dart';
@@ -135,7 +136,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
           OptionTile(
             icon: Icons.link,
             title: '添加${kind.label}源链接',
-            subtitle: 'iDuanju 订阅 / 单插件等链接',
+            subtitle: 'iDuanju 订阅 / 单插件等链接，可一次粘贴多个',
             onTap: () => Navigator.pop(ctx, 'link'),
           ),
           OptionTile(
@@ -166,8 +167,10 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
             ),
             TextField(
               controller: urlCtl,
+              minLines: 1,
+              maxLines: 5,
               decoration: InputDecoration(
-                labelText: '源链接',
+                labelText: '源链接（可多个，换行/空格/逗号分隔）',
                 suffixIcon: TextButton(
                   onPressed: () async {
                     final data =
@@ -181,7 +184,7 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
                   child: const Text('粘贴'),
                 ),
               ),
-              keyboardType: TextInputType.url,
+              keyboardType: TextInputType.multiline,
             ),
           ],
         ),
@@ -199,9 +202,41 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
       return false;
     }
     origin = urlCtl.text.trim();
-    final r = await _saveEntry(context, kind, origin,
-        manualName: nameCtl.text.trim());
-    return r.$1 == 'added' || r.$1 == 'updated';
+    final extracted = LinkExtract.extract(origin);
+    if (extracted.links.length <= 1) {
+      final link = extracted.links.isEmpty ? null : extracted.links.single;
+      final r = await _saveEntry(context, kind, link?.url ?? origin,
+          manualName: nameCtl.text.trim().isNotEmpty
+              ? nameCtl.text.trim()
+              : (link?.name ?? ''));
+      return r.$1 == 'added' || r.$1 == 'updated';
+    }
+    // 批量链接：分组只选一次，逐个导入，重复可全部覆盖/全部跳过，
+    // 最后汇总成功/跳过/失败及原因，不静默丢弃。
+    final presetGroup = await pickGroup(context);
+    if (presetGroup == null || !context.mounted) return false;
+    final batch = _BatchOverwrite();
+    final outcomes = <(String, String, String)>[];
+    for (final link in extracted.links) {
+      if (!context.mounted) break;
+      final (status, detail) = await _saveEntry(context, kind, link.url,
+          manualName: link.name,
+          presetGroup: presetGroup,
+          batch: batch,
+          quiet: true);
+      outcomes.add((
+        link.name.isNotEmpty ? link.name : link.url,
+        status,
+        detail,
+      ));
+    }
+    for (var i = 0; i < extracted.duplicateCount; i++) {
+      outcomes.add(('重复链接', 'skipped', '粘贴内容里重复，未重复导入'));
+    }
+    if (context.mounted) {
+      await _showMediaImportSummary(context, outcomes);
+    }
+    return outcomes.any((o) => o.$2 == 'added' || o.$2 == 'updated');
   }
 
   // 文件导入（可多选批量）：复制到 App 文档目录 media_sources/<kind>/，
@@ -982,6 +1017,12 @@ class _MediaHomePageState extends State<MediaHomePage> {
             preferred = p;
             break;
           }
+        }
+        // 从点播订阅点进的媒体插件不在媒体条目里：直接选中
+        // 它并置入切换列表，不落到别的源/空页。
+        if (preferred == null && widget.initialPlugin != null) {
+          preferred = widget.initialPlugin;
+          _plugins = [preferred!, ..._plugins];
         }
         _plugin =
             preferred ?? (_plugins.isEmpty ? null : _plugins.first);

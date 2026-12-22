@@ -296,7 +296,7 @@ class _MyPageState extends State<MyPage> {
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 child: const Icon(Icons.movie_outlined),
               )
-            : CoverImage(url: url, width: w, height: h, cacheWidth: 360, placeholder: const Icon(Icons.movie_outlined)),
+            : CoverImage(url: url, width: w, height: h, cacheWidth: 540, placeholder: const Icon(Icons.movie_outlined)),
       );
 
   // ---- 日历 ----

@@ -16,6 +16,8 @@ import '../services/site_cache.dart';
 import '../services/store.dart';
 import 'detail_page.dart';
 import 'html_page.dart';
+import 'media_pages.dart';
+import '../services/media_sources.dart';
 import 'platform_login_page.dart';
 import 'source_config_page.dart';
 import '../services/source_config.dart';
@@ -42,8 +44,8 @@ class _SitePageState extends State<SitePage> {
   bool _loadingMore = false;
   String? _error;
 
-  /// 加载满 7 秒还没出来：骨架上方提示继续等待（总上限
-  /// 20 秒，超时出重试），不让用户干瞪骨架猜死没死。
+  /// 加载满 5 秒还没出来：骨架上方提示继续等待（总上限
+  /// 15 秒，超时出重试），不让用户干瞪骨架猜死没死。
   bool _slowHint = false;
 
   void _onSlow() {
@@ -488,7 +490,7 @@ class _SitePageState extends State<SitePage> {
       SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: columns,
         // 封面约 2:3 + 标题三行 + 备注一行预留，行高据此定。
-        childAspectRatio: 0.47,
+        childAspectRatio: 0.50,
         crossAxisSpacing: 8,
         mainAxisSpacing: 12,
       );
@@ -532,6 +534,29 @@ class _SitePageState extends State<SitePage> {
     if (widget.site.type == 13) {
       return HtmlPage(title: widget.site.name, url: widget.site.api);
     }
+    // iDuanju 媒体插件（音乐/漫画/小说/听书）混在点播订阅里
+    // 点开：转对应媒体页用同一插件，不按视频 home 误报失败。
+    if (widget.site.type == 7) {
+      final kind = switch ((widget.site.ext ?? '').trim().toLowerCase()) {
+        'music' => MediaKind.music,
+        'comic' => MediaKind.comic,
+        'novel' => MediaKind.novel,
+        'audiobook' => MediaKind.audiobook,
+        _ => null,
+      };
+      if (kind != null) {
+        return MediaHomePage(
+          kind: kind,
+          audiobook: kind == MediaKind.audiobook,
+          initialPlugin: MediaPlugin(
+            name: widget.site.name,
+            manifestUrl: widget.site.api,
+            type: kind.typeName,
+            version: widget.site.version,
+          ),
+        );
+      }
+    }
     // 网格参数 build 里算一次：列数、delegate、封面解码宽度
     // （按格子显示宽 × 像素比，封面不整张原图进内存）。
     final columns = isWide(context) ? posterColumns(context) : 3;
@@ -540,7 +565,7 @@ class _SitePageState extends State<SitePage> {
     final tileWidth =
         (media.size.width - 20 - 8 * (columns - 1)) / columns;
     final coverCacheWidth =
-        (tileWidth * media.devicePixelRatio).ceil().clamp(240, 540);
+        (tileWidth * media.devicePixelRatio * 1.25).ceil().clamp(360, 720);
     final remarkColor = Theme.of(context).colorScheme.onSurfaceVariant;
     return Scaffold(
       appBar: AppBar(
@@ -618,7 +643,7 @@ class _SitePageState extends State<SitePage> {
                                     strokeWidth: 2),
                               ),
                               SizedBox(width: 8),
-                              Text('源站响应较慢，继续等待加载…（最多 20 秒）'),
+                              Text('源站响应较慢，继续等待加载…（最多 15 秒）'),
                             ],
                           ),
                         ),
@@ -759,8 +784,8 @@ class _VodCard extends StatelessWidget {
                       width: double.infinity,
                       fit: BoxFit.cover,
                       cacheWidth: coverCacheWidth,
-                      // 网格小图不做高清升级双份下载，滚动优先。
-                      hdUpgrade: false,
+                      // 高清升级：缩略图标记源后台换大图（720 下限），
+                      // 原图先上屏不堵滚动，HD 落盘后直接命中。
                       placeholder: _placeholder,
                     ),
                   ),

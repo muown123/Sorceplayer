@@ -62,7 +62,7 @@ Widget _bookCover(String url, {double width = 54, double height = 72}) {
     width: width,
     height: height,
     fit: BoxFit.cover,
-    cacheWidth: 216,
+    cacheWidth: 360,
     placeholder: Container(
       width: width,
       height: height,
