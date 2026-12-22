@@ -21,6 +21,14 @@ class Subscription {
 
   /// 名字是用户手填/改的：自动备注名与覆盖更新都不再覆盖它。
   final bool userNamed;
+
+  /// 添加时间（毫秒），0=旧数据无记录，首次读到时按首次
+  /// 见到时间补记（Store.loadSubscriptions），不编造历史。
+  final int addedAtMs;
+
+  /// 内容更新时间（毫秒）：重新导入覆盖、或订阅刷新拉到
+  /// 新内容时记；0=从未更新，列表显示添加时间。
+  final int updatedAtMs;
   const Subscription({
     required this.name,
     required this.url,
@@ -30,6 +38,8 @@ class Subscription {
     this.group = '',
     this.remark = '',
     this.userNamed = false,
+    this.addedAtMs = 0,
+    this.updatedAtMs = 0,
   });
 
   Subscription copyWith(
@@ -40,7 +50,9 @@ class Subscription {
           String? version,
           String? group,
           String? remark,
-          bool? userNamed}) =>
+          bool? userNamed,
+          int? addedAtMs,
+          int? updatedAtMs}) =>
       Subscription(
         name: name ?? this.name,
         url: url ?? this.url,
@@ -50,6 +62,8 @@ class Subscription {
         group: group ?? this.group,
         remark: remark ?? this.remark,
         userNamed: userNamed ?? this.userNamed,
+        addedAtMs: addedAtMs ?? this.addedAtMs,
+        updatedAtMs: updatedAtMs ?? this.updatedAtMs,
       );
 
   Map<String, dynamic> toJson() => {
@@ -61,6 +75,8 @@ class Subscription {
         'group': group,
         'remark': remark,
         'userNamed': userNamed,
+        'addedAtMs': addedAtMs,
+        'updatedAtMs': updatedAtMs,
       };
   factory Subscription.fromJson(Map<String, dynamic> j) => Subscription(
         name: (j['name'] ?? '') as String,
@@ -71,6 +87,8 @@ class Subscription {
         group: '${j['group'] ?? ''}',
         remark: '${j['remark'] ?? ''}',
         userNamed: j['userNamed'] == true,
+        addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
       );
 }
 
@@ -98,6 +116,12 @@ class EmbyServer {
   final int seriesCount;
   final int countsAtMs;
 
+  /// 上次打开该服务器的时间（毫秒），0=没打开过。
+  final int lastOpenedAtMs;
+
+  /// 添加/登录该服务器的时间（毫秒），0=存量无记录不编造。
+  final int addedAtMs;
+
   const EmbyServer({
     required this.name,
     required this.server,
@@ -109,6 +133,8 @@ class EmbyServer {
     this.movieCount = -1,
     this.seriesCount = -1,
     this.countsAtMs = 0,
+    this.lastOpenedAtMs = 0,
+    this.addedAtMs = 0,
   });
 
   bool get locked => lockHash.isNotEmpty;
@@ -124,6 +150,8 @@ class EmbyServer {
     int? movieCount,
     int? seriesCount,
     int? countsAtMs,
+    int? lastOpenedAtMs,
+    int? addedAtMs,
   }) =>
       EmbyServer(
         name: name ?? this.name,
@@ -136,6 +164,8 @@ class EmbyServer {
         movieCount: movieCount ?? this.movieCount,
         seriesCount: seriesCount ?? this.seriesCount,
         countsAtMs: countsAtMs ?? this.countsAtMs,
+        lastOpenedAtMs: lastOpenedAtMs ?? this.lastOpenedAtMs,
+        addedAtMs: addedAtMs ?? this.addedAtMs,
       );
 
   Map<String, dynamic> toJson() => {
@@ -149,6 +179,8 @@ class EmbyServer {
         'movieCount': movieCount,
         'seriesCount': seriesCount,
         'countsAtMs': countsAtMs,
+        'lastOpenedAtMs': lastOpenedAtMs,
+        'addedAtMs': addedAtMs,
       };
 
   factory EmbyServer.fromJson(Map<String, dynamic> j) => EmbyServer(
@@ -162,6 +194,8 @@ class EmbyServer {
         movieCount: (j['movieCount'] as num?)?.toInt() ?? -1,
         seriesCount: (j['seriesCount'] as num?)?.toInt() ?? -1,
         countsAtMs: (j['countsAtMs'] as num?)?.toInt() ?? 0,
+        lastOpenedAtMs: (j['lastOpenedAtMs'] as num?)?.toInt() ?? 0,
+        addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
       );
 }
 
