@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -76,14 +77,11 @@ class _DeepLinkPageState extends State<DeepLinkPage> {
             '添加源 / 打开订阅 / 直接播放，像 Rex、映匣的专用链接一样。',
           ),
           const SizedBox(height: 16),
-          SegmentedButton<String>(
-            segments: const [
-              ButtonSegment(value: 'add', label: Text('添加源')),
-              ButtonSegment(value: 'open', label: Text('打开订阅')),
-              ButtonSegment(value: 'play', label: Text('直接播放')),
-            ],
-            selected: {_action},
-            onSelectionChanged: (s) => setState(() => _action = s.first),
+          LiquidSegmented<String>(
+            values: const ['add', 'open', 'play'],
+            labels: const ['添加源', '打开订阅', '直接播放'],
+            selected: _action,
+            onChanged: (v) => setState(() => _action = v),
           ),
           const SizedBox(height: 16),
           TextField(

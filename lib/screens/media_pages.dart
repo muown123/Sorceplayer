@@ -9,7 +9,9 @@ import 'package:file_picker/file_picker.dart'
 import 'package:gal/gal.dart';
 import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import '../widgets/expandable_title.dart';
+import '../widgets/clearable_search_field.dart';
 import '../widgets/responsive.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/option_sheet.dart';
@@ -23,10 +25,12 @@ import '../services/discover_layout.dart';
 import '../services/hd_image.dart';
 import '../services/favorites.dart';
 import '../services/plugin_registry.dart';
+import '../services/source_times.dart';
 import '../services/file_pick.dart';
 import '../services/local_files.dart';
 import '../services/link_extract.dart';
 import '../services/media_sources.dart';
+import '../services/plugin_guard.dart';
 import '../services/music_player_service.dart';
 import '../services/tvbox.dart';
 import '../services/offline.dart';
@@ -163,25 +167,32 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
             TextField(
               controller: nameCtl,
               decoration:
-                  const InputDecoration(labelText: '名称（可空，自动取源名）'),
+                  sourceFieldDecoration(ctx, label: '名称（可空，自动取源名）'),
             ),
+            const SizedBox(height: 16),
             TextField(
               controller: urlCtl,
               minLines: 1,
               maxLines: 5,
-              decoration: InputDecoration(
-                labelText: '源链接（可多个，换行/空格/逗号分隔）',
-                suffixIcon: TextButton(
-                  onPressed: () async {
-                    final data =
-                        await Clipboard.getData(Clipboard.kTextPlain);
-                    final text = data?.text?.trim() ?? '';
-                    if (text.isEmpty) return;
-                    urlCtl.text = text;
-                    urlCtl.selection =
-                        TextSelection.collapsed(offset: text.length);
-                  },
-                  child: const Text('粘贴'),
+              decoration: sourceFieldDecoration(
+                ctx,
+                label: '源链接',
+                hint: '可多个，换行/空格/逗号分隔',
+                suffixIcon: Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () async {
+                      final data =
+                          await Clipboard.getData(Clipboard.kTextPlain);
+                      final text = data?.text?.trim() ?? '';
+                      if (text.isEmpty) return;
+                      urlCtl.text = text;
+                      urlCtl.selection =
+                          TextSelection.collapsed(offset: text.length);
+                    },
+                    icon: const Icon(Icons.content_paste, size: 18),
+                    label: const Text('粘贴链接'),
+                  ),
                 ),
               ),
               keyboardType: TextInputType.multiline,
@@ -217,10 +228,25 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     if (presetGroup == null || !context.mounted) return false;
     final batch = _BatchOverwrite();
     final outcomes = <(String, String, String)>[];
-    for (final link in extracted.links) {
+    // 原文最多 4 路并发预取，保存仍逐个串行（防并发写同一
+    // 列表互相覆盖、重复弹窗叠加）；总耗时约原来的 1/4。
+    final prefetched = _prefetchTexts(
+        [for (final link in extracted.links) link.url]);
+    for (var i = 0; i < extracted.links.length; i++) {
+      final link = extracted.links[i];
       if (!context.mounted) break;
+      final (text, error) = await prefetched[i];
+      if (error != null) {
+        outcomes.add((
+          link.name.isNotEmpty ? link.name : link.url,
+          'failed',
+          '$error'.replaceFirst('Exception: ', ''),
+        ));
+        continue;
+      }
       final (status, detail) = await _saveEntry(context, kind, link.url,
           manualName: link.name,
+          textOverride: text,
           presetGroup: presetGroup,
           batch: batch,
           quiet: true);
@@ -285,6 +311,31 @@ Future<bool> addMediaSource(BuildContext context, MediaKind kind) async {
     await _showMediaImportSummary(context, outcomes);
   }
   return anyOk;
+}
+
+/// 批量预取源原文：最多 4 路并发，逐条返回 (原文, 错误)，
+/// 错误不抛、由汇总如实标注。
+List<Future<(String?, Object?)>> _prefetchTexts(List<String> urls) {
+  var running = 0;
+  final queue = <Completer<void>>[];
+  Future<(String?, Object?)> one(String url) async {
+    if (running >= 4) {
+      final waiter = Completer<void>();
+      queue.add(waiter);
+      await waiter.future;
+    }
+    running++;
+    try {
+      return (await MediaSources.fetchText(url), null);
+    } catch (e) {
+      return (null, e);
+    } finally {
+      running--;
+      if (queue.isNotEmpty) queue.removeAt(0).complete();
+    }
+  }
+
+  return [for (final url in urls) one(url)];
 }
 
 /// 导入单个媒体源文件，返回 (状态, 说明)。
@@ -488,7 +539,9 @@ Future<(String, String)> _saveEntry(
           name: old.userNamed && manualName.isEmpty ? old.name : entry.name,
           userNamed: old.userNamed || entry.userNamed,
           pinned: old.pinned,
-          enabled: old.enabled);
+          enabled: old.enabled,
+          addedAtMs: old.addedAtMs,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch);
     }
     var updated = false;
     if (idx >= 0) {
@@ -701,7 +754,7 @@ class _MediaSourceManagePageState extends State<MediaSourceManagePage> {
                                         .colorScheme
                                         .onSurfaceVariant)),
                         subtitle: Text(withRemark(
-                            '${MediaSources.formatLabel(e.format)}${e.version.isEmpty ? '' : ' · v${e.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}',
+                            '${MediaSources.formatLabel(e.format)}${e.version.isEmpty ? '' : ' · v${e.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${MediaSources.engineReady(e.format) ? '' : ' · 引擎下一版'}${e.isFile ? ' · 本地文件' : ''}${SourceTimes.label(e.addedAtMs, e.updatedAtMs).isEmpty ? '' : ' · ${SourceTimes.label(e.addedAtMs, e.updatedAtMs)}'}',
                             e.remark)),
                         onLongPress: () => showSourceMenu(
                             ctx,
@@ -752,10 +805,91 @@ class RepoSourceListPage extends StatefulWidget {
 
 class _RepoSourceListPageState extends State<RepoSourceListPage> {
   List<MediaPlugin> _plugins = [];
+
+  /// 子源添加/更新时间表（键=条目origin|插件标识）。
+  Map<String, ({int added, int updated, String sig})> _pluginTimes = {};
   bool _loading = true;
   String? _error;
   final _searchCtl = TextEditingController();
   String _query = '';
+
+  /// 子源检测结果（键=manifestUrl）：ok 绿/失效红/需确认橙，
+  /// 与影视订阅检测同一套显示。_checkingKeys 检测中转圈。
+  final _checkResults = <String, ({int state, String msg, int ms})>{};
+  final _checkingKeys = <String>{};
+  bool _checking = false;
+  int _checkDone = 0;
+  int _checkGen = 0;
+
+  /// 检测全部子源（漫画/小说/音乐/听书通用）：3 并发，
+  /// 单源封顶 15 秒，探针模式不弹验证窗，命中标需确认。
+  Future<void> _runCheck() async {
+    if (_checking) {
+      _checkGen++;
+      setState(() {
+        _checking = false;
+        _checkingKeys.clear();
+      });
+      return;
+    }
+    final gen = ++_checkGen;
+    final list = List<MediaPlugin>.of(_plugins);
+    setState(() {
+      _checking = true;
+      _checkDone = 0;
+      _checkResults.clear();
+      _checkingKeys.clear();
+    });
+    var next = 0;
+    Future<void> worker() async {
+      while (next < list.length && gen == _checkGen) {
+        final plugin = list[next++];
+        if (mounted) setState(() => _checkingKeys.add(plugin.manifestUrl));
+        final sw = Stopwatch()..start();
+        ({int state, String msg, int ms}) result;
+        try {
+          final r = await PluginGuard.probe(
+                  () => IdjMedia(plugin).probe())
+              .timeout(const Duration(seconds: 15));
+          final need = r.msg.startsWith('需确认');
+          result = (
+            state: r.ok ? 0 : (need ? 1 : 2),
+            msg: r.ok && sw.elapsedMilliseconds > 5000
+                ? r.msg.replaceFirst('可用', '可用 · 较慢')
+                : r.msg,
+            ms: sw.elapsedMilliseconds,
+          );
+        } on TimeoutException {
+          result = (state: 2, msg: '失效 · 超时（15 秒）', ms: sw.elapsedMilliseconds);
+        } catch (e) {
+          final msg = IdjMedia.cleanError(e);
+          final need = IdjMedia.isBlockedError(msg) ||
+              msg.contains('需验证') ||
+              msg.contains('需授权');
+          result = (
+            state: need ? 1 : 2,
+            msg: '${need ? '需确认' : '失效'} · $msg',
+            ms: sw.elapsedMilliseconds,
+          );
+        }
+        if (!mounted || gen != _checkGen) return;
+        setState(() {
+          _checkingKeys.remove(plugin.manifestUrl);
+          _checkResults[plugin.manifestUrl] = result;
+          _checkDone++;
+        });
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < 3; i++) worker()]);
+    if (!mounted || gen != _checkGen) return;
+    setState(() => _checking = false);
+    final ok = _checkResults.values.where((r) => r.state == 0).length;
+    final warn = _checkResults.values.where((r) => r.state == 1).length;
+    final bad = _checkResults.values.where((r) => r.state == 2).length;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('检测完成：可用 $ok · 需确认 $warn · 失效 $bad / ${list.length}')));
+  }
 
   @override
   void initState() {
@@ -776,6 +910,14 @@ class _RepoSourceListPageState extends State<RepoSourceListPage> {
     });
     try {
       _plugins = await MediaSources.expand(widget.entry);
+      // 子源时间对账：首次见到记添加、定义变化记更新。
+      final prefix = '${widget.entry.origin}|';
+      await SourceTimes.reconcileKeyed(prefix, {
+        for (final pl in _plugins)
+          '$prefix${pl.manifestUrl}': SourceTimes.sigOf(
+              '${pl.name}|${pl.version}|${pl.type}|${pl.format}|${pl.description}'),
+      });
+      _pluginTimes = await SourceTimes.loadSiteTimes();
     } catch (e) {
       _error = '$e';
     }
@@ -796,6 +938,11 @@ class _RepoSourceListPageState extends State<RepoSourceListPage> {
       appBar: AppBar(
         title: Text(widget.entry.name),
         actions: [
+          TextButton.icon(
+            onPressed: _plugins.isEmpty ? null : _runCheck,
+            icon: Icon(_checking ? Icons.stop_circle_outlined : Icons.fact_check_outlined),
+            label: Text(_checking ? '取消' : '检测'),
+          ),
           IconButton(
             icon: const Icon(Icons.refresh),
             tooltip: '刷新源列表',
@@ -815,6 +962,16 @@ class _RepoSourceListPageState extends State<RepoSourceListPage> {
               decoration: InputDecoration(
                 hintText: '搜索源（共 ${_plugins.length} 个）',
                 prefixIcon: const Icon(Icons.search),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.clear),
+                        tooltip: '清空',
+                        onPressed: () => setState(() {
+                          _searchCtl.clear();
+                          _query = '';
+                        }),
+                      ),
                 border: OutlineInputBorder(
                     borderRadius: BorderRadius.circular(28)),
                 isDense: true,
@@ -822,6 +979,25 @@ class _RepoSourceListPageState extends State<RepoSourceListPage> {
               onChanged: (v) => setState(() => _query = v.trim()),
             ),
           ),
+          if (_checking || _checkResults.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  LinearProgressIndicator(
+                      value: _plugins.isEmpty
+                          ? null
+                          : _checkDone / _plugins.length),
+                  const SizedBox(height: 6),
+                  Text(_checking
+                      ? '检测中 $_checkDone/${_plugins.length}…（单源最多 15 秒，可取消）'
+                      : '可用 ${_checkResults.values.where((r) => r.state == 0).length} · '
+                          '需确认 ${_checkResults.values.where((r) => r.state == 1).length} · '
+                          '失效 ${_checkResults.values.where((r) => r.state == 2).length} / 共 ${_plugins.length}'),
+                ],
+              ),
+            ),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
@@ -833,33 +1009,75 @@ class _RepoSourceListPageState extends State<RepoSourceListPage> {
                               textAlign: TextAlign.center),
                         ),
                       )
-                    : ListView.builder(
+                    : shown.isEmpty
+                        ? Center(
+                            child: Text('没有找到名字含「$_query」的源',
+                                style: TextStyle(
+                                    color: cs.onSurfaceVariant)))
+                        : ListView.builder(
                         padding: const EdgeInsets.only(bottom: 32),
                         itemCount: shown.length,
                         itemBuilder: (ctx, i) {
                           final plugin = shown[i];
+                          final rec = _pluginTimes[
+                              '${widget.entry.origin}|${plugin.manifestUrl}'];
+                          final chk = _checkResults[plugin.manifestUrl];
+                          final checkingOne =
+                              _checkingKeys.contains(plugin.manifestUrl);
                           final sub = [
+                            if (checkingOne) '检测中…',
+                            if (chk != null)
+                              '${chk.msg} · ${(chk.ms / 1000).toStringAsFixed(1)} 秒',
                             if (plugin.version.isNotEmpty)
                               'v${plugin.version}',
+                            if (rec != null &&
+                                SourceTimes.label(rec.added, rec.updated)
+                                    .isNotEmpty)
+                              SourceTimes.label(rec.added, rec.updated),
                             if (plugin.description.isNotEmpty)
                               plugin.description,
                           ].join(' · ');
                           return ListTile(
-                            leading: Icon(
-                              switch (widget.kind) {
-                                MediaKind.music => Icons.music_note,
-                                MediaKind.comic => Icons.menu_book,
-                                MediaKind.novel => Icons.book,
-                                MediaKind.audiobook => Icons.headphones,
-                              },
-                              color: cs.primary,
-                            ),
+                            leading: checkingOne
+                                ? const SizedBox(
+                                    width: 24,
+                                    height: 24,
+                                    child: CircularProgressIndicator(
+                                        strokeWidth: 2.5))
+                                : Icon(
+                                    chk != null
+                                        ? switch (chk.state) {
+                                            0 => Icons.check_circle,
+                                            1 => Icons.warning_amber_rounded,
+                                            _ => Icons.cancel,
+                                          }
+                                        : switch (widget.kind) {
+                                            MediaKind.music =>
+                                              Icons.music_note,
+                                            MediaKind.comic =>
+                                              Icons.menu_book,
+                                            MediaKind.novel => Icons.book,
+                                            MediaKind.audiobook =>
+                                              Icons.headphones,
+                                          },
+                                    color: chk != null
+                                        ? switch (chk.state) {
+                                            0 => Colors.green,
+                                            1 => Colors.orange,
+                                            _ => Colors.red,
+                                          }
+                                        : cs.primary,
+                                  ),
                             title: Text(plugin.name),
                             subtitle: sub.isEmpty
                                 ? null
                                 : Text(sub,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis),
+                                    maxLines: chk != null && chk.state != 0
+                                        ? null
+                                        : 2,
+                                    overflow: chk != null && chk.state != 0
+                                        ? null
+                                        : TextOverflow.ellipsis),
                             trailing: const Icon(Icons.chevron_right),
                             onTap: () => Navigator.push(
                               context,
@@ -1474,7 +1692,7 @@ class _MediaHomePageState extends State<MediaHomePage> {
                   ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                    child: TextField(
+                    child: ClearableSearchField(
                       controller: _searchCtl,
                       decoration: InputDecoration(
                         hintText: _isMusic ? '搜索歌曲 / 歌手' : '搜索$_label',
@@ -1525,28 +1743,16 @@ class _MediaHomePageState extends State<MediaHomePage> {
                     if (_cats.isNotEmpty)
                       SizedBox(
                         height: 44,
-                        child: ListView(
-                          scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.only(right: 8),
-                              child: ChoiceChip(
-                                label: const Text('推荐'),
-                                selected: _catId == null,
-                                onSelected: (_) => _pickCategory(null),
-                              ),
-                            ),
-                            for (final c in _cats)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: ChoiceChip(
-                                  label: Text(c.name),
-                                  selected: _catId == c.id,
-                                  onSelected: (_) => _pickCategory(c.id),
-                                ),
-                              ),
+                        child: LiquidChipRow(
+                          labels: [
+                            '推荐',
+                            for (final c in _cats) c.name
                           ],
+                          selectedIndex: _catId == null
+                              ? 0
+                              : _cats.indexWhere((c) => c.id == _catId) + 1,
+                          onTap: (i) => _pickCategory(
+                              i == 0 ? null : _cats[i - 1].id),
                         ),
                       ),
                     Padding(
@@ -1819,6 +2025,10 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   static const int _previewBatch = 12; // 每批 4 行三列
   int _previewVisible = 0;
   final ScrollController _detailScrollCtl = ScrollController();
+  // 预览定位：查看器翻到第 N 张返回后，详情页滚到该张位置。
+  final GlobalKey _previewHeaderKey = GlobalKey();
+  final GlobalKey _detailListKey = GlobalKey();
+  final Map<int, GlobalKey> _previewItemKeys = {};
 
   @override
   void dispose() {
@@ -2132,10 +2342,11 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
   }
 
   /// 点预览图进阅读对应页（全屏浮出，左右滑翻本章，下滑关闭回去）。
-  void _openPreviewImage(int i) {
-    Navigator.push(
+  /// 查看器里翻到第几张，返回后预览区自动定位到那张。
+  Future<void> _openPreviewImage(int i) async {
+    final result = await Navigator.push<int>(
       context,
-      PageRouteBuilder<void>(
+      PageRouteBuilder<int>(
         // 透明路由：下滑关闭时能看到底下的详情页。
         opaque: false,
         transitionDuration: const Duration(milliseconds: 260),
@@ -2156,6 +2367,53 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
         ),
       ),
     );
+    if (!mounted || result == null || result == i) return;
+    if (result < 0 || result >= _previewImages.length) return;
+    // 目标张还没显露（分批预览）先放出来再定位。
+    if (_previewVisible <= result) {
+      setState(() {
+        final want = ((result ~/ _previewBatch) + 1) * _previewBatch;
+        _previewVisible =
+            want > _previewImages.length ? _previewImages.length : want;
+      });
+    }
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _scrollPreviewTo(result));
+  }
+
+  /// 把详情页滚到预览第 target 张：已建的直接 ensureVisible，
+  /// 没建的按三列格子尺寸估算跳过去再修正（最多几轮）。
+  Future<void> _scrollPreviewTo(int target) async {
+    for (var attempt = 0; attempt < 8; attempt++) {
+      if (!mounted || !_detailScrollCtl.hasClients) return;
+      final itemCtx = _previewItemKeys[target]?.currentContext;
+      if (itemCtx != null && itemCtx.mounted) {
+        await Scrollable.ensureVisible(itemCtx,
+            alignment: 0.05,
+            duration: const Duration(milliseconds: 300),
+            curve: Curves.easeOut);
+        return;
+      }
+      final headerCtx = _previewHeaderKey.currentContext;
+      final headerBox = headerCtx?.findRenderObject();
+      if (headerBox is! RenderBox || !headerBox.hasSize) return;
+      final pos = _detailScrollCtl.position;
+      final listBox = _detailListKey.currentContext?.findRenderObject();
+      final viewportTop = (listBox is RenderBox && listBox.hasSize)
+          ? listBox.localToGlobal(Offset.zero).dy
+          : 0.0;
+      // 预览头在内容坐标里的底边 ≈ 三列格子区起点。
+      final gridTop = pos.pixels +
+          (headerBox.localToGlobal(Offset.zero).dy - viewportTop) +
+          headerBox.size.height;
+      final w = MediaQuery.sizeOf(context).width;
+      final itemW = (w - 32 - 16) / 3;
+      final rowH = itemW / 0.75 + 8;
+      final dest = gridTop + (target ~/ 3) * rowH - 60;
+      _detailScrollCtl
+          .jumpTo(dest.clamp(0.0, pos.maxScrollExtent));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+    }
   }
 
   Future<void> _toggleFav() async {
@@ -3250,6 +3508,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                   ),
                 )
               : CustomScrollView(
+                  key: _detailListKey,
                   controller: _detailScrollCtl,
                   // 预览图三列网格走 sliver 懒加载，滚到哪加载到哪；
                   // cacheExtent 收小，避免提前拉下面好几行。
@@ -3290,26 +3549,22 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                             ),
                             if (isComic) ...[
                               const SizedBox(height: 10),
-                              SingleChildScrollView(
-                                scrollDirection: Axis.horizontal,
-                                child: Row(
-                                  children: [
-                                    for (final (value, label) in [
-                                      ('all', '全部'),
-                                      ('unread', '未读'),
-                                      ('cached', '已缓存'),
-                                      ('bookmark', '书签'),
-                                    ]) ...[
-                                      ChoiceChip(
-                                        label: Text(label),
-                                        selected: _chapterFilter == value,
-                                        onSelected: (_) => setState(
-                                            () => _chapterFilter = value),
-                                      ),
-                                      const SizedBox(width: 8),
-                                    ],
-                                  ],
-                                ),
+                              LiquidChipRow(
+                                labels: const ['全部', '未读', '已缓存', '书签'],
+                                selectedIndex: const [
+                                  'all',
+                                  'unread',
+                                  'cached',
+                                  'bookmark'
+                                ].indexOf(_chapterFilter),
+                                padding: EdgeInsets.zero,
+                                onTap: (i) => setState(() =>
+                                    _chapterFilter = const [
+                                      'all',
+                                      'unread',
+                                      'cached',
+                                      'bookmark'
+                                    ][i]),
                               ),
                               const SizedBox(height: 6),
                             ] else ...[
@@ -3363,6 +3618,7 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                         padding: const EdgeInsets.fromLTRB(16, 20, 16, 0),
                         sliver: SliverToBoxAdapter(
                           child: Column(
+                            key: _previewHeaderKey,
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Row(
@@ -3453,6 +3709,8 @@ class _MediaDetailPageState extends State<MediaDetailPage> {
                                       color: Colors.white38)),
                             );
                             return GestureDetector(
+                              key: _previewItemKeys.putIfAbsent(
+                                  i, GlobalKey.new),
                               onTap: () => _openPreviewImage(i),
                               onLongPress: () => _previewMenu(i),
                               child: ClipRRect(
@@ -3563,6 +3821,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 
   // D 组：当前页追踪（保存本页/翻译窗口/进度页码都靠它）
   final ScrollController _scrollCtl = ScrollController();
+  final GlobalKey _listKey = GlobalKey();
   final Map<int, GlobalKey> _pageKeys = {};
   int _currentPage = 0;
   Timer? _viewportTimer;
@@ -4079,10 +4338,11 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
 
   /// 点击单图浮出：全屏查看，左右滑动翻页、双指/双击缩放，
   /// 下滑关闭回去，长按或顶栏按钮可下载单张（相册/离线）。
-  void _openImageViewer(int i) {
-    Navigator.push(
+  /// 查看器里翻到第几页，返回后条漫自动定位到那一页。
+  Future<void> _openImageViewer(int i) async {
+    final result = await Navigator.push<int>(
       context,
-      PageRouteBuilder<void>(
+      PageRouteBuilder<int>(
         // 透明路由：下滑关闭时能看到底下的阅读页。
         opaque: false,
         transitionDuration: const Duration(milliseconds: 260),
@@ -4104,6 +4364,71 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
         ),
       ),
     );
+    if (!mounted || result == null || result == i) return;
+    if (result < 0 || result >= _images.length) return;
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _scrollToPage(result));
+  }
+
+  /// 条漫定位到第 target 页：已建的直接 ensureVisible 对齐顶部；
+  /// 没建的（翻得远）按已建页平均高度估算跳过去，逐轮修正。
+  Future<void> _scrollToPage(int target) async {
+    if (!mounted || target < 0 || target >= _images.length) return;
+    setState(() => _currentPage = target);
+    _onPageChanged();
+    final doublePage = MediaQuery.sizeOf(context).width >= 1000;
+    for (var attempt = 0; attempt < 10; attempt++) {
+      if (!mounted || !_scrollCtl.hasClients) return;
+      final ctx = _pageKeys[target]?.currentContext;
+      if (ctx != null && ctx.mounted) {
+        await Scrollable.ensureVisible(ctx,
+            alignment: 0.0,
+            duration: Duration(milliseconds: attempt == 0 ? 300 : 120),
+            curve: Curves.easeOut);
+        // 图片从缓存载入后高度可能再变，稍等再对齐一次防漂移。
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        final ctx2 = _pageKeys[target]?.currentContext;
+        if (mounted && ctx2 != null && ctx2.mounted) {
+          await Scrollable.ensureVisible(ctx2,
+              alignment: 0.0,
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.easeOut);
+        }
+        if (mounted) _updateViewport();
+        return;
+      }
+      // 找离目标最近的已建页作锚点，按平均页高估算目标偏移。
+      final listBox = _listKey.currentContext?.findRenderObject();
+      if (listBox is! RenderBox || !listBox.hasSize) return;
+      final viewportTop = listBox.localToGlobal(Offset.zero).dy;
+      final pos = _scrollCtl.position;
+      int? ref;
+      double? refTop;
+      var heightSum = 0.0;
+      var heightCount = 0;
+      for (final entry in _pageKeys.entries) {
+        final c = entry.value.currentContext;
+        if (c == null) continue;
+        final box = c.findRenderObject();
+        if (box is! RenderBox || !box.hasSize) continue;
+        heightSum += box.size.height;
+        heightCount++;
+        if (ref == null ||
+            (entry.key - target).abs() < (ref - target).abs()) {
+          ref = entry.key;
+          refTop = pos.pixels +
+              (box.localToGlobal(Offset.zero).dy - viewportTop);
+        }
+      }
+      if (ref == null || refTop == null || heightCount == 0) return;
+      final avgH = heightSum / heightCount;
+      final dist = doublePage
+          ? (target ~/ 2) - (ref ~/ 2)
+          : target - ref;
+      final dest = refTop + dist * avgH;
+      _scrollCtl.jumpTo(dest.clamp(0.0, pos.maxScrollExtent));
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+    }
   }
 
   /// 译文覆盖层：有定位块就白底盖住原文气泡；
@@ -4439,6 +4764,7 @@ class _ComicReaderPageState extends State<ComicReaderPage> {
                               ? (_images.length + 1) ~/ 2
                               : _images.length;
                           return ListView.builder(
+                            key: _listKey,
                             controller: _scrollCtl,
                             // 预建前后约 3 屏，滚动不现加载。
                             cacheExtent: 3000,
@@ -4592,7 +4918,7 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
     _dragAnimCtl.duration =
         Duration(milliseconds: thenPop ? 180 : 220);
     _dragAnimCtl.forward(from: 0).whenComplete(() {
-      if (thenPop && mounted) Navigator.pop(context);
+      if (thenPop && mounted) Navigator.pop(context, _index);
     });
   }
 
@@ -4676,7 +5002,14 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
   Widget build(BuildContext context) {
     final height = MediaQuery.sizeOf(context).height;
     final progress = height <= 0 ? 0.0 : (_dragDy / height).clamp(0.0, 1.0);
-    return Scaffold(
+    // 返回带回当前页码：底下阅读/详情页据此定位到这一页，
+    // 而不是停在点开时的那张。系统返回/顶栏返回也走这里。
+    return PopScope<int>(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) Navigator.pop(context, _index);
+      },
+      child: Scaffold(
       // 透明底 + 自绘黑幕：下滑时黑幕变淡、内容跟手下移，
       // 露出底下的阅读/详情页（路由 opaque:false）。
       backgroundColor: Colors.transparent,
@@ -4782,6 +5115,7 @@ class _ComicImageViewerPageState extends State<ComicImageViewerPage>
             ),
           ),
         ),
+      ),
       ),
     );
   }

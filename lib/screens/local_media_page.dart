@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart' show FilePickerResult, FileType;
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:flutter/services.dart';
 import 'package:crypto/crypto.dart' show sha256;
 import 'package:gal/gal.dart';
@@ -176,15 +177,15 @@ class _LocalMediaPageState extends State<LocalMediaPage> {
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
                   child: Row(
                     children: [
-                      for (final f in ['全部', '视频', '图片'])
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(f),
-                            selected: _filter == f,
-                            onSelected: (_) => setState(() => _filter = f),
-                          ),
-                        ),
+                      LiquidChipRow(
+                        labels: const ['全部', '视频', '图片'],
+                        selectedIndex:
+                            const ['全部', '视频', '图片'].indexOf(_filter),
+                        padding: EdgeInsets.zero,
+                        scrollable: false,
+                        onTap: (i) => setState(() =>
+                            _filter = const ['全部', '视频', '图片'][i]),
+                      ),
                       const Spacer(),
                       Text('${shown.length} 个',
                           style: TextStyle(color: cs.onSurfaceVariant)),

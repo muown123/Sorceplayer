@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -25,12 +26,14 @@ import '../services/py_spider.dart';
 import '../services/player_controls.dart';
 import '../services/danmaku.dart';
 import '../services/file_pick.dart';
+import '../services/cover_image.dart';
 import '../services/emby_spider.dart';
 import '../services/media_probe.dart';
 import '../services/music_player_service.dart';
 import '../services/store.dart';
 import '../services/subtitle_translate.dart';
 import '../widgets/danmaku_overlay.dart';
+import '../widgets/clearable_search_field.dart';
 import '../widgets/glass.dart';
 
 /// 一集地址解析器：详情页注入，爬虫源经 spider.play，直链原样返回。
@@ -70,6 +73,13 @@ class PlayerPage extends StatefulWidget {
 
   /// 播放上下文：全部线路与选集 [(线路名, [(集名, 原始地址), ...]), ...]
   final List<(String, List<(String, String)>)> lines;
+
+  /// 选集面板每集卡片信息，与 [lines] 同构对齐（季/线路→集）：
+  /// image=剧照（空则用海报 [pic] 兜底），title=如 S01E01 第 1 集
+  /// （空则用集名），info=如 1920P · 60FPS · 47:09 · 4.88G
+  /// （有什么显示什么，空则不显示第二行）。点播源不传，
+  /// 面板退化为海报+集名，不编造信息。
+  final List<List<({String image, String title, String info})>> episodeCards;
   final int lineIndex;
   final int episodeIndex;
   final EpisodeResolver? resolver;
@@ -94,6 +104,7 @@ class PlayerPage extends StatefulWidget {
     this.sourceName = '',
     this.historyKind = 'video',
     this.lines = const [],
+    this.episodeCards = const [],
     this.lineIndex = 0,
     this.episodeIndex = 0,
     this.resolver,
@@ -164,6 +175,18 @@ class _PlayerPageState extends State<PlayerPage>
   // 卡死看门狗基线：位置最后一次推进的时刻/位置
   Duration _lastProgressPos = Duration.zero;
   DateTime? _lastProgressAt;
+  // 后台/回前台宽限：后台期间位置不推进（主播放器暂停或
+  // 纹理停更）不是卡死，看门狗计时必须暂停；回前台后给
+  // 一段宽限等 PiP 交接/重同步完成、位置恢复推进，宽限内
+  // 不判卡死、不切候选。旧版基线停在进后台前，回前台
+  // 首个 tick 就算出「停滞远超 12 秒」误切候选，候选再
+  // 冷启动超时就整页播放失败（2026-12-22 截图）。
+  bool _inBackground = false;
+  DateTime? _foregroundGraceUntil;
+  Timer? _foregroundGraceTimer;
+  bool get _inForegroundGrace =>
+      _foregroundGraceUntil != null &&
+      DateTime.now().isBefore(_foregroundGraceUntil!);
   // 黑屏看门狗：位置在走但视频尺寸为 0（无画面轨/解码黑屏）
   DateTime? _blackSince;
   bool _blackHintShown = false;
@@ -229,6 +252,12 @@ class _PlayerPageState extends State<PlayerPage>
   final Set<String> _doneSkipKeys = {}; // 本集已自动/手动跳过的片段
   Timer? _skipCountdownTimer;
   int? _skipCountdownLeft; // 自动跳倒计时剩余秒，null=不在倒计时
+  // 跳过提示限时显示：进片段触发后只显示 6 秒（片头另限
+  // 开播/片段开始后 8 秒内触发），过期本集不再出，拖回
+  // 片段之前重新进入可再出。
+  String? _skipPromptKey;
+  DateTime? _skipPromptShownAt;
+  final Set<String> _skipPromptExpiredKeys = {};
   String? _verticalHintKind; // brightness / volume，侧边指示条
   Timer? _verticalHintTimer;
 
@@ -394,7 +423,9 @@ class _PlayerPageState extends State<PlayerPage>
       _now = DateTime.now();
       _sampleNetSpeed();
       ++_clockTicks;
-      if (_clockTicks % 4 == 1) {
+      // 显示快照每 1 秒更新：暂停续缓存时速度实时变动、
+      // 缓存条同步增长（采样 500ms 不停，暂停也不停）
+      if (_clockTicks % 2 == 1) {
         _netBpsShown = _netBps;
         _netMeasuredShown = _netMeasured;
       }
@@ -598,6 +629,23 @@ class _PlayerPageState extends State<PlayerPage>
     if (kb >= 1024) return '${(kb / 1024).toStringAsFixed(1)} MB/s';
     return '${kb.round()} KB/s';
   }
+
+  /// 加载样式（参考图）：中央菊花转圈 + 下方网速，无其他文字。
+  /// 只在首帧前（未初始化）显示，播放中不出圈不出提示。
+  Widget _loadingOverlay() => IgnorePointer(
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CupertinoActivityIndicator(
+                  radius: 14, color: Colors.white70),
+              const SizedBox(height: 10),
+              Text(_netSpeedLabel,
+                  style: const TextStyle(color: Colors.white, fontSize: 13)),
+            ],
+          ),
+        ),
+      );
 
   String get _clockLabel =>
       '${_now.hour.toString().padLeft(2, '0')}:'
@@ -930,17 +978,18 @@ class _PlayerPageState extends State<PlayerPage>
     if (badges.isEmpty && _qualities.length <= 1) {
       return const SizedBox.shrink();
     }
+    // 单行横滑，永不折行：竖屏徽标多时旧 Wrap 折三行，
+    // 溢出固定高 32 的行压住进度条/时间/锁图标（真机截图）。
     final row = Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 4, 0),
       child: Align(
         alignment: Alignment.centerLeft,
-        child: Wrap(
-          alignment: WrapAlignment.start,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 5,
-          runSpacing: 4,
+        child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            for (final (main, sub, color, speaker) in badges)
+            for (final (main, sub, color, speaker) in badges) ...[
               // 注意：不能给 Container 加 alignment——会撑满
               // Wrap 给的最大宽度，徽标变全宽竖排（真机截图）。
               // 徽标统一规格：全部同一高度 28、同一圆角/描边/横向
@@ -995,7 +1044,10 @@ class _PlayerPageState extends State<PlayerPage>
                   ],
                 ),
               ),
+              const SizedBox(width: 5),
+            ],
           ],
+        ),
         ),
       ),
     );
@@ -1622,6 +1674,16 @@ class _PlayerPageState extends State<PlayerPage>
           isRemux = true;
           if (mounted) _clearHint();
         } else if (HlsProxy.mightBeHls(url)) {
+          // 直播（虎牙放映厅等）：清单实时滚动，prepare 的
+          // 2 分钟结果缓存会喂过期清单；且虎牙 CDN https
+          // 直连播放器报安全连接失败、http 分片被拒。走本地
+          // 透传代理现拉清单/分片（Dart 拉取与探活同栈，
+          // 已实证可达），播放器只连 127.0.0.1。
+          if (widget.historyKind == 'live') {
+            playUrl = await HlsProxy.wrapMeteredHls(url, headers);
+            preparedQualities = const [];
+            stripped = 0;
+          } else {
           // m3u8（含无后缀 HLS，prepare 内探内容）自动经本地
           // 代理去前置广告，失败回退直链；
           // 档位顺带解析好，不再二次拉 master
@@ -1629,6 +1691,7 @@ class _PlayerPageState extends State<PlayerPage>
           playUrl = prepared.url;
           stripped = prepared.strippedSeconds;
           preparedQualities = prepared.qualities;
+          }
         } else if (!softKernel &&
             (url.startsWith('http://') || url.startsWith('https://'))) {
           // 非 HLS 直链（mp4/mov/flv 等，含光鸭无 headers 直链）
@@ -1819,10 +1882,14 @@ class _PlayerPageState extends State<PlayerPage>
           if (!mounted) return;
           _chapters = info.chapters;
           _embySegments = info.segments;
+          _learnSkipSegments(info.segments);
           _resetSkipState();
         }));
       }
-      if (seekTo == null && applySkipIntro && _skipMode == 'auto') {
+      if (seekTo == null &&
+          applySkipIntro &&
+          _skipMode == 'auto' &&
+          !_controls.promptSkip) {
         // 自动模式起播直接跳过片头：手动标记 > 章节片头/秒数取大者；
         // 胶囊模式不预跳，进片头区间由胶囊手动跳。
         var startSec = _effectiveIntroEndSec();
@@ -2246,6 +2313,9 @@ class _PlayerPageState extends State<PlayerPage>
         lower.contains('connection closed') ||
         lower.contains('broken pipe')) {
       mapped = '连接被重置（网络或代理节点不稳定）';
+    } else if (lower.contains('unsafe url') ||
+        lower.contains('potentially unsafe')) {
+      mapped = '播放列表分片被播放器拒绝（已自动改走本地代理，仍失败请换线路）';
     } else if (lower.contains('secure connection') ||
         lower.contains('certificate') ||
         lower.contains('ssl') ||
@@ -2360,7 +2430,11 @@ class _PlayerPageState extends State<PlayerPage>
     if (_fallbacks.isEmpty ||
         _candidateSwitching ||
         _openDepth > 0 ||
+        _inBackground ||
+        _inForegroundGrace ||
         !mounted) {
+      // 后台/回前台宽限内不切候选：已在播的流先等它自己
+      // 恢复，真失败宽限过后 tick 还会再触发，不会漏判。
       return false;
     }
     final next =
@@ -2390,6 +2464,8 @@ class _PlayerPageState extends State<PlayerPage>
         !_seeking &&
         _seekPreview == null &&
         !_pipActive &&
+        !_inBackground &&
+        !_inForegroundGrace &&
         _castDevice == null;
     if (!canWatch) {
       _lastProgressPos = pos;
@@ -2451,35 +2527,97 @@ class _PlayerPageState extends State<PlayerPage>
         : _effectiveIntroSec;
   }
 
-  /// 当前时长下的可跳片段：[(key, 标签, 开始秒, 结束秒)]。
-  /// 片尾终点可小于总时长（片尾后有彩蛋时跳到彩蛋，不切下一集）。
-  List<(String, String, double, double)> _skipSegments(double durSec) {
+  /// 是否剧集类内容（可估算片头片尾）：多集上下文或集名像剧集。
+  /// 电影/单集不估算，避免误跳。
+  bool get _looksEpisodic {
+    if (_hasContext &&
+        widget.lines[_lineIdx].$2.length > 1) return true;
+    return RegExp(r'第\s*\d+\s*[集话回]|S\d+\s*E\d+|EP?\s*\d+',
+            caseSensitive: false)
+        .hasMatch(_episode);
+  }
+
+  /// 同剧学习：本集拿到 Emby/Jellyfin 标记后记下片头终点与
+  /// 片尾长度，后续集无标记时按学到的位置出提示。
+  void _learnSkipSegments(List<EmbySkipSegment> segments) {
+    var changed = false;
+    for (final seg in segments) {
+      if (seg.type == 'intro' && seg.endSec != null && seg.endSec! > 2) {
+        final v = seg.endSec!.round();
+        if (_skipProfile.learnedIntroEndSec != v) {
+          _skipProfile.learnedIntroEndSec = v;
+          changed = true;
+        }
+      }
+      if (seg.type == 'credits' &&
+          seg.endSec != null &&
+          seg.endSec! > seg.startSec + 2) {
+        final v = (seg.endSec! - seg.startSec).round();
+        if (_skipProfile.learnedOutroLenSec != v) {
+          _skipProfile.learnedOutroLenSec = v;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      unawaited(Store.saveSkipProfile(widget.title, _skipProfile));
+    }
+  }
+
+  /// 当前时长下的可跳片段：[(key, 标签, 开始秒, 结束秒, 是否估算)]。
+  /// 优先级：手动标记 > Emby 章节/片段标记 > 本剧/全局秒数 >
+  /// 同剧学到的位置 > 剧集常见时长估算（动漫约 90 秒 OP/ED，
+  /// 长剧片头约 75 秒、片尾约 60 秒）。估算片段只出手动提示、
+  /// 永不自动跳，估错了不点即可；片尾终点可小于总时长
+  /// （片尾后有彩蛋时跳到彩蛋，不切下一集）。
+  List<(String, String, double, double, bool)> _skipSegments(double durSec) {
     if (durSec <= 0 || _skipMode == 'off' || !widget.record) return const [];
-    final out = <(String, String, double, double)>[];
-    final introEnd = _effectiveIntroEndSec().toDouble();
+    final out = <(String, String, double, double, bool)>[];
+    final canEstimate =
+        _looksEpisodic && durSec >= 480 && durSec <= 4800;
+    var introEnd = _effectiveIntroEndSec().toDouble();
+    var introEstimated = false;
+    if (introEnd <= 0 && _skipProfile.learnedIntroEndSec != null) {
+      introEnd = _skipProfile.learnedIntroEndSec!.toDouble();
+    }
+    if (introEnd <= 0 && canEstimate) {
+      introEnd = durSec <= 2100 ? 90 : 75;
+      introEstimated = true;
+    }
     final introStart = _skipProfile.introEndSec != null
         ? 0.0
         : (_embySegment('intro')?.startSec ?? 0.0);
     if (introEnd > introStart + 2 && introEnd < durSec - 5) {
-      out.add(('intro', '跳过片头', introStart, introEnd));
+      out.add(('intro', '跳过片头', introStart, introEnd, introEstimated));
     }
     double? creditsStart = _skipProfile.outroStartSec?.toDouble() ??
         _embySegment('credits')?.startSec;
     var creditsEnd = _embySegment('credits')?.endSec ?? durSec;
+    var creditsEstimated = false;
     if (creditsStart == null && _effectiveOutroSec > 0) {
       creditsStart = durSec - _effectiveOutroSec;
       creditsEnd = durSec;
+    }
+    if (creditsStart == null && _skipProfile.learnedOutroLenSec != null) {
+      creditsStart = durSec - _skipProfile.learnedOutroLenSec!;
+      creditsEnd = durSec;
+    }
+    if (creditsStart == null && canEstimate) {
+      creditsStart = durSec - (durSec <= 2100 ? 90 : 60);
+      creditsEnd = durSec;
+      creditsEstimated = true;
     }
     if (creditsStart != null &&
         creditsStart > 10 &&
         creditsEnd > creditsStart + 2 &&
         creditsEnd <= durSec + 1) {
-      out.add(('credits', '跳过片尾', creditsStart, creditsEnd));
+      out.add(
+          ('credits', '跳过片尾', creditsStart, creditsEnd, creditsEstimated));
     }
     return out;
   }
 
-  (String, String, double, double)? _activeSkipSegment() {
+  (String, String, double, double, bool)? _activeSkipSegment() {
     final v = _video;
     if (v == null) return null;
     final pos = v.value.position.inMilliseconds / 1000.0;
@@ -2498,6 +2636,9 @@ class _PlayerPageState extends State<PlayerPage>
     _skipCountdownTimer = null;
     _skipCountdownLeft = null;
     _activeSkipKey = null;
+    _skipPromptKey = null;
+    _skipPromptShownAt = null;
+    _skipPromptExpiredKeys.clear();
     _dismissedSkipKeys.clear();
     _cancelledSkipKeys.clear();
     _doneSkipKeys.clear();
@@ -2506,15 +2647,64 @@ class _PlayerPageState extends State<PlayerPage>
   /// 每帧检查是否进入可跳片段：自动模式起倒计时胶囊（可取消），
   /// 胶囊模式只显示手动按钮。已跳过/已取消的片段本集不再自动跳，
   /// 但手动按钮仍在（拖回去还能再跳）。
+  /// 提示是否还在显示窗内：片头只在片段开始后 8 秒内触发、
+  /// 片尾在片尾开始触发，触发后显示 6 秒自动消失。
+  bool _skipPromptVisible((String, String, double, double, bool) seg) {
+    if (_skipPromptExpiredKeys.contains(seg.$1)) return false;
+    final shownAt = _skipPromptShownAt;
+    if (_skipPromptKey != seg.$1 || shownAt == null) return false;
+    return DateTime.now().difference(shownAt) <
+        const Duration(seconds: 6);
+  }
+
+  (String, String, double, double, bool)? _visibleSkipSegment() {
+    final seg = _activeSkipSegment();
+    if (seg == null) return null;
+    return _skipPromptVisible(seg) ? seg : null;
+  }
+
   void _checkSkipSegment() {
     final seg = _activeSkipSegment();
+    final pos = _video?.value.position.inMilliseconds != null
+        ? _video!.value.position.inMilliseconds / 1000.0
+        : 0.0;
+    // 拖回片段之前：清过期标记，重新进入可再提示
+    for (final key in _skipPromptExpiredKeys.toList()) {
+      final dur = _video?.value.duration.inSeconds.toDouble() ?? 0;
+      for (final s2 in _skipSegments(dur)) {
+        if (s2.$1 == key && pos < s2.$3 - 1) {
+          _skipPromptExpiredKeys.remove(key);
+        }
+      }
+    }
     if (seg == null) {
       if (_activeSkipKey != null) {
         _activeSkipKey = null;
         _skipCountdownTimer?.cancel();
         _skipCountdownLeft = null;
       }
+      if (_skipPromptKey != null) {
+        _skipPromptKey = null;
+        _skipPromptShownAt = null;
+      }
       return;
+    }
+    // 提示触发窗：片头开始后 8 秒内 / 片尾开始后 6 秒内首次
+    // 进入才出提示，显示 6 秒过期（_onTick 持续检查，过期后
+    // 靠进度刷新重绘撤下）。
+    if (_skipPromptKey != seg.$1 &&
+        !_skipPromptExpiredKeys.contains(seg.$1)) {
+      final triggerWindow = seg.$1 == 'intro' ? 8.0 : 6.0;
+      if (pos < seg.$3 + triggerWindow) {
+        _skipPromptKey = seg.$1;
+        _skipPromptShownAt = DateTime.now();
+      } else {
+        _skipPromptExpiredKeys.add(seg.$1);
+      }
+    } else if (_skipPromptKey == seg.$1 && !_skipPromptVisible(seg)) {
+      _skipPromptExpiredKeys.add(seg.$1);
+      _skipPromptKey = null;
+      _skipPromptShownAt = null;
     }
     // 同片段已在倒计时不重起；暂停时进入、之后播放也要能起倒计时
     if (_activeSkipKey == seg.$1 && _skipCountdownTimer != null) return;
@@ -2524,6 +2714,7 @@ class _PlayerPageState extends State<PlayerPage>
     _skipCountdownLeft = null;
     final v = _video;
     if (_skipMode != 'auto' ||
+        seg.$5 || // 估算片段只手动点跳，永不自动
         _doneSkipKeys.contains(seg.$1) ||
         _cancelledSkipKeys.contains(seg.$1) ||
         v == null ||
@@ -2565,7 +2756,7 @@ class _PlayerPageState extends State<PlayerPage>
     });
   }
 
-  void _doSkip((String, String, double, double) seg) {
+  void _doSkip((String, String, double, double, bool) seg) {
     _skipCountdownTimer?.cancel();
     _skipCountdownTimer = null;
     _skipCountdownLeft = null;
@@ -2583,20 +2774,6 @@ class _PlayerPageState extends State<PlayerPage>
     Future.delayed(const Duration(milliseconds: 900), _clearHint);
   }
 
-  void _cancelAutoSkip(String key) {
-    _cancelledSkipKeys.add(key);
-    _skipCountdownTimer?.cancel();
-    setState(() => _skipCountdownLeft = null);
-  }
-
-  void _dismissSkip(String key) {
-    _dismissedSkipKeys.add(key);
-    _skipCountdownTimer?.cancel();
-    setState(() {
-      _skipCountdownLeft = null;
-      if (_activeSkipKey == key) _activeSkipKey = null;
-    });
-  }
 
   /// 当前位置所在章节名（拖动预览气泡用），无章节返回空。
   String _chapterNameAt(double sec) {
@@ -2783,6 +2960,10 @@ class _PlayerPageState extends State<PlayerPage>
     // 播放中报错：有备用候选自动切换保进度（防重复触发），
     // 无备用才报错并带 errorDescription 与逐条诊断。
     if (v.value.hasError) {
+      // 后台/回前台宽限内的报错先不处置：多半是切后台时
+      // 纹理/会话被系统回收的瞬时错误，等宽限结束复检，
+      // 还在报错才走重试/切候选/报错页。
+      if (_inBackground || _inForegroundGrace) return;
       if (_openDepth > 0 || _candidateSwitching || _autoRetrying) return;
       final reason = v.value.errorDescription ?? '播放器报错';
       // AV1 系统内核解不了（编码已知或原因明确）：先切 MPV，
@@ -2838,6 +3019,8 @@ class _PlayerPageState extends State<PlayerPage>
     // 自动切转码候选保进度；无备用只提示一次不假装在播。
     final noPicture = v.value.isInitialized &&
         v.value.isPlaying &&
+        !_inBackground &&
+        !_inForegroundGrace &&
         dur > Duration.zero &&
         (v.value.size.width <= 0 || v.value.size.height <= 0);
     if (noPicture && _openDepth == 0 && !_candidateSwitching) {
@@ -2871,6 +3054,8 @@ class _PlayerPageState extends State<PlayerPage>
         _seekTargetCheck = null;
         _seekCheckAt = null;
       } else if (v.value.isPlaying &&
+          !_inBackground &&
+          !_inForegroundGrace &&
           !v.value.isBuffering &&
           DateTime.now().difference(_seekCheckAt!) >=
               const Duration(seconds: 12)) {
@@ -2931,7 +3116,8 @@ class _PlayerPageState extends State<PlayerPage>
     if (_showControls ||
         _seekPreview != null ||
         _seeking ||
-        _activeSkipKey != null) {
+        _activeSkipKey != null ||
+        _skipPromptKey != null) {
       setState(() {});
     }
   }
@@ -3030,15 +3216,59 @@ class _PlayerPageState extends State<PlayerPage>
   /// 切后台（上滑回桌面/切 App）时主动进 PiP，不只靠插件的
   /// willResignActive 自动触发——插件自动触发对暂停态/未就绪
   /// 的原生播放器静默失败，Dart 侧在 inactive 时补一脚。
+  DateTime? _backgroundedAt; // 进后台时刻，回前台判定是否需重同步
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // 点关闭真退出途中生命周期变化不算切后台，绝不误进 PiP
     if (_exiting) return;
+    if (state == AppLifecycleState.resumed) {
+      final bg = _backgroundedAt;
+      _backgroundedAt = null;
+      _inBackground = false;
+      // 回前台宽限 8 秒：PiP 交接/重同步 seek 期间位置可能
+      // 不推进，看门狗基线随 tick 滚动重置，宽限内不判卡死
+      // 不切候选；位置恢复推进后基线自然接上。
+      _foregroundGraceUntil =
+          DateTime.now().add(const Duration(seconds: 8));
+      // 宽限结束主动复检一次：错误/停滞状态静止时没有新
+      // tick，不复检会一直停在宽限前的状态没人处置。
+      _foregroundGraceTimer?.cancel();
+      _foregroundGraceTimer =
+          Timer(const Duration(milliseconds: 8500), () {
+        if (mounted && !_inBackground) _onTick();
+      });
+      _lastProgressAt = DateTime.now();
+      _lastProgressPos = _video?.value.position ?? _lastProgressPos;
+      _blackSince = null;
+      _bufferingSince = null;
+      // seek 校验顺延一个宽限期，别拿后台时长判 seek 失效
+      if (_seekCheckAt != null) _seekCheckAt = DateTime.now();
+      final v = _video;
+      // 非 PiP 路径（PiP 关/没起来，主播放器后台继续出声）：
+      // 回前台画面积压旧帧卡 2-3 秒，做一次视频重同步。
+      // PiP 路径由 restoreUI 的 seek+play 交接，不重复做。
+      if (bg != null &&
+          DateTime.now().difference(bg) > const Duration(seconds: 1) &&
+          !_pipActive &&
+          !_pipStarting &&
+          v != null &&
+          v.value.isPlaying) {
+        unawaited(v.resyncAfterForeground());
+      }
+      return;
+    }
     if (state != AppLifecycleState.inactive &&
         state != AppLifecycleState.paused &&
         state != AppLifecycleState.hidden) {
       return;
     }
+    _backgroundedAt ??= DateTime.now();
+    // 后台期间暂停一切看门狗计时：基线冻结在进后台时刻，
+    // 回前台由宽限期滚动重置，不把后台时长算成停滞。
+    _inBackground = true;
+    _blackSince = null;
+    _bufferingSince = null;
     final v = _video;
     // Emby 延迟 PiP 未 ready 也能触发：_startPip 会先 setup 再 start
     if (!_pipCanStart ||
@@ -3309,9 +3539,25 @@ class _PlayerPageState extends State<PlayerPage>
       unawaited(() async {
         try {
           final pos = await _pip.getPosition();
-          await _pip.pause();
+          // 停小窗与主播放器恢复并行，不串行等平台通道往返；
+          // 旧版 getPosition→pause→seek→play 四段串行，
+          // 回前台画面要等全部走完才动，卡顿 2-3 秒。
+          unawaited(_pip.pause().catchError((_) {}));
           if (v != null && mounted) {
-            await v.seekTo(pos);
+            // 漂移小（刚切出去就回来）不 seek：seek 本身要
+            // 重新解关键帧，是画面卡顿来源；直接 play 续上。
+            final drift = (pos - v.value.position).abs();
+            if (drift > const Duration(seconds: 1)) {
+              if (v.kernel == PlayerKernel.mpv) {
+                // MPV seek 与 play 命令在内核内按序执行，不等
+                // seek 完成回调再 play，声音画面一起起。
+                unawaited(v.seekTo(pos).catchError((_) {}));
+              } else {
+                // 系统内核 seek 异步完成，先 play 会在旧位置
+                // 出一小段声，等 seek 落地再 play。
+                await v.seekTo(pos);
+              }
+            }
             if (_wasPlayingBeforePip) await v.play();
           }
         } catch (_) {}
@@ -3903,6 +4149,7 @@ class _PlayerPageState extends State<PlayerPage>
     unawaited(_controls.save());
     _tapSeekTimer?.cancel();
     _resumeHintTimer?.cancel();
+    _foregroundGraceTimer?.cancel();
     _save();
     _stopPipWatch();
     PySpider.playbackActive = false;
@@ -5314,7 +5561,7 @@ class _PlayerPageState extends State<PlayerPage>
                             child: Row(
                               children: [
                                 Expanded(
-                                  child: TextField(
+                                  child: ClearableSearchField(
                                     controller: keywordCtl,
                                     style: const TextStyle(
                                         color: Colors.white, fontSize: 14),
@@ -5336,7 +5583,10 @@ class _PlayerPageState extends State<PlayerPage>
                                         borderSide: BorderSide.none,
                                       ),
                                     ),
+                                    textInputAction: TextInputAction.search,
                                     onSubmitted: (_) async {
+                                      // 点搜索收键盘（回车与按钮一致）
+                                      FocusScope.of(ctx).unfocus();
                                       await DanmakuService.saveKeyword(
                                           widget.title, keywordCtl.text, episode: _episode);
                                       await rematch();
@@ -5346,6 +5596,7 @@ class _PlayerPageState extends State<PlayerPage>
                                 const SizedBox(width: 10),
                                 FilledButton(
                                   onPressed: () async {
+                                    FocusScope.of(ctx).unfocus();
                                     await DanmakuService.saveKeyword(
                                         widget.title, keywordCtl.text, episode: _episode);
                                     await rematch();
@@ -5609,7 +5860,7 @@ class _PlayerPageState extends State<PlayerPage>
                           numRow(
                               '字体大小',
                               '${settings.fontSize.round()}',
-                              () => apply(() => settings.fontSize = 16),
+                              () => apply(() => settings.fontSize = 18),
                               () => apply(() => settings.fontSize =
                                   (settings.fontSize - 1).clamp(12, 28).toDouble()),
                               () => apply(() => settings.fontSize =
@@ -5617,7 +5868,7 @@ class _PlayerPageState extends State<PlayerPage>
                           numRow(
                               '描边大小',
                               settings.strokeWidth.toStringAsFixed(1),
-                              () => apply(() => settings.strokeWidth = 1.5),
+                              () => apply(() => settings.strokeWidth = 2.0),
                               () => apply(() => settings.strokeWidth =
                                   (settings.strokeWidth - 0.5)
                                       .clamp(0, 3)
@@ -5629,7 +5880,7 @@ class _PlayerPageState extends State<PlayerPage>
                           numRow(
                               '间距大小',
                               '${(settings.spacing * 100).round()}%',
-                              () => apply(() => settings.spacing = 1.0),
+                              () => apply(() => settings.spacing = 0.95),
                               () => apply(() => settings.spacing =
                                   (settings.spacing - 0.1)
                                       .clamp(0.5, 2.0)
@@ -5653,7 +5904,7 @@ class _PlayerPageState extends State<PlayerPage>
                           numRow(
                               '不透明度',
                               '${(settings.opacity * 100).round()}%',
-                              () => apply(() => settings.opacity = 0.9),
+                              () => apply(() => settings.opacity = 0.95),
                               () => apply(() => settings.opacity =
                                   (settings.opacity - 0.05)
                                       .clamp(0.1, 1.0)
@@ -5665,7 +5916,7 @@ class _PlayerPageState extends State<PlayerPage>
                           numRow(
                               '显示区域',
                               '${(settings.area * 100).toStringAsFixed(settings.area * 100 % 1 == 0 ? 0 : 1)}%',
-                              () => apply(() => settings.area = 0.5),
+                              () => apply(() => settings.area = 0.6),
                               () => apply(() => settings.area =
                                   (settings.area - 0.025)
                                       .clamp(0.25, 1.0)
@@ -6249,42 +6500,264 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
+  /// 选集面板（参考图）：右侧毛玻璃抽屉，每集剧照缩略图 +
+  /// S01E01 第x集 + 基本信息，当前集白底高亮描边；多季/多
+  /// 线路顶部胶囊切换。点播源无剧照/信息时海报兜底、只显集名。
   void _showEpisodes() {
-    showModalBottomSheet<void>(
+    if (!_hasContext) return;
+    var selLine = _lineIdx.clamp(0, widget.lines.length - 1);
+    showGeneralDialog<void>(
       context: context,
-      isScrollControlled: true,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.6,
-        maxChildSize: 0.9,
-        builder: (ctx, scrollCtl) => ListView(
-          controller: scrollCtl,
-          padding: const EdgeInsets.all(16),
-          children: [
-            Text('选集', style: Theme.of(ctx).textTheme.titleMedium),
-            for (var li = 0; li < widget.lines.length; li++) ...[
-              const SizedBox(height: 12),
-              Text(widget.lines[li].$1,
-                  style: Theme.of(ctx).textTheme.titleSmall),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (var ei = 0; ei < widget.lines[li].$2.length; ei++)
-                    ChoiceChip(
-                      label: Text(widget.lines[li].$2[ei].$1),
-                      selected: li == _lineIdx && ei == _epIdx,
-                      onSelected: (_) {
-                        Navigator.pop(ctx);
-                        _playEpisode(li, ei);
-                      },
+      barrierDismissible: true,
+      barrierLabel: '选集',
+      barrierColor: Colors.black.withValues(alpha: 0.25),
+      transitionDuration: const Duration(milliseconds: 260),
+      pageBuilder: (ctx, _, __) {
+        final size = MediaQuery.sizeOf(ctx);
+        final landscape = size.width > size.height;
+        final panelW = landscape
+            ? (size.width * 0.42).clamp(340.0, 460.0)
+            : (size.width * 0.88).clamp(300.0, 420.0);
+        return StatefulBuilder(builder: (ctx, setPanel) {
+          final eps = widget.lines[selLine].$2;
+          final cards = selLine < widget.episodeCards.length
+              ? widget.episodeCards[selLine]
+              : const <({String image, String title, String info})>[];
+          final scrollCtl = ScrollController(
+            initialScrollOffset: selLine == _lineIdx
+                ? (_epIdx * 84.0 - 160).clamp(0.0, double.infinity)
+                : 0,
+          );
+          return Align(
+            alignment: Alignment.centerRight,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                  0, landscape ? 10 : 48, 10, landscape ? 10 : 32),
+              child: SizedBox(
+                width: panelW,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(26),
+                  child: BackdropFilter(
+                    filter: ui.ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            Colors.white.withValues(alpha: 0.82),
+                            Colors.white.withValues(alpha: 0.62),
+                          ],
+                        ),
+                        borderRadius: BorderRadius.circular(26),
+                        border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.75),
+                            width: 0.8),
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        child: Column(
+                          children: [
+                            if (widget.lines.length > 1)
+                              SizedBox(
+                                height: 52,
+                                child: ListView.separated(
+                                  scrollDirection: Axis.horizontal,
+                                  padding: const EdgeInsets.fromLTRB(
+                                      14, 12, 14, 4),
+                                  itemCount: widget.lines.length,
+                                  separatorBuilder: (_, __) =>
+                                      const SizedBox(width: 8),
+                                  itemBuilder: (_, li) {
+                                    final sel = li == selLine;
+                                    return GestureDetector(
+                                      onTap: () =>
+                                          setPanel(() => selLine = li),
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 14, vertical: 7),
+                                        decoration: BoxDecoration(
+                                          color: sel
+                                              ? const Color(0xFF111114)
+                                              : Colors.white
+                                                  .withValues(alpha: 0.55),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                          border: Border.all(
+                                              color: Colors.white
+                                                  .withValues(alpha: 0.8),
+                                              width: 0.8),
+                                        ),
+                                        child: Text(widget.lines[li].$1,
+                                            style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: sel
+                                                    ? FontWeight.w600
+                                                    : FontWeight.normal,
+                                                color: sel
+                                                    ? Colors.white
+                                                    : const Color(
+                                                        0xFF1C1C1E))),
+                                      ),
+                                    );
+                                  },
+                                ),
+                              ),
+                            Expanded(
+                              child: ListView.builder(
+                                controller: scrollCtl,
+                                padding: EdgeInsets.fromLTRB(12,
+                                    widget.lines.length > 1 ? 6 : 14, 12, 14),
+                                itemCount: eps.length,
+                                itemBuilder: (_, ei) {
+                                  final card =
+                                      ei < cards.length ? cards[ei] : null;
+                                  final current =
+                                      selLine == _lineIdx && ei == _epIdx;
+                                  final title = (card?.title.isNotEmpty ??
+                                          false)
+                                      ? card!.title
+                                      : eps[ei].$1;
+                                  final info = card?.info ?? '';
+                                  final img = (card?.image.isNotEmpty ??
+                                          false)
+                                      ? card!.image
+                                      : widget.pic;
+                                  return Padding(
+                                    padding:
+                                        const EdgeInsets.only(bottom: 8),
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(18),
+                                      onTap: () {
+                                        Navigator.pop(ctx);
+                                        if (!current) {
+                                          _playEpisode(selLine, ei);
+                                        }
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.all(8),
+                                        decoration: BoxDecoration(
+                                          color: current
+                                              ? Colors.white
+                                                  .withValues(alpha: 0.92)
+                                              : Colors.white
+                                                  .withValues(alpha: 0.34),
+                                          borderRadius:
+                                              BorderRadius.circular(18),
+                                          border: Border.all(
+                                            color: current
+                                                ? Colors.white
+                                                : Colors.white
+                                                    .withValues(alpha: 0.45),
+                                            width: current ? 1.6 : 0.8,
+                                          ),
+                                          boxShadow: current
+                                              ? [
+                                                  BoxShadow(
+                                                    color: Colors.black
+                                                        .withValues(
+                                                            alpha: 0.10),
+                                                    blurRadius: 14,
+                                                    offset:
+                                                        const Offset(0, 4),
+                                                  ),
+                                                ]
+                                              : null,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            ClipRRect(
+                                              borderRadius:
+                                                  BorderRadius.circular(10),
+                                              child: SizedBox(
+                                                width: 112,
+                                                height: 63,
+                                                child: img.isEmpty
+                                                    ? const ColoredBox(
+                                                        color:
+                                                            Color(0xFFE4E4EA),
+                                                        child: Icon(
+                                                            Icons
+                                                                .movie_outlined,
+                                                            color: Color(
+                                                                0xFF8E8E93)),
+                                                      )
+                                                    : CoverImage(
+                                                        url: img,
+                                                        fallbackUrl:
+                                                            widget.pic,
+                                                        width: 112,
+                                                        height: 63,
+                                                        cacheWidth: 360,
+                                                        placeholder:
+                                                            const ColoredBox(
+                                                          color: Color(
+                                                              0xFFE4E4EA),
+                                                        ),
+                                                      ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 12),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                mainAxisSize:
+                                                    MainAxisSize.min,
+                                                children: [
+                                                  Text(title,
+                                                      maxLines: 1,
+                                                      overflow: TextOverflow
+                                                          .ellipsis,
+                                                      style: const TextStyle(
+                                                          fontSize: 15,
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: Color(
+                                                              0xFF1C1C1E))),
+                                                  if (info.isNotEmpty) ...[
+                                                    const SizedBox(height: 4),
+                                                    Text(info,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style: const TextStyle(
+                                                            fontSize: 12.5,
+                                                            color: Color(
+                                                                0xFF6E6E73))),
+                                                  ],
+                                                ],
+                                              ),
+                                            ),
+                                            if (current)
+                                              const Icon(Icons.equalizer,
+                                                  size: 18,
+                                                  color: Color(0xFF007AFF)),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                ],
+                  ),
+                ),
               ),
-            ],
-          ],
-        ),
+            ),
+          );
+        });
+      },
+      transitionBuilder: (ctx, anim, _, child) => SlideTransition(
+        position: Tween<Offset>(
+                begin: const Offset(1.05, 0), end: Offset.zero)
+            .animate(CurvedAnimation(
+                parent: anim, curve: Curves.easeOutCubic)),
+        child: child,
       ),
     );
   }
@@ -6353,10 +6826,8 @@ class _PlayerPageState extends State<PlayerPage>
                           onPressed: () => unawaited(_exitPlayer()),
                         ),
                       ),
-                      // 开播/解析中：只保留加载圈圈，无文字提示
-                      const Center(
-                        child: CircularProgressIndicator(color: Colors.white),
-                      ),
+                      // 开播/解析中：菊花转圈 + 网速，无其他文字
+                      _loadingOverlay(),
                     ],
                   ))
                 : LayoutBuilder(
@@ -6377,7 +6848,7 @@ class _PlayerPageState extends State<PlayerPage>
     final dur = v.value.duration;
     // 跳过胶囊/预览气泡的预计算（Positioned 必须直属 Stack，不能包 Builder）
     final skipSeg =
-        (!_locked && _seekPreview == null) ? _activeSkipSegment() : null;
+        (!_locked && _seekPreview == null) ? _visibleSkipSegment() : null;
     final subtitleOverlay = _subtitleOverlay(v);
     final seekTarget = _seekPreview;
     var seekSub = '';
@@ -6429,12 +6900,7 @@ class _PlayerPageState extends State<PlayerPage>
         // 只在开播/缓冲未出画面时显示加载圈；已出画面后
         // 播放中缓冲、seek、切集/切内核都不出圈（用户
         // 2026-12-21 强调），更无任何提示文字。
-        if (!v.value.isInitialized)
-          const IgnorePointer(
-            child: Center(
-              child: CircularProgressIndicator(color: Colors.white),
-            ),
-          ),
+        if (!v.value.isInitialized) _loadingOverlay(),
         // 亮度遮罩（手势模拟，不改系统亮度）
         if (_brightness < 1)
           IgnorePointer(
@@ -6788,8 +7254,17 @@ class _PlayerPageState extends State<PlayerPage>
                     padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
                     child: Row(
                       children: [
-                        if (_controls.osdEnabled && _controls.osdTime) ...[
+                        // 状态行（参考图）：点一下控制栏出现时同步出现，
+                        // 左时间+网速、右电量，不受 OSD 总开关挡
+                        // （总开关默认关曾把整行吞掉，用户问为啥没有）。
+                        if (_controls.osdTime) ...[
                           Text(_clockLabel,
+                              style: const TextStyle(
+                                  color: Colors.white, fontSize: 13)),
+                          const SizedBox(width: 8),
+                        ],
+                        if (_controls.osdNetSpeed) ...[
+                          Text(_netSpeedLabel,
                               style: const TextStyle(
                                   color: Colors.white, fontSize: 13)),
                           const SizedBox(width: 8),
@@ -6831,8 +7306,7 @@ class _PlayerPageState extends State<PlayerPage>
                                     color: Colors.white, fontSize: 13)),
                           ),
                         ),
-                        if (_controls.osdEnabled &&
-                            _controls.osdBattery &&
+                        if (_controls.osdBattery &&
                             _batteryLevel != null) ...[
                           Text('$_batteryLevel%',
                               style: const TextStyle(
@@ -7222,6 +7696,42 @@ class _PlayerPageState extends State<PlayerPage>
                                   _armHideTimer();
                                 },
                               ),
+                              // 缓存条：已缓冲段浅色显示在进度条上
+                              if (dur.inMilliseconds > 0 &&
+                                  v.value.buffered.isNotEmpty)
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: LayoutBuilder(
+                                      builder: (ctx, c) => Stack(
+                                        children: [
+                                          for (final r in v.value.buffered)
+                                            if (r.end > pos)
+                                              Positioned(
+                                                left: 24 +
+                                                    (c.maxWidth - 48) *
+                                                        ((r.start > pos
+                                                                    ? r.start
+                                                                    : pos)
+                                                                .inMilliseconds /
+                                                            dur.inMilliseconds),
+                                                width: (c.maxWidth - 48) *
+                                                    ((r.end.inMilliseconds -
+                                                            (r.start > pos
+                                                                    ? r.start
+                                                                    : pos)
+                                                                .inMilliseconds) /
+                                                        dur.inMilliseconds),
+                                                top: c.maxHeight / 2 - 1,
+                                                child: Container(
+                                                  height: 2,
+                                                  color: Colors.white54,
+                                                ),
+                                              ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
                               if (_chapters.length > 1 &&
                                   dur.inSeconds > 0)
                                 Positioned.fill(
@@ -7419,54 +7929,31 @@ class _PlayerPageState extends State<PlayerPage>
               ),
             ),
           ),
-        // 跳过胶囊：进片头/片尾区间出现（右侧，避开左侧续播胶囊）；
-        // 自动模式带倒计时，可取消自动（保留手动按钮）或点×本集不再提示
+        // 跳过提示（参考图）：右下角小灰胶囊黑字，只显示
+        // 6 秒；自动模式带倒计时秒数，点按立即跳。
         if (skipSeg != null && _controls.promptSkip)
           Positioned(
-              right: 16,
-              bottom: 92,
-              child: GlassCapsule(
-                onTap: () => _doSkip(skipSeg),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.fast_forward,
-                        size: 15, color: Colors.white),
-                    const SizedBox(width: 5),
-                    Text(
-                      _skipCountdownLeft != null
-                          ? '${skipSeg.$2} · $_skipCountdownLeft 秒后自动'
-                          : skipSeg.$2,
-                      style: const TextStyle(
-                          color: Colors.white, fontSize: 12.5),
-                    ),
-                    if (_skipCountdownLeft != null) ...[
-                      const SizedBox(width: 8),
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => _cancelAutoSkip(skipSeg.$1),
-                        child: const Padding(
-                          padding: EdgeInsets.symmetric(
-                              horizontal: 4, vertical: 2),
-                          child: Text('取消自动',
-                              style: TextStyle(
-                                  color: Colors.white70, fontSize: 12)),
-                        ),
-                      ),
-                    ],
-                    const SizedBox(width: 4),
-                    GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _dismissSkip(skipSeg.$1),
-                      child: const Padding(
-                        padding: EdgeInsets.all(2),
-                        child: Icon(Icons.close,
-                            size: 15, color: Colors.white70),
-                      ),
-                    ),
-                  ],
+            right: 20,
+            bottom: _showControls ? 92 : 28,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _doSkip(skipSeg),
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _skipCountdownLeft != null
+                      ? '${skipSeg.$2} $_skipCountdownLeft'
+                      : skipSeg.$2,
+                  style: const TextStyle(
+                      color: Colors.black87, fontSize: 13),
                 ),
               ),
+            ),
           ),
         // 拖动进度预览气泡：时间 + 与当前位置差 + 章节名/片段名。
         // HLS 无关键帧缩略图（video_player 不提供抽帧），不拿封面冒充画面。
@@ -7575,23 +8062,6 @@ class _PlayerPageState extends State<PlayerPage>
                       ),
                     ],
                   ),
-                ),
-              ),
-            ),
-          ),
-        // 网速移到状态栏区域：左上贴顶小字常驻（控制栏显隐都在），
-        // 不带背景框/图标，不与标题、弹幕抢位。
-        if (_controls.osdEnabled && _controls.osdNetSpeed)
-          Positioned(
-            left: 16,
-            top: 1,
-            child: IgnorePointer(
-              child: Text(
-                _netSpeedLabel,
-                style: const TextStyle(
-                  color: Colors.white70,
-                  fontSize: 11,
-                  shadows: [Shadow(color: Colors.black, blurRadius: 3)],
                 ),
               ),
             ),

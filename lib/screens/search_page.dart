@@ -11,6 +11,9 @@ import '../services/site_cache.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/clearable_search_field.dart';
+import '../widgets/glass.dart';
+import '../widgets/liquid_capsule.dart';
 import '../widgets/option_sheet.dart';
 import '../widgets/responsive.dart';
 import 'detail_page.dart';
@@ -578,39 +581,57 @@ class _SearchPageState extends State<SearchPage> {
               if (_searching)
                 TextButton(onPressed: _cancel, child: const Text('取消')),
             ]),
+            // 参考图式搜索区：毛玻璃大胶囊搜索框 + 右侧独立
+            // 玻璃圆 ×（全清）；框内 × 为实心小圆。
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
-              child: TextField(
-                controller: _ctl,
-                textInputAction: TextInputAction.search,
-                decoration: InputDecoration(
-                  // 未输入占位随机热门词条，直接点搜索就搜它。
-                  hintText: '热门：$_hotWord',
-                  prefixIcon: const Icon(Icons.search),
-                  suffixIcon: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // 一键删除词条：框里有字、或底下还挂着上次
-                      // 搜索内容时都显示，点一下全清（见 _clearSearch）。
-                      if (_ctl.text.isNotEmpty ||
-                          _keyword.isNotEmpty ||
-                          _results.isNotEmpty ||
-                          _searching)
-                        IconButton(
-                          icon: const Icon(Icons.clear),
-                          tooltip: '删除词条并清空结果',
-                          onPressed: _clearSearch,
+              child: Row(
+                children: [
+                  Expanded(
+                    child: GlassSurface(
+                      child: TextField(
+                        controller: _ctl,
+                        textInputAction: TextInputAction.search,
+                        decoration: InputDecoration(
+                          // 未输入占位随机热门词条，直接点搜索就搜它。
+                          hintText: '热门：$_hotWord',
+                          prefixIcon: const Icon(Icons.search),
+                          filled: false,
+                          suffixIcon: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (_ctl.text.isNotEmpty ||
+                                  _keyword.isNotEmpty ||
+                                  _results.isNotEmpty ||
+                                  _searching)
+                                GlassClearButton(
+                                    onPressed: _clearSearch),
+                              IconButton(
+                                icon: const Icon(Icons.arrow_forward),
+                                tooltip: '搜索',
+                                onPressed: () => _search(_ctl.text),
+                              ),
+                            ],
+                          ),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 4, vertical: 16),
                         ),
-                      IconButton(
-                        icon: const Icon(Icons.arrow_forward),
-                        tooltip: '搜索',
-                        onPressed: () => _search(_ctl.text),
+                        onSubmitted: _search,
                       ),
-                    ],
+                    ),
                   ),
-                  border: const OutlineInputBorder(),
-                ),
-                onSubmitted: _search,
+                  const SizedBox(width: 10),
+                  GlassCircleButton(
+                    icon: Icons.close,
+                    size: 52,
+                    iconSize: 26,
+                    tooltip: '清空搜索',
+                    onPressed: _clearSearch,
+                  ),
+                ],
               ),
             ),
             // 搜索范围：全部源 / 自定义勾选某些源。
@@ -647,25 +668,51 @@ class _SearchPageState extends State<SearchPage> {
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
               child: SizedBox(
                 height: 36,
-                child: ListView(
-                  scrollDirection: Axis.horizontal,
+                child: Row(
                   children: [
-                    for (final preset in _presets)
-                      Padding(
+                    Flexible(
+                      child: LiquidCapsuleGroup(
+                        itemCount: _presets.length,
+                        selectedIndex: _presets
+                            .indexWhere((p) => p.name == _activePreset),
+                        scrollable: true,
+                        spacing: 8,
                         padding: const EdgeInsets.only(right: 8),
-                        child: GestureDetector(
-                          onLongPress: () => _presetMenu(preset),
-                          child: ChoiceChip(
-                            avatar: const Icon(Icons.bookmark_outline,
-                                size: 16),
-                            label: Text(preset.custom
-                                ? '${preset.name} · ${preset.sites.length}'
-                                : preset.name),
-                            selected: _activePreset == preset.name,
-                            onSelected: (_) => _applyPreset(preset),
-                          ),
-                        ),
+                        onTap: (i) => _applyPreset(_presets[i]),
+                        onLongPress: (i) => _presetMenu(_presets[i]),
+                        itemBackgroundBuilder: (ctx, i) => DecoratedBox(
+                            decoration:
+                                glassChipDecoration(ctx, selected: false)),
+                        itemBuilder: (ctx, i, highlight) {
+                          final preset = _presets[i];
+                          final cs = Theme.of(ctx).colorScheme;
+                          final color = Color.lerp(cs.onSurface,
+                              cs.onPrimaryContainer, highlight);
+                          return Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 7),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.bookmark_outline,
+                                    size: 16, color: color),
+                                const SizedBox(width: 6),
+                                Text(
+                                    preset.custom
+                                        ? '${preset.name} · ${preset.sites.length}'
+                                        : preset.name,
+                                    style: TextStyle(
+                                        fontSize: 14,
+                                        fontWeight: highlight > 0.5
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                        color: color)),
+                              ],
+                            ),
+                          );
+                        },
                       ),
+                    ),
                     ActionChip(
                       avatar: const Icon(Icons.add, size: 16),
                       label: const Text('保存当前范围为固定分组'),
@@ -1009,20 +1056,37 @@ class _ScopePickerState extends State<_ScopePicker> {
               ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment(
-                        value: false,
-                        icon: Icon(Icons.public, size: 16),
-                        label: Text('全部源')),
-                    ButtonSegment(
-                        value: true,
-                        icon: Icon(Icons.checklist, size: 16),
-                        label: Text('自定义选择')),
-                  ],
-                  selected: {_custom},
-                  onSelectionChanged: (s) =>
-                      _apply(s.first, _selected),
+                child: LiquidCapsuleGroup(
+                  itemCount: 2,
+                  selectedIndex: _custom ? 1 : 0,
+                  equalWidth: true,
+                  radius: 999,
+                  padding: const EdgeInsets.all(4),
+                  trackDecoration: glassChipDecoration(context),
+                  onTap: (i) => _apply(i == 1, _selected),
+                  itemBuilder: (ctx, i, highlight) {
+                    final cs = Theme.of(ctx).colorScheme;
+                    final color = Color.lerp(
+                        cs.onSurface, cs.onPrimaryContainer, highlight);
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 9),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(i == 0 ? Icons.public : Icons.checklist,
+                              size: 16, color: color),
+                          const SizedBox(width: 6),
+                          Text(i == 0 ? '全部源' : '自定义选择',
+                              style: TextStyle(
+                                  fontSize: 14,
+                                  fontWeight: highlight > 0.5
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: color)),
+                        ],
+                      ),
+                    );
+                  },
                 ),
               ),
               Padding(
@@ -1037,7 +1101,7 @@ class _ScopePickerState extends State<_ScopePicker> {
               if (_custom && !_loading) ...[
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
-                  child: TextField(
+                  child: ClearableSearchField(
                     decoration: const InputDecoration(
                       hintText: '筛源名 / 订阅名 / 分组名',
                       prefixIcon: Icon(Icons.search, size: 20),

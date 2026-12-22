@@ -1501,9 +1501,39 @@ class _DetailPageState extends State<DetailPage> {
                   if ((vod.year ?? '').isNotEmpty) vod.year!,
                   if ((vod.area ?? '').isNotEmpty) vod.area!,
                   if (vod.remarks.isNotEmpty) vod.remarks,
-                  if (tmdb != null && tmdb.rating > 0)
-                    '★ ${tmdb.rating.toStringAsFixed(1)}',
                 ].join(' · ');
+                // 参考式详情：头图渐隐融入底色、标题居中、
+                // 大胶囊播放、操作行；音频/评论占位不假装。
+                final heroUrl = allBackdrops.isNotEmpty
+                    ? allBackdrops.first
+                    : posterUrl;
+                final heroHeaders = vod.backdrops.contains(heroUrl)
+                    ? vod.picHeaders
+                    : const <String, String>{};
+                Widget detailAction(IconData icon, String label,
+                    bool active, VoidCallback onTap) {
+                  return GestureDetector(
+                    onTap: onTap,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        Icon(icon,
+                            size: 27,
+                            color: active
+                                ? cs.primary
+                                : cs.onSurfaceVariant),
+                        const SizedBox(height: 3),
+                        Text(label,
+                            style: TextStyle(
+                                fontSize: 11,
+                                color: active
+                                    ? cs.primary
+                                    : cs.onSurfaceVariant)),
+                      ]),
+                    ),
+                  );
+                }
+
                 final header = <Widget>[
                 if (_error != null)
                   Padding(
@@ -1511,148 +1541,171 @@ class _DetailPageState extends State<DetailPage> {
                     child: Text(_error!,
                         style: TextStyle(color: cs.error)),
                   ),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(14),
-                      child: posterUrl.isEmpty &&
-                              vod.coverVideoUrl.isEmpty
-                          ? Container(
-                              width: wide ? 160 : 118,
-                              height: wide ? 224 : 165,
-                              color: cs.surfaceContainerHighest,
-                              child: const Icon(Icons.movie_outlined,
-                                  size: 40),
-                            )
-                          : CoverImage(
-                              url: posterUrl,
-                              videoUrl: vod.coverVideoUrl,
-                              headers: posterHeaders,
-                              width: wide ? 160 : 118,
-                              height: wide ? 224 : 165,
-                              fit: BoxFit.cover,
-                              cacheWidth: 540,
-                              placeholder: SizedBox(
-                                  width: wide ? 160 : 118,
-                                  height: wide ? 224 : 165)),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          ExpandableTitle(vod.name,
-                              style: const TextStyle(
-                                  fontSize: 20,
-                                  height: 1.25,
-                                  fontWeight: FontWeight.w700)),
-                          const SizedBox(height: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: cs.primaryContainer,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(widget.site.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w600,
-                                    color: cs.onPrimaryContainer)),
-                          ),
-                          if (metaLine.isNotEmpty) ...[
-                            const SizedBox(height: 10),
-                            Text(metaLine,
-                                style: TextStyle(
-                                    fontSize: 14,
-                                    color: cs.onSurfaceVariant)),
-                          ],
-                          if (vod.episodes.isNotEmpty) ...[
-                            const SizedBox(height: 6),
-                            Text(
-                                _seasonGroups.length >= 2
-                                    ? '${vod.episodes.length} 条线路 · '
-                                        '共 ${_seasonGroups.length} 季 '
-                                        '$_allSeasonsEpCount 集'
-                                    : '${vod.episodes.length} 条线路 · $totalEps 个选集',
-                                style: TextStyle(
-                                    fontSize: 14,
-                                    color: cs.onSurfaceVariant)),
-                          ],
-                          if (tmdb != null && tmdb.genres.isNotEmpty) ...[
-                            const SizedBox(height: 6),
-                            Text(tmdb.genres.join(' / '),
-                                style: TextStyle(
-                                    fontSize: 13,
-                                    color: cs.onSurfaceVariant)),
-                          ],
+                Stack(children: [
+                  AspectRatio(
+                    aspectRatio: 0.82,
+                    child: ShaderMask(
+                      blendMode: BlendMode.dstIn,
+                      shaderCallback: (rect) => const LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Colors.white,
+                          Colors.white,
+                          Colors.transparent
                         ],
-                      ),
+                        stops: [0, 0.6, 1],
+                      ).createShader(rect),
+                      child: heroUrl.isEmpty && vod.coverVideoUrl.isEmpty
+                          ? Container(color: cs.surfaceContainerHighest)
+                          : CoverImage(
+                              url: heroUrl,
+                              videoUrl: vod.coverVideoUrl,
+                              headers: heroHeaders,
+                              fit: BoxFit.cover,
+                              cacheWidth: 1280,
+                              placeholder: Container(
+                                  color: cs.surfaceContainerHighest)),
                     ),
-                  ],
+                  ),
+                  Positioned(
+                    left: 24,
+                    right: 24,
+                    bottom: 4,
+                    child: ExpandableTitle(vod.name,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                            fontSize: 30,
+                            height: 1.2,
+                            fontWeight: FontWeight.w800,
+                            color: cs.onSurface)),
+                  ),
+                ]),
+                const SizedBox(height: 10),
+                Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: cs.primaryContainer,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(widget.site.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onPrimaryContainer)),
+                  ),
                 ),
+                if (metaLine.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Text(metaLine,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontSize: 15, color: cs.onSurface)),
+                ],
+                if (tmdb != null && tmdb.genres.isNotEmpty) ...[
+                  const SizedBox(height: 5),
+                  Text(tmdb.genres.join(' · '),
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontSize: 15, color: cs.onSurface)),
+                ],
+                if (vod.episodes.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                      _seasonGroups.length >= 2
+                          ? '${vod.episodes.length} 条线路 · '
+                              '共 ${_seasonGroups.length} 季 '
+                              '$_allSeasonsEpCount 集'
+                          : '${vod.episodes.length} 条线路 · $totalEps 个选集',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                          fontSize: 13, color: cs.onSurfaceVariant)),
+                ],
                 const SizedBox(height: 18),
+                FilledButton.icon(
+                  onPressed: vod.episodes.isEmpty
+                      ? null
+                      : () => _play(contLine, contEp),
+                  style: FilledButton.styleFrom(
+                    // 参考界面：白底黑字大胶囊（浅色加阴影分界）
+                    backgroundColor: Colors.white,
+                    foregroundColor: Colors.black87,
+                    elevation:
+                        Theme.of(context).brightness == Brightness.dark
+                            ? 0
+                            : 2,
+                    shadowColor: Colors.black26,
+                    minimumSize: const Size.fromHeight(56),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(28)),
+                    textStyle: const TextStyle(
+                        fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                  icon: const Icon(Icons.play_arrow, size: 22),
+                  label: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(vod.episodes.isEmpty
+                        ? '暂无选集'
+                        : _continueLabel(contPos, contDuration)),
+                  ),
+                ),
+                const SizedBox(height: 16),
                 Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Expanded(
-                      child: FilledButton.icon(
-                        onPressed: vod.episodes.isEmpty
-                            ? null
-                            : () => _play(contLine, contEp),
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(0, 48),
-                          padding: const EdgeInsets.symmetric(vertical: 0),
-                          shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(24)),
-                          textStyle: const TextStyle(
-                              fontSize: 15, fontWeight: FontWeight.w700),
-                        ),
-                        icon: const Icon(Icons.play_arrow, size: 20),
-                        label: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(vod.episodes.isEmpty
-                              ? '暂无选集'
-                              : _continueLabel(contPos, contDuration)),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    FilledButton.tonalIcon(
-                      onPressed: () async {
-                        final now = await Store.toggleFavorite(_favorite);
-                        if (!mounted) return;
-                        setState(() => _fav = now);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(
-                                content:
-                                    Text(now ? '已收藏' : '已取消收藏')));
-                      },
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 48),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 0),
-                        shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(24)),
-                        textStyle: const TextStyle(fontSize: 15),
-                      ),
-                      icon: Icon(
-                          _fav ? Icons.favorite : Icons.favorite_border,
-                          size: 20),
-                      label: const Text('收藏'),
-                    ),
+                    detailAction(
+                        Icons.replay_circle_filled_outlined, '重播', false,
+                        () {
+                      if (vod.episodes.isNotEmpty) {
+                        _play(contLine, 0);
+                      }
+                    }),
+                    detailAction(
+                        _watchedAll
+                            ? Icons.check_circle
+                            : Icons.check_circle_outline,
+                        '已看',
+                        _watchedAll,
+                        _markWatchedAll),
+                    detailAction(
+                        _fav ? Icons.favorite : Icons.favorite_border,
+                        '收藏',
+                        _fav, () async {
+                      final now = await Store.toggleFavorite(_favorite);
+                      if (!mounted) return;
+                      setState(() => _fav = now);
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                          content:
+                              Text(now ? '已收藏' : '已取消收藏')));
+                    }),
+                    detailAction(
+                        _watch ? Icons.bookmark : Icons.bookmark_border,
+                        '待看',
+                        _watch, () async {
+                      final now = await Store.toggleWatchlist(_favorite);
+                      if (!mounted) return;
+                      setState(() => _watch = now);
+                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                          content:
+                              Text(now ? '已加入待看' : '已移出待看')));
+                    }),
+                    detailAction(Icons.headphones_outlined, '音频', false,
+                        () => ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                                content: Text('播放时在音轨菜单切换')))),
+                    detailAction(Icons.chat_bubble_outline, '评论', false,
+                        () => ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('暂无评论')))),
                   ],
                 ),
                 if (overview.isNotEmpty ||
                     (vod.director ?? '').isNotEmpty ||
                     (vod.actor ?? '').isNotEmpty) ...[
-                  const SizedBox(height: 22),
-                  const Text('剧情简介',
-                      style:
-                          TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-                  const SizedBox(height: 8),
+                  const SizedBox(height: 18),
                   if ((vod.director ?? '').isNotEmpty)
                     Text('导演：${vod.director}',
                         style: TextStyle(color: cs.onSurfaceVariant)),
@@ -1683,6 +1736,17 @@ class _DetailPageState extends State<DetailPage> {
                       ),
                   ],
                 ],
+                if (tmdb != null && tmdb.rating > 0) ...[
+                  const SizedBox(height: 14),
+                  Center(
+                    child: Text(
+                        'TMDB ${tmdb.rating.toStringAsFixed(1)}',
+                        style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurface)),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
@@ -1708,11 +1772,11 @@ class _DetailPageState extends State<DetailPage> {
                 ),
                 if (tmdb != null && tmdb.cast.isNotEmpty) ...[
                   const SizedBox(height: 16),
-                  Text('演员表',
+                  Text('演职人员',
                       style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 8),
                   SizedBox(
-                    height: 118,
+                    height: 150,
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
                       itemCount: tmdb.cast.length,
@@ -1720,27 +1784,27 @@ class _DetailPageState extends State<DetailPage> {
                       itemBuilder: (ctx, i) {
                         final c = tmdb.cast[i];
                         return SizedBox(
-                          width: 64,
+                          width: 96,
                           child: Column(
                             children: [
                               ClipRRect(
                                 borderRadius: BorderRadius.circular(32),
                                 child: c.avatarUrl.isEmpty
                                     ? Container(
-                                        width: 64,
-                                        height: 64,
+                                        width: 96,
+                                        height: 96,
                                         color: Colors.white10,
                                         child: const Icon(Icons.person_outline),
                                       )
                                     : CoverImage(
                                         url: c.avatarUrl,
-                                        width: 64,
-                                        height: 64,
+                                        width: 96,
+                                        height: 96,
                                         fit: BoxFit.cover,
-                                        cacheWidth: 185,
+                                        cacheWidth: 240,
                                         placeholder: Container(
-                                          width: 64,
-                                          height: 64,
+                                          width: 96,
+                                          height: 96,
                                           color: Colors.white10,
                                           child:
                                               const Icon(Icons.person_outline),
@@ -2499,7 +2563,8 @@ class _CrossSourceSheetState extends State<_CrossSourceSheet> {
     final cmsQ = <Site>[], pluginQ = <Site>[], pyQ = <Site>[];
     for (final site in sites) {
       final api = site.api.trim().toLowerCase();
-      if (site.type == 3 && api.endsWith('.py')) {
+      if (site.type == 3 &&
+          api.split('?').first.split('#').first.endsWith('.py')) {
         pyQ.add(site);
       } else if (site.type >= 3) {
         pluginQ.add(site);

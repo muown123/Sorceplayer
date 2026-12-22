@@ -5,6 +5,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:crypto/crypto.dart' show sha256;
 
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -16,8 +17,10 @@ import '../services/icon_library.dart';
 import '../services/library_instances.dart';
 import '../services/source_config.dart';
 import '../services/store.dart';
+import '../services/tmdb.dart';
 import '../services/tvbox.dart';
 import '../widgets/breathing_dot.dart';
+import '../widgets/clearable_search_field.dart';
 import '../widgets/cloud_icons.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/expandable_title.dart';
@@ -598,7 +601,30 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     ].take(10).toList();
   }
 
+  final _carouselPrefetched = <String>{};
+
+  /// 预加载当前页之后 3 张 + 前 1 张轮播图到磁盘缓存（低优先
+  /// 不抢可见封面并发）：自动轮播 5 秒一翻，旧实现翻到才开始
+  /// 下大图，每张都慢。已排过的 URL 不重复排。
+  void _prefetchCarousel() {
+    final items = _carouselItems;
+    if (items.length < 2) return;
+    final urls = <({String url, Map<String, String> headers})>[];
+    for (final off in [1, 2, 3, -1]) {
+      final it = items[(_carouselPage + off) % items.length];
+      final u = _carouselHdUrl(
+          it.backdrop.isNotEmpty ? it.backdrop : it.poster);
+      if (u.isNotEmpty && _carouselPrefetched.add(u)) {
+        urls.add((url: u, headers: const <String, String>{}));
+      }
+    }
+    if (urls.isNotEmpty) {
+      CoverImage.prefetchAll(urls, concurrency: 2);
+    }
+  }
+
   void _armCarousel() {
+    _prefetchCarousel();
     _carouselTimer?.cancel();
     if (_carouselItems.length < 2) return;
     _carouselTimer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -857,14 +883,33 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     final quota = inst.quotaTotal > 0
         ? LibraryInstances.formatQuota(inst.quotaUsed, inst.quotaTotal)
         : '已登录';
-    final loginText = LibraryInstances.formatLoginTime(inst.lastLoginMs);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tint = brandIconColors[iconKey] ?? cs.primary;
+    final timeText = _relativeTime(
+        inst.lastOpenedMs > 0 ? inst.lastOpenedMs : inst.lastLoginMs);
     return GestureDetector(
       onTap: () => _openInstance(inst),
       child: Container(
         padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
         decoration: BoxDecoration(
-          color: cs.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(26),
+          gradient: RadialGradient(
+            center: const Alignment(0.85, -0.75),
+            radius: 1.5,
+            colors: dark
+                ? [
+                    Color.alphaBlend(
+                        tint.withValues(alpha: 0.48),
+                        const Color(0xFF141516)),
+                    Color.alphaBlend(
+                        tint.withValues(alpha: 0.14),
+                        const Color(0xFF1B1C1E)),
+                  ]
+                : [
+                    Color.alphaBlend(tint.withValues(alpha: 0.30), Colors.white),
+                    Color.alphaBlend(tint.withValues(alpha: 0.05), Colors.white),
+                  ],
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -877,7 +922,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                            fontSize: 15,
+                            fontSize: 14,
                             height: 1.15,
                             fontWeight: FontWeight.w700)),
                   ),
@@ -903,32 +948,27 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
             // 多账号实例卡同内置已登录网盘：小字显示容量 +
             // 最近登录时间（无容量快照/无登录记录不编造），
             // 11.5 号贴卡底，不显示类型/最近打开/未打开。
-            if (loginText.isNotEmpty && quota != '已登录') ...[
+            if (quota != '已登录') ...[
               Text(quota,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style:
-                      TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+                      TextStyle(fontSize: 10.5, color: cs.onSurfaceVariant)),
               const SizedBox(height: 2),
             ],
             Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
               Expanded(
-                child: Text(loginText.isEmpty ? quota : loginText,
+                child: Text(quota == '已登录' ? quota : inst.typeLabel,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style:
-                        TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+                        TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
               ),
-              const SizedBox(width: 2),
-              InkWell(
-                onTap: () => _instanceMenu(inst),
-                borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding: const EdgeInsets.all(2),
-                  child: Icon(Icons.more_horiz,
-                      size: 18, color: cs.onSurfaceVariant),
-                ),
-              ),
+              // ⋯ 取消：原位置放上次打开/登录时间，菜单靠长按。
+              if (timeText.isNotEmpty)
+                Text(timeText,
+                    style:
+                        TextStyle(fontSize: 11, color: cs.onSurfaceVariant)),
             ]),
           ],
         ),
@@ -1028,7 +1068,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       final oldEntry =
           _servers.where((e) => e.server == r.server).firstOrNull;
       final entry = (oldEntry ??
-              EmbyServer(name: name, server: r.server, remark: r.remark))
+              EmbyServer(
+                  name: name,
+                  server: r.server,
+                  remark: r.remark,
+                  addedAtMs: DateTime.now().millisecondsSinceEpoch))
           .copyWith(name: name, remark: r.remark);
       final servers = [
         for (final e in _servers)
@@ -1156,10 +1200,13 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         color: (dark
                                 ? const Color(0xFF242428)
                                 : Colors.white)
-                            .withValues(alpha: dark ? 0.78 : 0.72),
+                            .withValues(alpha: dark ? 0.72 : 0.66),
                         borderRadius: BorderRadius.circular(28),
                         border: Border.all(
-                            color: fg.withValues(alpha: 0.10)),
+                            color: dark
+                                ? Colors.white.withValues(alpha: 0.22)
+                                : Colors.white.withValues(alpha: 0.9),
+                            width: 0.8),
                       ),
                       child: ListView(
                         shrinkWrap: true,
@@ -1371,7 +1418,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
         final ctl = TextEditingController();
         return AlertDialog(
           title: const Text('搜索 Emby'),
-          content: TextField(
+          content: ClearableSearchField(
             controller: ctl,
             autofocus: true,
             decoration: const InputDecoration(hintText: '片名'),
@@ -1410,7 +1457,10 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _img(String url, {BoxFit fit = BoxFit.cover, int cacheWidth = 600}) {
+  Widget _img(String url,
+      {BoxFit fit = BoxFit.cover,
+      int cacheWidth = 600,
+      Widget? placeholder}) {
     return CoverImage(
       url: url,
       fit: fit,
@@ -1418,7 +1468,8 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       // Emby 封面已按尺寸下发，再后台升一档是双份下载
       // 抢并发，网格封面慢的主因之一。
       hdUpgrade: false,
-      placeholder: Container(
+      placeholder: placeholder ??
+          Container(
         color: const Color(0xFF2A2A2E),
         child: const Center(
             child: Icon(Icons.movie_outlined, color: Colors.white38, size: 36)),
@@ -1530,10 +1581,12 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
     }
     final q = Map<String, String>.from(uri.queryParameters);
     final cur = int.tryParse(q['maxWidth'] ?? '') ?? 0;
-    final target = cur >= 1000 ? 1920 : 900;
-    if (cur > 0 && cur < target) q['maxWidth'] = '$target';
-    final qual = int.tryParse(q['quality'] ?? '') ?? 0;
-    if (qual > 0 && qual < 90) q['quality'] = '90';
+    // 2026-12-22 加载慢：1920/q90 单张常 400-800KB 且服务器
+    // 要现缩放，轮播显示宽约 390pt，1440/q85 像素少 44%、
+    // 体积约减半，叠标题/渐变后清晰度差别看不出。
+    final target = cur >= 1000 ? 1440 : 720;
+    if (cur > 0 && cur != target) q['maxWidth'] = '$target';
+    if (q.containsKey('quality')) q['quality'] = '85';
     return uri.replace(queryParameters: q).toString();
   }
 
@@ -1550,6 +1603,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
           onPageChanged: (page) {
             setState(() => _carouselPage = page);
             _savePosition();
+            _prefetchCarousel();
           },
           itemBuilder: (_, idx) {
             final item = items[idx];
@@ -1566,15 +1620,31 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                     colors: [Colors.white, Colors.white, Colors.transparent],
                     stops: [0, 0.55, 1],
                   ).createShader(rect),
-                  // 轮播大图要高清：backdrop 源 URL 只下发
-                  // 1280/q80，全屏高裁切不够，轮播处抬到
-                  // 1920/q90（poster 兜底 400 抬 900），
-                  // 其他小卡仍用原尺寸不浪费流量。
-                  child: _img(
-                      _carouselHdUrl(item.backdrop.isNotEmpty
-                          ? item.backdrop
-                          : item.poster),
-                      cacheWidth: 1920),
+                  // 渐进显示：poster 已被下方横排卡下过（同 URL
+                  // 磁盘缓存命中），先模糊铺底即时上屏，backdrop
+                  // 1440/q85 到达后盖上，不再整块黑等大图。
+                  child: Stack(fit: StackFit.expand, children: [
+                    if (item.backdrop.isNotEmpty && item.poster.isNotEmpty)
+                      RepaintBoundary(
+                        child: Transform.scale(
+                        scale: 1.08,
+                        child: ImageFiltered(
+                          imageFilter:
+                              ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                          child: _img(item.poster,
+                              cacheWidth: 480,
+                              placeholder:
+                                  const ColoredBox(color: Color(0xFF2A2A2E))),
+                        ),
+                        ),
+                      ),
+                    _img(
+                        _carouselHdUrl(item.backdrop.isNotEmpty
+                            ? item.backdrop
+                            : item.poster),
+                        cacheWidth: 1440,
+                        placeholder: const SizedBox.expand()),
+                  ]),
                 ),
                 DecoratedBox(
                   decoration: BoxDecoration(
@@ -1742,9 +1812,24 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
               height: 44,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: cs.surface.withValues(alpha: 0.55),
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: cs.brightness == Brightness.dark
+                      ? [
+                          Colors.white.withValues(alpha: 0.20),
+                          Colors.white.withValues(alpha: 0.10),
+                        ]
+                      : [
+                          Colors.white.withValues(alpha: 0.78),
+                          Colors.white.withValues(alpha: 0.52),
+                        ],
+                ),
                 border: Border.all(
-                    color: cs.outlineVariant.withValues(alpha: 0.45)),
+                    color: cs.brightness == Brightness.dark
+                        ? Colors.white.withValues(alpha: 0.34)
+                        : Colors.white.withValues(alpha: 0.95),
+                    width: 0.8),
               ),
               child: Icon(icon, size: 22, color: iconColor),
             ),
@@ -1829,6 +1914,14 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
       _entered = true;
     });
     Store.saveEmbyCurrent(s.server);
+    // 记上次打开时间（卡片右下显示；没打开过显示添加/登录时间）。
+    final opened = s.copyWith(
+        lastOpenedAtMs: DateTime.now().millisecondsSinceEpoch);
+    _servers = [
+      for (final e in _servers) e.server == s.server ? opened : e
+    ];
+    _current = opened;
+    await Store.saveEmbyServers(_servers);
     await _loadHome();
   }
 
@@ -1855,7 +1948,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
   }
 
   String _relativeTime(int ms) {
-    if (ms <= 0) return '未播放';
+    if (ms <= 0) return '';
     final diff = DateTime.now().millisecondsSinceEpoch - ms;
     if (diff < 60 * 1000) return '刚刚';
     if (diff < 3600 * 1000) return '${diff ~/ (60 * 1000)}分钟前';
@@ -1876,7 +1969,11 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
 
   Widget _serverCard(EmbyServer s) {
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final tint = _serverColor(s);
+    // 图标周边按图标颜色渐变：默认 Emby 绿标用绿色，
+    // 自定义图标/颜色用服务器色调。
+    final tint = (s.icon.isEmpty && s.color == 0)
+        ? const Color(0xFF1FA855)
+        : _serverColor(s);
     final online = _online[s.server];
     final backups = _backupCounts[s.server] ?? 0;
     final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
@@ -1892,23 +1989,23 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
           padding: const EdgeInsets.fromLTRB(16, 14, 14, 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(26),
-            gradient: LinearGradient(
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
+            gradient: RadialGradient(
+              center: const Alignment(0.85, -0.75),
+              radius: 1.5,
               colors: dark
                   ? [
                       Color.alphaBlend(
-                          tint.withValues(alpha: 0.16),
-                          const Color(0xFF1B1C1E)),
-                      Color.alphaBlend(
-                          tint.withValues(alpha: 0.42),
+                          tint.withValues(alpha: 0.48),
                           const Color(0xFF141516)),
+                      Color.alphaBlend(
+                          tint.withValues(alpha: 0.14),
+                          const Color(0xFF1B1C1E)),
                     ]
                   : [
                       Color.alphaBlend(
-                          tint.withValues(alpha: 0.10), Colors.white),
+                          tint.withValues(alpha: 0.30), Colors.white),
                       Color.alphaBlend(
-                          tint.withValues(alpha: 0.22), Colors.white),
+                          tint.withValues(alpha: 0.05), Colors.white),
                     ],
             ),
             border: s.server == _current?.server
@@ -1930,7 +2027,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                                 color: fg,
-                                fontSize: 17,
+                                fontSize: 15,
                                 height: 1.15,
                                 fontWeight: FontWeight.w600)),
                       ),
@@ -1978,15 +2075,15 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
               ),
               const Spacer(),
               Row(children: [
-                Icon(Icons.movie_outlined, size: 16, color: sub),
+                Icon(Icons.movie_outlined, size: 14, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.movieCount),
-                    style: TextStyle(color: sub, fontSize: 13.5)),
+                    style: TextStyle(color: sub, fontSize: 12)),
                 const SizedBox(width: 14),
-                Icon(Icons.live_tv_outlined, size: 16, color: sub),
+                Icon(Icons.live_tv_outlined, size: 14, color: sub),
                 const SizedBox(width: 4),
                 Text(countText(s.seriesCount),
-                    style: TextStyle(color: sub, fontSize: 13.5)),
+                    style: TextStyle(color: sub, fontSize: 12)),
               ]),
               const SizedBox(height: 2),
               Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
@@ -1994,19 +2091,18 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                   child: Text(backups > 0 ? '主线路 · 备用$backups' : '主线路',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: sub, fontSize: 12.5)),
+                      style: TextStyle(color: sub, fontSize: 11)),
                 ),
-                Text(_relativeTime(_lastPlayedMs(s)),
-                    style: TextStyle(color: sub, fontSize: 12.5)),
-                const SizedBox(width: 2),
-                InkWell(
-                  onTap: () => _serverMenu(s),
-                  borderRadius: BorderRadius.circular(12),
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: Icon(Icons.more_horiz, size: 18, color: sub),
-                  ),
-                ),
+                // ⋯ 取消（2026-12-22）：原位置放时间——上次
+                // 打开优先，没打开过显示添加/登录时间，存量
+                // 无记录退到上次播放，都没有不显示。菜单靠长按。
+                Text(
+                    _relativeTime(s.lastOpenedAtMs > 0
+                        ? s.lastOpenedAtMs
+                        : (s.addedAtMs > 0
+                            ? s.addedAtMs
+                            : _lastPlayedMs(s))),
+                    style: TextStyle(color: sub, fontSize: 11)),
               ]),
             ],
           ),
@@ -2582,8 +2678,8 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                         imageFilter:
                             ImageFilter.blur(sigmaX: 60, sigmaY: 60),
                         child: CoverImage(
-                          url: _carouselItems[_carouselPage.clamp(
-                                      0, _carouselItems.length - 1)]
+                          url: _carouselHdUrl(_carouselItems[_carouselPage
+                                      .clamp(0, _carouselItems.length - 1)]
                                   .backdrop
                                   .isNotEmpty
                               ? _carouselItems[_carouselPage.clamp(
@@ -2591,7 +2687,7 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                                   .backdrop
                               : _carouselItems[_carouselPage.clamp(
                                       0, _carouselItems.length - 1)]
-                                  .poster,
+                                  .poster),
                           cacheWidth: 160,
                           hdUpgrade: false,
                           placeholder: Container(
@@ -2762,10 +2858,25 @@ class _EmbyPageState extends State<EmbyPage> with WidgetsBindingObserver {
                     height: 36,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                     decoration: BoxDecoration(
-                      color: cs.surface.withValues(alpha: 0.55),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: cs.brightness == Brightness.dark
+                            ? [
+                                Colors.white.withValues(alpha: 0.20),
+                                Colors.white.withValues(alpha: 0.10),
+                              ]
+                            : [
+                                Colors.white.withValues(alpha: 0.78),
+                                Colors.white.withValues(alpha: 0.52),
+                              ],
+                      ),
                       borderRadius: BorderRadius.circular(18),
                       border: Border.all(
-                          color: cs.outlineVariant.withValues(alpha: 0.45)),
+                          color: cs.brightness == Brightness.dark
+                              ? Colors.white.withValues(alpha: 0.34)
+                              : Colors.white.withValues(alpha: 0.95),
+                          width: 0.8),
                     ),
                     child: Row(mainAxisSize: MainAxisSize.min, children: [
                       if (_current != null)
@@ -3152,6 +3263,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
   bool _watch = false;
   bool _played = false;
   bool _overviewExpanded = false;
+  double _tmdbRating = 0; // TMDB API 补的评分（0=无数据源）
   final _epScroll = ScrollController();
   final _pageScroll = ScrollController();
   bool _scrolledPastCover = false;
@@ -3215,6 +3327,22 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           : d.item.id;
       final media = await widget.spider.mediaInfo(mediaId);
       if (mounted) setState(() => _media = media);
+      // 多平台评分行：TMDB 分从 TMDB API 补（有 ProviderIds
+      // 的 Tmdb id 直查，没有按标题刮）；无 key/无匹配保持 0，
+      // 评分行只显示 Emby 社区分/烂番茄，不编造 IMDb/豆瓣分。
+      final tmdbId = int.tryParse(
+              d.item.providerIds['Tmdb'] ??
+                  d.item.providerIds['tmdb'] ??
+                  '') ??
+          0;
+      final info = tmdbId > 0
+          ? await Tmdb.detailById(
+              tmdbId, d.item.isSeries ? 'tv' : 'movie')
+          : await Tmdb.scrape(d.item.name,
+              year: d.item.year?.toString());
+      if (mounted && info != null && info.rating > 0) {
+        setState(() => _tmdbRating = info.rating);
+      }
     } catch (e) {
       if (mounted) {
         setState(
@@ -3255,6 +3383,69 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           ];
     // 点播放立刻进播放页：候选链在页内解析（转圈+提示），
     // 不在详情页等 PlaybackInfo 返回才跳转。
+    // 选集面板卡片：剧照 + S01E01 第x集 + 分辨率/帧率/时长/大小，
+    // 有什么显示什么（服务器没给的字段不编造）。
+    String epInfo(EmbyItem e) {
+      String fmtDur(int sec) {
+        final h = sec ~/ 3600, m = (sec % 3600) ~/ 60, r = sec % 60;
+        final mm = h > 0 ? m.toString().padLeft(2, '0') : '$m';
+        return '${h > 0 ? '$h:' : ''}$mm:${r.toString().padLeft(2, '0')}';
+      }
+      String fmtSize(int b) {
+        if (b >= 1024 * 1024 * 1024) {
+          return '${(b / (1024 * 1024 * 1024)).toStringAsFixed(2)}G';
+        }
+        if (b >= 1024 * 1024) {
+          return '${(b / (1024 * 1024)).round()}M';
+        }
+        return '';
+      }
+      final res = e.videoWidth > 0
+          ? '${e.videoWidth > e.videoHeight ? e.videoWidth : e.videoHeight}P'
+          : '';
+      return [
+        if (res.isNotEmpty) res,
+        if (e.frameRate > 0) '${e.frameRate.round()}FPS',
+        if (e.runtimeSec > 0) fmtDur(e.runtimeSec),
+        if (fmtSize(e.fileSizeBytes).isNotEmpty) fmtSize(e.fileSizeBytes),
+      ].join(' · ');
+    }
+    final episodeCards = seasons.isEmpty
+        ? [
+            [
+              (
+                image: _item.still.isNotEmpty ? _item.still : _item.backdrop,
+                title: _item.name,
+                info: epInfo(_item),
+              )
+            ]
+          ]
+        : [
+            for (var si = 0; si < seasons.length; si++)
+              [
+                for (final e in seasons[si].episodes)
+                  (
+                    image: e.still,
+                    title: () {
+                      final seasonNo =
+                          e.parentIndexNumber > 0 ? e.parentIndexNumber : si + 1;
+                      final epNo = e.indexNumber;
+                      if (epNo <= 0) return e.name;
+                      final base =
+                          'S${seasonNo.toString().padLeft(2, '0')}E${epNo.toString().padLeft(2, '0')} 第 $epNo 集';
+                      // 集名是真标题（非「第x集/Episode x」套话）才附上
+                      final generic = RegExp(
+                              r'^(第\s*\d+\s*[集话]|episode\s*\d+|ep\.?\s*\d+)$',
+                              caseSensitive: false)
+                          .hasMatch(e.name.trim());
+                      return generic || e.name.trim().isEmpty
+                          ? base
+                          : '$base · ${e.name.trim()}';
+                    }(),
+                    info: epInfo(e),
+                  ),
+              ],
+          ];
     Store.touchEmbyPlayed(widget.server.server);
     await Navigator.push(
       context,
@@ -3266,6 +3457,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           pic: _item.poster,
           sourceName: widget.server.name,
           lines: lines,
+          episodeCards: episodeCards,
           lineIndex: seasonIdx,
           episodeIndex: epIdx,
           resolver: (line, epName, rawId) async {
@@ -3370,7 +3562,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
         padding: const EdgeInsets.symmetric(horizontal: 18),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
         Icon(icon,
-            size: 27, color: active ? cs.primary : Colors.white70),
+            size: 27, color: active ? cs.primary : cs.onSurfaceVariant),
         const SizedBox(height: 3),
         // 来源按钮直接显示服务器名，长名限宽省略+缩小字号不撑破布局
         ConstrainedBox(
@@ -3381,7 +3573,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
               textAlign: TextAlign.center,
               style: TextStyle(
                   fontSize: label.length > 6 ? 10 : 11,
-                  color: active ? cs.primary : Colors.white54)),
+                  color: active ? cs.primary : cs.onSurfaceVariant)),
         ),
         ]),
       ),
@@ -3431,6 +3623,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                 : ep.name,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+                color: Theme.of(context).colorScheme.onSurface),
           ),
           if (ep.overview.isNotEmpty)
             Padding(
@@ -3501,10 +3695,13 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
         (v) => 'https://thetvdb.com/dereferrer/series/$v');
     if (links.isEmpty) return const [];
     return [
-      const Padding(
-        padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 24, 20, 10),
         child: Text('链接',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+            style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+                color: Theme.of(context).colorScheme.onSurface)),
       ),
       SizedBox(
         height: 40,
@@ -3621,7 +3818,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             Row(children: [
               Icon(icon, size: 20),
               const SizedBox(width: 8),
-              Text(label, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              Text(label, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: Theme.of(context).colorScheme.onSurface)),
               if (st.isDefault) ...[const SizedBox(width: 8), const Icon(Icons.check, size: 18)],
             ]),
             const SizedBox(height: 10),
@@ -3629,7 +3826,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 3),
                 child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  SizedBox(width: 64, child: Text(r.$1, maxLines: 1, style: const TextStyle(fontSize: 13))),
+                  SizedBox(width: 64, child: Text(r.$1, maxLines: 1, style: TextStyle(fontSize: 13, color: Theme.of(context).colorScheme.onSurface))),
                   const SizedBox(width: 8),
                   Expanded(child: Text(r.$2, style: TextStyle(fontSize: 13, color: Theme.of(context).colorScheme.onSurfaceVariant))),
                 ]),
@@ -3644,10 +3841,13 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
     // 大字号/长值时标签换行、底部行被裁、音频卡被挤出屏外。
     // 改全宽纵排、高度随内容，标签定宽不换行。
     return [
-      const Padding(
-        padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 24, 20, 10),
         child: Text('媒体信息',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
+            style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+                color: Theme.of(context).colorScheme.onSurface)),
       ),
       SingleChildScrollView(
         scrollDirection: Axis.horizontal,
@@ -3755,7 +3955,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('搜索 Emby'),
-        content: TextField(
+        content: ClearableSearchField(
           controller: ctl,
           autofocus: true,
           decoration: const InputDecoration(hintText: '片名'),
@@ -3784,12 +3984,17 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    // 参考图深/浅两版：底色随主题，头图渐隐融入底色，
+    // 文字色随主题（旧版强制深底，浅色模式黑字压深底）。
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final base = dark ? const Color(0xFF262A3D) : cs.surface;
+    final fg = dark ? Colors.white : const Color(0xFF1A1C1E);
     final seasons = _detail?.seasons ?? const [];
     final seasonIdx =
         seasons.isEmpty ? 0 : _seasonIndex.clamp(0, seasons.length - 1);
     final resumeItem = _resumeItem;
     return Scaffold(
-      backgroundColor: const Color(0xFF262A3D),
+      backgroundColor: base,
       body: Stack(children: [
         // 全页背景：极模糊色彩（小图放大+大 sigma，只剩晕染
         // 无人物轮廓）+ 往下渐隐到页面深底色，简介/选集区
@@ -3804,12 +4009,12 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                       : _item.poster,
                   cacheWidth: 160,
                   hdUpgrade: false,
-                  placeholder: Container(color: const Color(0xFF262A3D))),
+                  placeholder: Container(color: base)),
             ),
           ),
           DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(
             begin: Alignment.topCenter, end: Alignment.bottomCenter,
-            colors: [const Color(0xFF262A3D).withValues(alpha: .35), const Color(0xFF262A3D).withValues(alpha: .88), const Color(0xFF262A3D)],
+            colors: [base.withValues(alpha: dark ? .35 : .15), base.withValues(alpha: .88), base],
             stops: const [0, .5, .8]))),
         ])),
         ListView(
@@ -3864,14 +4069,14 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                         placeholder: const SizedBox.shrink()))
                 else
                   ExpandableTitle(_item.name, textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w800, color: Colors.white)),
+                      style: TextStyle(fontSize: 34, fontWeight: FontWeight.w800, color: fg)),
                 if (_item.officialRating.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Container(padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1),
-                    decoration: BoxDecoration(border: Border.all(color: Colors.white70),
+                    decoration: BoxDecoration(border: Border.all(color: fg.withValues(alpha: .55)),
                         borderRadius: BorderRadius.circular(5)),
                     child: Text(_item.officialRating,
-                        style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600))),
+                        style: TextStyle(color: fg, fontSize: 12, fontWeight: FontWeight.w600))),
                 ],
               ]),
             ),
@@ -3886,14 +4091,14 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
               padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
               child: Text(_qualityLine,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 15, color: Colors.white)),
+                  style: TextStyle(fontSize: 15, color: fg)),
             ),
           if (_item.genres.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 5),
               child: Text(_item.genres.join(' · '),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white, fontSize: 15)),
+                  style: TextStyle(color: fg, fontSize: 15)),
             ),
           Padding(
             padding: const EdgeInsets.fromLTRB(28, 18, 28, 0),
@@ -3912,6 +4117,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                 // 参考界面：白底黑字大胶囊（浅色模式反过来）
                 backgroundColor: Colors.white,
                 foregroundColor: Colors.black87,
+                elevation: dark ? 0 : 2,
+                shadowColor: Colors.black26,
                 minimumSize: const Size.fromHeight(56),
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(28)),
@@ -3975,7 +4182,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                     overflow: _overviewExpanded
                         ? TextOverflow.visible
                         : TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 16, height: 1.45, color: Colors.white)),
+                    style: TextStyle(fontSize: 16, height: 1.45, color: fg)),
               ),
             ),
           // 参考界面：简介下居中显示观看进度百分比
@@ -3990,14 +4197,52 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                     '${(resumeItem.positionSec * 100 / resumeItem.runtimeSec).clamp(0, 100).round()}%'),
               ]),
             ),
-          if (_item.rating > 0 || _item.criticRating > 0)
-            Padding(padding: const EdgeInsets.fromLTRB(20, 14, 20, 0),
-              child: Wrap(spacing: 16, children: [
-                if (_item.rating > 0) Text('★ ${_item.rating.toStringAsFixed(1)}',
-                    style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
-                if (_item.criticRating > 0) Text('🍅 ${_item.criticRating.round()}%',
-                    style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
-              ])),
+          if (_tmdbRating > 0 ||
+              _item.rating > 0 ||
+              _item.criticRating > 0)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 14, 20, 0),
+              child: Wrap(
+                spacing: 18,
+                alignment: WrapAlignment.center,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (_tmdbRating > 0)
+                    Row(mainAxisSize: MainAxisSize.min, children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1),
+                        decoration: BoxDecoration(
+                            color: const Color(0xFF01B4E4),
+                            borderRadius: BorderRadius.circular(4)),
+                        child: const Text('TMDB',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800)),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(_tmdbRating.toStringAsFixed(1),
+                          style: TextStyle(
+                              color: fg,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600)),
+                    ])
+                  else if (_item.rating > 0)
+                    Text('★ ${_item.rating.toStringAsFixed(1)}',
+                        style: TextStyle(
+                            color: fg,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600)),
+                  if (_item.criticRating > 0)
+                    Text('🍅 ${_item.criticRating.round()}%',
+                        style: TextStyle(
+                            color: fg,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600)),
+                ],
+              ),
+            ),
           if (_detail == null && _error == null)
             const Padding(
               padding: EdgeInsets.all(36),
@@ -4016,8 +4261,10 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                   ],
                   child: Row(mainAxisSize: MainAxisSize.min, children: [
                     Text(seasons[seasonIdx].name,
-                        style: const TextStyle(
-                            fontSize: 19, fontWeight: FontWeight.w700)),
+                        style: TextStyle(
+                            fontSize: 19,
+                            fontWeight: FontWeight.w700,
+                            color: fg)),
                     const Icon(Icons.keyboard_arrow_down),
                   ]),
                 ),
@@ -4053,28 +4300,24 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             if (seasons[seasonIdx].episodes.length > 5)
               SizedBox(
                 height: 40,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  itemCount:
-                      (seasons[seasonIdx].episodes.length + 4) ~/ 5,
-                  separatorBuilder: (_, __) => const SizedBox(width: 10),
-                  itemBuilder: (_, i) {
-                    final total = seasons[seasonIdx].episodes.length;
-                    final from = i * 5 + 1;
-                    final to = (i * 5 + 5).clamp(0, total);
-                    return ChoiceChip(
-                      label: Text('$from-$to'),
-                      selected: _epRange == i,
-                      onSelected: (_) {
-                        setState(() => _epRange = i);
-                        if (_epScroll.hasClients) {
-                          _epScroll.animateTo(i * 5 * 262.0,
-                              duration: const Duration(milliseconds: 350),
-                              curve: Curves.easeOut);
-                        }
-                      },
-                    );
+                child: LiquidChipRow(
+                  labels: [
+                    for (var i = 0;
+                        i < (seasons[seasonIdx].episodes.length + 4) ~/ 5;
+                        i++)
+                      '${i * 5 + 1}-${(i * 5 + 5).clamp(0, seasons[seasonIdx].episodes.length)}'
+                  ],
+                  selectedIndex: _epRange,
+                  spacing: 10,
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 20, vertical: 3),
+                  onTap: (i) {
+                    setState(() => _epRange = i);
+                    if (_epScroll.hasClients) {
+                      _epScroll.animateTo(i * 5 * 262.0,
+                          duration: const Duration(milliseconds: 350),
+                          curve: Curves.easeOut);
+                    }
                   },
                 ),
               ),
@@ -4096,7 +4339,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
               child: Text('演职人员',
-                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: Colors.white)),
+                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: fg)),
             ),
             SizedBox(
               height: 170,
@@ -4132,8 +4375,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                           Text(p.name,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style:
-                                  const TextStyle(fontWeight: FontWeight.w600)),
+                              style: TextStyle(
+                                  fontWeight: FontWeight.w600, color: fg)),
                           Text(p.role,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -4149,7 +4392,10 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
             const Padding(
               padding: EdgeInsets.fromLTRB(12, 24, 12, 10),
               child: Text('类似作品',
-                  style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700)),
+                  style: TextStyle(
+                      fontSize: 19,
+                      fontWeight: FontWeight.w700,
+                      color: fg)),
             ),
             LayoutBuilder(builder: (context, constraints) {
               const side = 12.0, gap = 12.0;
@@ -4239,8 +4485,8 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
                             Text(item.name,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                    fontWeight: FontWeight.w600)),
+                                style: TextStyle(
+                                    fontWeight: FontWeight.w600, color: fg)),
                             Text(item.year?.toString() ?? '',
                                 style: TextStyle(
                                     fontSize: 12, color: cs.onSurfaceVariant)),
@@ -4254,7 +4500,7 @@ class _EmbyDetailPageState extends State<EmbyDetailPage> {
           ],
           if (_item.backdrops.length > 1) ...[
             const Padding(padding: EdgeInsets.fromLTRB(20, 24, 20, 10),
-              child: Text('艺术图', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: Colors.white))),
+              child: Text('艺术图', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700, color: fg))),
             SizedBox(height: 150, child: ListView.separated(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 20),

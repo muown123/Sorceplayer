@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:flutter/rendering.dart';
 import 'package:gal/gal.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -642,24 +643,19 @@ class _PlatformLoginPageState extends State<PlatformLoginPage> {
             const SizedBox(height: 16),
           ],
           if (tabs.length > 1) ...[
-            Wrap(
-              spacing: 8,
-              children: [
-                for (var i = 0; i < tabs.length; i++)
-                  ChoiceChip(
-                    label: Text(tabs[i]),
-                    selected: _tab == i,
-                    onSelected: (_) {
-                      setState(() => _tab = i);
-                      if (i == 0) {
-                        _startQr();
-                      } else {
-                        _poll?.cancel();
-                        _setStatus('');
-                      }
-                    },
-                  ),
-              ],
+            LiquidChipRow(
+              labels: tabs,
+              selectedIndex: _tab,
+              padding: EdgeInsets.zero,
+              onTap: (i) {
+                setState(() => _tab = i);
+                if (i == 0) {
+                  _startQr();
+                } else {
+                  _poll?.cancel();
+                  _setStatus('');
+                }
+              },
             ),
             const SizedBox(height: 16),
           ],

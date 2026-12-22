@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import '../widgets/clearable_search_field.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../services/cloud_drives.dart';
@@ -475,7 +476,7 @@ class _ExtraDrivePageState extends State<ExtraDrivePage> {
               ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-              child: TextField(
+              child: ClearableSearchField(
                 decoration: InputDecoration(
                   hintText: '搜索',
                   prefixIcon: const Icon(Icons.search),

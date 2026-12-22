@@ -7,6 +7,7 @@ import '../services/source_router.dart';
 import '../services/store.dart';
 import '../services/tvbox.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/clearable_search_field.dart';
 
 /// 添加分区弹层的选择：本地数据源，或站点/Emby 栏目入口。
 enum _AddKind { local, siteCategory, rexModule, plugin, embyLibrary }
@@ -617,7 +618,7 @@ class _PickTypedSitePageState extends State<_PickTypedSitePage> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-            child: TextField(
+            child: ClearableSearchField(
               decoration: InputDecoration(
                 hintText: '搜索${_title.substring(1)}（共 ${_items.length} 个）',
                 prefixIcon: const Icon(Icons.search),

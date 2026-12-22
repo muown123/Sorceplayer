@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -227,14 +228,11 @@ class _BackupPageState extends State<BackupPage> {
                           v == true ? picked.add(s) : picked.remove(s)),
                     ),
                 const SizedBox(height: 8),
-                SegmentedButton<bool>(
-                  segments: const [
-                    ButtonSegment(value: false, label: Text('合并')),
-                    ButtonSegment(value: true, label: Text('覆盖')),
-                  ],
-                  selected: {overwrite},
-                  onSelectionChanged: (v) =>
-                      setLocal(() => overwrite = v.first),
+                LiquidSegmented<bool>(
+                  values: const [false, true],
+                  labels: const ['合并', '覆盖'],
+                  selected: overwrite,
+                  onChanged: (v) => setLocal(() => overwrite = v),
                 ),
                 const SizedBox(height: 8),
                 Text(

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/models.dart';
@@ -9,6 +10,7 @@ import '../services/cover_image.dart';
 import '../services/favorites.dart';
 import '../services/store.dart';
 import '../widgets/responsive.dart';
+import '../widgets/clearable_search_field.dart';
 import 'detail_page.dart';
 
 /// 「我的」观影记录页（参考映匣）：日历追剧 / 观看概览 / 历史热力 /
@@ -1319,7 +1321,7 @@ class _AddCalendarSheetState extends State<_AddCalendarSheet> {
             const Text('添加剧到日历',
                 style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
             const SizedBox(height: 12),
-            TextField(
+            ClearableSearchField(
               decoration: const InputDecoration(
                   hintText: '搜索收藏 / 历史里的剧',
                   prefixIcon: Icon(Icons.search),
@@ -1367,14 +1369,12 @@ class _AddCalendarSheetState extends State<_AddCalendarSheet> {
                     ),
             ),
             const SizedBox(height: 8),
-            Wrap(spacing: 8, children: [
-              for (var i = 0; i < 7; i++)
-                ChoiceChip(
-                  label: Text(_MyPageState._weekNames[i]),
-                  selected: _weekday == i + 1,
-                  onSelected: (_) => setState(() => _weekday = i + 1),
-                ),
-            ]),
+            LiquidChipRow(
+              labels: _MyPageState._weekNames,
+              selectedIndex: _weekday - 1,
+              padding: EdgeInsets.zero,
+              onTap: (i) => setState(() => _weekday = i + 1),
+            ),
             const SizedBox(height: 10),
             Row(children: [
               OutlinedButton.icon(

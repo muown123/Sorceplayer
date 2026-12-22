@@ -3,6 +3,7 @@ import 'dart:io';
 import '../services/cover_image.dart';
 
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import '../widgets/responsive.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 
@@ -740,12 +741,16 @@ class _VoiceSettingsPageState extends State<VoiceSettingsPage> {
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        for (final p in aiTtsProviders)
-                          ChoiceChip(
-                            label: Text(p.label),
-                            selected: p.id == _providerId,
-                            onSelected: (_) => _switchProvider(p.id),
-                          ),
+                        LiquidChipRow(
+                          labels: [
+                            for (final p in aiTtsProviders) p.label
+                          ],
+                          selectedIndex: aiTtsProviders
+                              .indexWhere((p) => p.id == _providerId),
+                          padding: EdgeInsets.zero,
+                          onTap: (i) =>
+                              _switchProvider(aiTtsProviders[i].id),
+                        ),
                       ],
                     ),
                   ),

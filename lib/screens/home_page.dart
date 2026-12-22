@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart'
     show FilePickerResult, FileType, PlatformFile;
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import '../widgets/responsive.dart';
+import '../widgets/clearable_search_field.dart';
 import '../widgets/confirm_delete.dart';
 import '../widgets/option_sheet.dart';
 import '../widgets/swipe_delete.dart';
@@ -20,6 +23,7 @@ import '../services/source_check_schedule.dart';
 import '../services/store.dart';
 import '../services/media_sources.dart';
 import '../services/source_detect.dart';
+import '../services/source_times.dart';
 import '../services/zip_import.dart';
 import '../services/tvbox.dart';
 import '../services/jar_hint.dart';
@@ -27,12 +31,15 @@ import '../services/local_files.dart';
 import '../services/link_extract.dart';
 import 'audiobook_page.dart';
 import 'detail_page.dart';
+import 'export_subscription_page.dart';
 import 'group_picker.dart';
 import 'html_page.dart';
 import 'live_page.dart';
 import 'local_media_page.dart';
 import 'media_pages.dart';
 import 'name_remark_dialog.dart';
+import 'plugin_page.dart';
+import '../services/plugin_registry.dart';
 import 'settings_page.dart';
 import 'source_config_page.dart';
 import '../services/source_config.dart';
@@ -65,6 +72,41 @@ class _HomePageState extends State<HomePage> {
   bool? _batchOverwriteAll;
   final Set<String> _approvedOverwrite = {};
   String _lastToast = '';
+
+  // 乐观添加后台识别：保存串行链（并发完成不互相覆盖落盘）、
+  // 识别并发闸门（最多 4 个同时拉取）、重复弹窗串行链
+  // （批量后台完成时不叠多个覆盖弹窗）。
+  Future<void> _saveChain = Future<void>.value();
+  Future<void> _askChain = Future<void>.value();
+  int _addRunning = 0;
+  final List<Completer<void>> _addQueue = [];
+
+  Future<void> _persistSubs() {
+    final snapshot = _subs;
+    _saveChain = _saveChain.then((_) => Store.saveSubscriptions(snapshot));
+    return _saveChain;
+  }
+
+  Future<void> _persistLives() {
+    final snapshot = _lives;
+    _saveChain = _saveChain.then((_) => Store.saveLiveSources(snapshot));
+    return _saveChain;
+  }
+
+  Future<T> _gatedAdd<T>(Future<T> Function() run) async {
+    if (_addRunning >= 4) {
+      final waiter = Completer<void>();
+      _addQueue.add(waiter);
+      await waiter.future;
+    }
+    _addRunning++;
+    try {
+      return await run();
+    } finally {
+      _addRunning--;
+      if (_addQueue.isNotEmpty) _addQueue.removeAt(0).complete();
+    }
+  }
 
   @override
   void initState() {
@@ -106,6 +148,7 @@ class _HomePageState extends State<HomePage> {
       _favorites = favorites;
       _loading = false;
     });
+    _loadPluginSection();
   }
 
   Future<Subscription?> _askSource(String title, String hint) async {
@@ -122,29 +165,38 @@ class _HomePageState extends State<HomePage> {
           children: [
             TextField(
               controller: nameCtl,
-              decoration: const InputDecoration(labelText: '名称（可空，自动取源名）'),
+              decoration:
+                  sourceFieldDecoration(ctx, label: '名称（可空，自动取源名）'),
             ),
+            const SizedBox(height: 16),
             TextField(
               controller: urlCtl,
-              decoration: InputDecoration(
-                labelText: hint,
-                suffixIcon: TextButton(
-                  onPressed: () async {
-                    final data =
-                        await Clipboard.getData(Clipboard.kTextPlain);
-                    final text = data?.text?.trim() ?? '';
-                    if (text.isEmpty) return;
-                    urlCtl.text = text;
-                    urlCtl.selection = TextSelection.collapsed(
-                        offset: urlCtl.text.length);
-                  },
-                  child: const Text('粘贴'),
+              decoration: sourceFieldDecoration(
+                ctx,
+                label: '链接',
+                hint: hint,
+                suffixIcon: Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: FilledButton.tonalIcon(
+                    onPressed: () async {
+                      final data =
+                          await Clipboard.getData(Clipboard.kTextPlain);
+                      final text = data?.text?.trim() ?? '';
+                      if (text.isEmpty) return;
+                      urlCtl.text = text;
+                      urlCtl.selection = TextSelection.collapsed(
+                          offset: urlCtl.text.length);
+                    },
+                    icon: const Icon(Icons.content_paste, size: 18),
+                    label: const Text('粘贴链接'),
+                  ),
                 ),
               ),
               keyboardType: TextInputType.multiline,
               minLines: 1,
               maxLines: 5,
             ),
+            const SizedBox(height: 8),
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.folder_outlined),
@@ -187,6 +239,16 @@ class _HomePageState extends State<HomePage> {
   /// 批量导入时多「全部覆盖 / 全部跳过」，选一次后面不再逐个问。
   /// 返回 true 表示覆盖，false/null 表示取消。
   Future<bool?> _askDuplicate(Subscription existing,
+      {String? newVersion}) {
+    // 后台识别并发完成时弹窗串行排队，不叠多个覆盖弹窗；
+    // 排队期间已选全部覆盖/跳过或已批准的直接返回不再弹。
+    final result = _askChain.then(
+        (_) => _askDuplicateNow(existing, newVersion: newVersion));
+    _askChain = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  Future<bool?> _askDuplicateNow(Subscription existing,
       {String? newVersion}) async {
     if (_approvedOverwrite.contains(_normKey(existing.url))) return true;
     if (_batchQuiet && _batchOverwriteAll != null) {
@@ -225,23 +287,37 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 名称留空（=链接）时自动取源的默认名字作备注。
-  Future<Subscription> _withAutoName(Subscription sub) async {
+  /// 已拉到原文（text）时名字/版本同步解析零请求；没原文时
+  /// 取名与取版本并行，不再串行各拉一次同一链接。
+  Future<Subscription> _withAutoName(Subscription sub,
+      {String? text}) async {
     var out = sub;
-    if (!out.userNamed && out.name == out.url) {
-      out = out.copyWith(name: await TvBox.suggestName(out.url));
+    final needName = !out.userNamed && out.name == out.url;
+    if (text != null) {
+      if (needName) out = out.copyWith(name: TvBox.nameFromText(out.url, text));
+      if (out.version.isEmpty) {
+        final v = TvBox.parseVersion(text);
+        if (v != null) out = out.copyWith(version: v);
+      }
+      return out;
     }
-    if (out.version.isEmpty) {
-      final v = await TvBox.fetchVersion(out.url);
-      if (v != null) out = out.copyWith(version: v);
-    }
+    final results = await Future.wait<dynamic>([
+      needName ? TvBox.suggestName(out.url) : Future<String>.value(out.name),
+      out.version.isEmpty
+          ? TvBox.fetchVersion(out.url)
+          : Future<String?>.value(out.version),
+    ]);
+    out = out.copyWith(
+        name: results[0] as String,
+        version: (results[1] as String?) ?? out.version);
     return out;
   }
 
-  /// 一个入口粘贴任意链接：拉原文识别格式后分流——
-  /// 媒体类（音乐/漫画/小说/听书）进对应分类，直播类
-  /// （M3U/TXT/AngelLive）进直播源，其余（TVBox/HG/iDuanju/
-  /// Rex/py/js/AList/RSS）进点播订阅。识别/拉取失败时按
-  /// 后缀兜底（.py/.m3u），再不行走原订阅流程不阻断添加。
+  /// 一个入口粘贴任意链接：先乐观入列表即时可见，后台拉原文
+  /// 识别格式分流——媒体类（音乐/漫画/小说/听书）进对应分类，
+  /// 直播类（M3U/TXT/AngelLive）进直播源，其余（TVBox/HG/
+  /// iDuanju/Rex/py/js/AList/RSS）留在点播订阅并更新真源名/
+  /// 版本。识别/拉取失败按后缀兜底，再不行按订阅保留不阻断。
   Future<void> _addSubscription() async {
     final asked = await _askSource(
         '添加来源', '粘贴链接，可一次多个（换行/空格/逗号分隔，或名称+链接）');
@@ -259,109 +335,179 @@ class _HomePageState extends State<HomePage> {
               userNamed: asked.userNamed || link.name.isNotEmpty));
       return;
     }
-    // 批量：逐个识别导入，重复只问是否覆盖（可全部覆盖/全部跳过），
-    // 逐个提示静默，最后汇总成功/重复跳过/失败及原因。
+    // 批量：全部先乐观入列表逐个即时出现，不弹阻塞进度窗；
+    // 后台最多 4 个并发识别分流，全部完成后汇总。重复链接
+    // 先问覆盖（可全部覆盖/全部跳过），问完再启动后台。
     _batchQuiet = true;
     _batchOverwriteAll = null;
-    final progress = ValueNotifier<String>('准备导入…');
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => AlertDialog(
-        title: const Text('批量导入'),
-        content: ValueListenableBuilder<String>(
-          valueListenable: progress,
-          builder: (_, v, __) => Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const LinearProgressIndicator(),
-              const SizedBox(height: 12),
-              Text(v, maxLines: 2, overflow: TextOverflow.ellipsis),
-            ],
-          ),
-        ),
-      ),
-    );
-    final outcomes = <(String, String, String)>[];
-    try {
-      for (var i = 0; i < extracted.links.length; i++) {
-        final link = extracted.links[i];
-        progress.value =
-            '正在导入 ${i + 1}/${extracted.links.length}：${link.name.isNotEmpty ? link.name : link.url}';
-        final (status, detail) = await _addOneSource(Subscription(
+    final subs = [
+      for (final link in extracted.links)
+        Subscription(
           name: link.name.isNotEmpty ? link.name : link.url,
           url: link.url,
           group: asked.group,
           userNamed: link.name.isNotEmpty,
-        ));
-        outcomes.add((
-          link.name.isNotEmpty ? link.name : link.url,
-          status,
-          detail,
-        ));
-        if (!mounted) break;
+        )
+    ];
+    final outcomes = <Future<(String, String, String)>>[];
+    try {
+      for (final sub in subs) {
+        final dup = _dupOf(sub.url);
+        if (dup != null &&
+            !_approvedOverwrite.contains(_normKey(sub.url))) {
+          final overwrite = await _askDuplicate(dup);
+          if (!mounted) return;
+          if (overwrite == true) {
+            _approvedOverwrite.add(_normKey(sub.url));
+          } else {
+            outcomes.add(Future.value((
+              sub.userNamed ? sub.name : sub.url,
+              'skipped',
+              '已存在，未覆盖'
+            )));
+            continue;
+          }
+        }
+        late Future<(String, String)> done;
+        await _addOneSource(sub, onBackground: (f) => done = f);
+        outcomes.add(done.then((r) =>
+            (sub.userNamed ? sub.name : sub.url, r.$1, r.$2)));
       }
-      // 输入内重复链接不重复导入，计入跳过并说明
       for (var i = 0; i < extracted.duplicateCount; i++) {
-        outcomes.add(('重复链接', 'skipped', '粘贴内容里重复，未重复导入'));
+        outcomes.add(
+            Future.value(('重复链接', 'skipped', '粘贴内容里重复，未重复导入')));
       }
-    } finally {
+    } catch (_) {
       _batchQuiet = false;
       _batchOverwriteAll = null;
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-      progress.dispose();
+      rethrow;
     }
-    await _load();
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('已添加 ${subs.length} 个，正在后台识别…')));
+    }
+    final results = await Future.wait(outcomes);
+    _batchQuiet = false;
+    _batchOverwriteAll = null;
+    await _saveChain;
     if (!mounted) return;
-    await _showImportSummary(outcomes);
+    await _showImportSummary(results);
   }
 
-  /// 导入单个链接，返回 (状态, 说明)：added/updated/skipped/failed。
-  Future<(String, String)> _addOneSource(Subscription asked) async {
+  /// 已存在的同链接条目（点播/直播），没有返回 null。
+  Subscription? _dupOf(String url) {
+    final key = _normKey(url);
+    for (final list in [_subs, _lives]) {
+      final i = list.indexWhere((s) => _normKey(s.url) == key);
+      if (i >= 0) return list[i];
+    }
+    return null;
+  }
+
+  /// 导入单个链接：新链接先乐观入列表（<1 秒可见），识别分流
+  /// 后台异步完成并更新状态；重复链接先问覆盖再识别（不占位）。
+  /// onBackground 收到后台完成 future（批量汇总用）；不传时
+  /// 本函数即时返回，后台结果靠列表更新/toast 反馈。
+  Future<(String, String)> _addOneSource(Subscription asked,
+      {void Function(Future<(String, String)>)? onBackground}) async {
     final lowerPath =
         (Uri.tryParse(TvBox.normalizeUrl(asked.url))?.path ?? '')
             .toLowerCase();
     if (lowerPath.endsWith('.db') || lowerPath.endsWith('.sqlite')) {
-      // SQLite 是二进制：下载到本地再作本地源库打开
-      try {
-        final docs = await getApplicationDocumentsDirectory();
-        final dir = Directory('${docs.path}/imported_files');
-        await dir.create(recursive: true);
-        final fileName = lowerPath.split('/').last;
-        final dest = File('${dir.path}/$fileName');
-        final client = HttpClient();
-        try {
-          final req = await client
-              .getUrl(Uri.parse(TvBox.normalizeUrl(asked.url)));
-          final resp = await req.close();
-          if (resp.statusCode != 200) {
-            throw Exception('HTTP ${resp.statusCode}');
-          }
-          await resp.pipe(dest.openWrite());
-        } finally {
-          client.close(force: true);
-        }
-        final status = await _saveSub(Subscription(
-          name: asked.userNamed
-              ? asked.name
-              : fileName.replaceAll(
-                  RegExp(r'\.(db|sqlite)$', caseSensitive: false), ''),
-          url: 'imported_files/$fileName',
-          group: asked.group,
-          userNamed: asked.userNamed,
-        ));
-        await _load();
-        _toast('已导入 SQLite 本地源库');
-        return (status, status == 'skipped' ? '已存在，未覆盖' : '');
-      } catch (e) {
-        _toast('源库下载失败：$e');
-        return ('failed', '源库下载失败：$e');
-      }
+      // SQLite 是二进制：下载到本地再作本地源库打开（内容即文件，
+      // 无法先占位），下载完成才入列表。
+      final done = _gatedAdd(() => _downloadDbSource(asked, lowerPath));
+      onBackground?.call(done);
+      return onBackground == null ? await done : ('added', '');
     }
+    if (_dupOf(asked.url) != null) {
+      // 重复（含批量已批准覆盖）：不插占位，后台识别后问/直接覆盖
+      final done = _gatedAdd(() => _completeAdd(asked, placeholder: false));
+      onBackground?.call(done);
+      return onBackground == null ? await done : ('added', '');
+    }
+    // 乐观添加：先以兜底名入列表并落盘，后台识别后更新
+    // 真源名/版本，或分流到媒体/直播/移除（加密）。
+    final placeholder = asked.copyWith(
+        name: asked.userNamed ? asked.name : TvBox.fallbackName(asked.url),
+        addedAtMs: DateTime.now().millisecondsSinceEpoch);
+    if (mounted) {
+      setState(() => _subs = [..._subs, placeholder]);
+    } else {
+      _subs = [..._subs, placeholder];
+    }
+    unawaited(_persistSubs());
+    _toast('已添加，正在识别…');
+    final done = _gatedAdd(() => _completeAdd(asked, placeholder: true));
+    onBackground?.call(done);
+    if (onBackground == null) unawaited(done);
+    return ('added', '');
+  }
+
+  Future<(String, String)> _downloadDbSource(
+      Subscription asked, String lowerPath) async {
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      final dir = Directory('${docs.path}/imported_files');
+      await dir.create(recursive: true);
+      final fileName = lowerPath.split('/').last;
+      final dest = File('${dir.path}/$fileName');
+      final client = HttpClient();
+      try {
+        final req =
+            await client.getUrl(Uri.parse(TvBox.normalizeUrl(asked.url)));
+        final resp = await req.close();
+        if (resp.statusCode != 200) {
+          throw Exception('HTTP ${resp.statusCode}');
+        }
+        await resp.pipe(dest.openWrite());
+      } finally {
+        client.close(force: true);
+      }
+      final status = await _saveSub(Subscription(
+        name: asked.userNamed
+            ? asked.name
+            : fileName.replaceAll(
+                RegExp(r'\.(db|sqlite)$', caseSensitive: false), ''),
+        url: 'imported_files/$fileName',
+        group: asked.group,
+        userNamed: asked.userNamed,
+      ));
+      if (!_batchQuiet) await _load();
+      _toast('已导入 SQLite 本地源库');
+      return (status, status == 'skipped' ? '已存在，未覆盖' : '');
+    } catch (e) {
+      _toast('源库下载失败：$e');
+      return ('failed', '源库下载失败：$e');
+    }
+  }
+
+  /// 移除乐观占位条目（分流到媒体/直播或加密拦截时）。
+  void _removePlaceholder(String url) {
+    final key = _normKey(url);
+    final i = _subs.indexWhere((s) => _normKey(s.url) == key);
+    if (i < 0) return;
+    if (mounted) {
+      setState(() => _subs = [..._subs]..removeAt(i));
+    } else {
+      _subs = [..._subs]..removeAt(i);
+    }
+    unawaited(_persistSubs());
+  }
+
+  bool _placeholderGone(String url) =>
+      _subs.indexWhere((s) => _normKey(s.url) == _normKey(url)) < 0;
+
+  /// 后台识别分流单个链接，返回 (状态, 说明)：
+  /// added/updated/skipped/failed。原文只拉一次，名字/版本
+  /// 从原文同步解析，不再重复请求同一链接。
+  Future<(String, String)> _completeAdd(Subscription asked,
+      {required bool placeholder}) async {
     var fetchError = '';
+    String? fetchedText;
     try {
       final text = await MediaSources.fetchText(asked.url);
+      fetchedText = text;
       final detected = SourceDetect.detect(text, fileName: asked.url);
       final mediaKind = switch (detected.target) {
         'music' => MediaKind.music,
@@ -371,6 +517,9 @@ class _HomePageState extends State<HomePage> {
         _ => null,
       };
       if (mediaKind != null && detected.format != 'unknown') {
+        if (placeholder && _placeholderGone(asked.url)) {
+          return ('skipped', '已删除，未保留');
+        }
         final entry = MediaSourceEntry(
           kind: mediaKind,
           name: asked.userNamed
@@ -387,7 +536,10 @@ class _HomePageState extends State<HomePage> {
         if (oldIdx >= 0) {
           final overwrite = await _askDuplicate(Subscription(
               name: entries[oldIdx].name, url: entries[oldIdx].origin));
-          if (overwrite != true) return ('skipped', '已存在，未覆盖');
+          if (overwrite != true) {
+            if (placeholder) _removePlaceholder(asked.url);
+            return ('skipped', '已存在，未覆盖');
+          }
           final old = entries[oldIdx];
           entries[oldIdx] = entry.copyWith(
               group: old.group,
@@ -395,37 +547,36 @@ class _HomePageState extends State<HomePage> {
               name: old.userNamed ? old.name : entry.name,
               userNamed: old.userNamed,
               pinned: old.pinned,
-              enabled: old.enabled);
+              enabled: old.enabled,
+              addedAtMs: old.addedAtMs,
+              updatedAtMs: DateTime.now().millisecondsSinceEpoch);
         } else {
           entries.add(entry);
         }
         await MediaSources.save(mediaKind, entries);
         MediaSources.invalidateCaches();
-        await _load();
+        if (placeholder) _removePlaceholder(asked.url);
+        if (!_batchQuiet) {
+          await _saveChain;
+          await _load();
+        }
         _toast('已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用');
         return (oldIdx >= 0 ? 'updated' : 'added',
             oldIdx >= 0 ? '已覆盖更新' : '已导入${detected.label}');
       }
       if (detected.isEncrypted) {
         // 确凿加密（文件头/.webox.enc/.sjs）：按实际种类说清，
-        // 添加时就拦，不存进去点开才报错。
+        // 占位条目移除，不存进去点开才报错。
+        if (placeholder) _removePlaceholder(asked.url);
         _toast(detected.encryptedMessage);
         return ('failed', detected.encryptedMessage);
       }
-      if (detected.format == 'rex' && !asked.userNamed) {
-        // Rex 明文模块链接：用 WidgetMetadata.title 自动命名
-        final title = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
-            .firstMatch(text)
-            ?.group(1);
-        if (title != null && title.isNotEmpty) {
-          final status = await _saveSub(asked.copyWith(name: title));
-          await _load();
-          _toast('已添加 Rex 模块「$title」');
-          return (status, status == 'skipped' ? '已存在，未覆盖' : '');
-        }
-      }
       if (detected.target == 'live') {
-        final status = await _saveLive(asked);
+        if (placeholder && _placeholderGone(asked.url)) {
+          return ('skipped', '已删除，未保留');
+        }
+        if (placeholder) _removePlaceholder(asked.url);
+        final status = await _saveLive(asked, text: text);
         _toast('已导入${detected.label}，到直播源打开');
         return (status, status == 'skipped' ? '已存在，未覆盖' : '已导入${detected.label}');
       }
@@ -433,15 +584,19 @@ class _HomePageState extends State<HomePage> {
       // 拉取/识别失败按后缀兜底，再不行走原订阅流程不阻断添加，
       // 但汇总里如实标注拉取失败原因，不冒充识别成功。
       fetchError = '$e'.replaceFirst('Exception: ', '');
+      final lowerPath =
+          (Uri.tryParse(TvBox.normalizeUrl(asked.url))?.path ?? '')
+              .toLowerCase();
       if (lowerPath.endsWith('.m3u')) {
+        if (placeholder) _removePlaceholder(asked.url);
         final status = await _saveLive(asked);
         return (status, status == 'skipped' ? '已存在，未覆盖' : '');
       }
     }
-    var sub = await _withAutoName(asked);
+    var sub = await _withAutoName(asked, text: fetchedText);
     final key = _normKey(sub.url);
     final idx = _subs.indexWhere((s) => _normKey(s.url) == key);
-    if (idx >= 0) {
+    if (idx >= 0 && !placeholder) {
       final overwrite =
           await _askDuplicate(_subs[idx], newVersion: sub.version);
       if (overwrite != true) return ('skipped', '已存在，未覆盖');
@@ -451,15 +606,45 @@ class _HomePageState extends State<HomePage> {
           group: _subs[idx].group,
           remark: _subs[idx].remark,
           name: _subs[idx].userNamed ? _subs[idx].name : sub.name,
-          userNamed: _subs[idx].userNamed || sub.userNamed);
-      setState(() => _subs = [..._subs]..[idx] = sub);
-      await Store.saveSubscriptions(_subs);
+          userNamed: _subs[idx].userNamed || sub.userNamed,
+          addedAtMs: _subs[idx].addedAtMs,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch);
+      if (mounted) {
+        setState(() => _subs = [..._subs]..[idx] = sub);
+      } else {
+        _subs = [..._subs]..[idx] = sub;
+      }
+      await _persistSubs();
       await TvBox.invalidateCache(sub.url);
       _showUpdatedToast(sub);
       return ('updated', '已覆盖更新');
     }
-    setState(() => _subs = [..._subs, sub]);
-    await Store.saveSubscriptions(_subs);
+    if (idx >= 0) {
+      // 更新占位条目为真源名/版本，保留用户期间的置顶/分组等
+      final cur = _subs[idx];
+      sub = sub.copyWith(
+          pinned: cur.pinned,
+          enabled: cur.enabled,
+          group: cur.group,
+          remark: cur.remark,
+          name: cur.userNamed ? cur.name : sub.name,
+          userNamed: cur.userNamed || sub.userNamed,
+          addedAtMs: cur.addedAtMs);
+      if (mounted) {
+        setState(() => _subs = [..._subs]..[idx] = sub);
+      } else {
+        _subs = [..._subs]..[idx] = sub;
+      }
+    } else {
+      // 占位已被用户删除：不复活条目
+      if (placeholder) return ('skipped', '已删除，未保留');
+      if (mounted) {
+        setState(() => _subs = [..._subs, sub]);
+      } else {
+        _subs = [..._subs, sub];
+      }
+    }
+    await _persistSubs();
     return ('added',
         fetchError.isEmpty ? '' : '拉取识别失败（$fetchError），已按订阅保存');
   }
@@ -523,34 +708,74 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 返回 added / updated / skipped，批量导入靠它汇总。
+  /// 版本号不再阻塞添加：重复时才拉版本给覆盖弹窗看，
+  /// 新条目先入列表，版本后台补上。
   Future<String> _saveSub(Subscription sub) async {
-    if (sub.version.isEmpty) {
-      final v = await TvBox.fetchVersion(sub.url);
-      if (v != null) sub = sub.copyWith(version: v);
-    }
     final key = _normKey(sub.url);
     final idx = _subs.indexWhere((s) => _normKey(s.url) == key);
     var updated = false;
     if (idx >= 0) {
+      if (sub.version.isEmpty &&
+          !_approvedOverwrite.contains(key) &&
+          _batchOverwriteAll == null) {
+        final v = await TvBox.fetchVersion(sub.url);
+        if (v != null) sub = sub.copyWith(version: v);
+      }
       final overwrite =
           await _askDuplicate(_subs[idx], newVersion: sub.version);
       if (overwrite != true) return 'skipped';
       updated = true;
-      setState(() => _subs = [..._subs]
-        ..[idx] = sub.copyWith(
-            pinned: _subs[idx].pinned,
-            enabled: _subs[idx].enabled,
-            group: _subs[idx].group,
-            remark: _subs[idx].remark,
-            name: _subs[idx].userNamed ? _subs[idx].name : sub.name,
-            userNamed: _subs[idx].userNamed || sub.userNamed));
+      final merged = sub.copyWith(
+          pinned: _subs[idx].pinned,
+          enabled: _subs[idx].enabled,
+          group: _subs[idx].group,
+          remark: _subs[idx].remark,
+          name: _subs[idx].userNamed ? _subs[idx].name : sub.name,
+          userNamed: _subs[idx].userNamed || sub.userNamed,
+          addedAtMs: _subs[idx].addedAtMs,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch);
+      if (mounted) {
+        setState(() => _subs = [..._subs]..[idx] = merged);
+      } else {
+        _subs = [..._subs]..[idx] = merged;
+      }
     } else {
-      setState(() => _subs = [..._subs, sub]);
+      sub = sub.copyWith(addedAtMs: DateTime.now().millisecondsSinceEpoch);
+      if (mounted) {
+        setState(() => _subs = [..._subs, sub]);
+      } else {
+        _subs = [..._subs, sub];
+      }
     }
-    await Store.saveSubscriptions(_subs);
+    await _persistSubs();
     if (updated) await TvBox.invalidateCache(sub.url);
     if (updated) _showUpdatedToast(_subs[idx]);
+    if (sub.version.isEmpty) _bgFillVersion(sub.url, isLive: false);
     return updated ? 'updated' : 'added';
+  }
+
+  /// 后台补版本号：拉到后更新对应条目，不阻塞添加反馈。
+  void _bgFillVersion(String url, {required bool isLive}) {
+    unawaited(() async {
+      final v = await TvBox.fetchVersion(url);
+      if (v == null || v.isEmpty) return;
+      final key = _normKey(url);
+      final list = isLive ? _lives : _subs;
+      final i = list.indexWhere((s) => _normKey(s.url) == key);
+      if (i < 0 || list[i].version.isNotEmpty) return;
+      final updated = [...list]..[i] = list[i].copyWith(version: v);
+      if (isLive) {
+        _lives = updated;
+      } else {
+        _subs = updated;
+      }
+      if (mounted) setState(() {});
+      if (isLive) {
+        await _persistLives();
+      } else {
+        await _persistSubs();
+      }
+    }());
   }
 
   void _toast(String msg) {
@@ -797,6 +1022,7 @@ class _HomePageState extends State<HomePage> {
       if (mounted) Navigator.of(context, rootNavigator: true).pop();
       progress.dispose();
     }
+    await _saveChain;
     await _load();
     if (!mounted) return;
     await _showImportSummary(outcomes);
@@ -892,7 +1118,7 @@ class _HomePageState extends State<HomePage> {
           url: url,
           group: group,
         ));
-        await _load();
+        if (!_batchQuiet) await _load();
         _toast('已导入 SQLite 本地源库「${f.name}」');
         return (status, status == 'updated' ? '本地源库已覆盖更新' : '');
       }
@@ -909,7 +1135,7 @@ class _HomePageState extends State<HomePage> {
             url: '${LocalFiles.storedRef(zip.dir)}/',
             group: group,
           ));
-          await _load();
+          if (!_batchQuiet) await _load();
           _toast('已导入数据库库「${zip.name}」（${zip.dbPaths.length} 个库）');
           return (status, status == 'updated' ? '数据库库已覆盖更新' : '');
         }
@@ -939,13 +1165,15 @@ class _HomePageState extends State<HomePage> {
                 name: old.userNamed ? old.name : entry.name,
                 userNamed: old.userNamed,
                 pinned: old.pinned,
-                enabled: old.enabled));
+                enabled: old.enabled,
+                addedAtMs: old.addedAtMs,
+                updatedAtMs: DateTime.now().millisecondsSinceEpoch));
           } else {
             entries.add(entry);
           }
           await MediaSources.save(MediaKind.audiobook, entries);
           MediaSources.invalidateCaches();
-          await _load();
+          if (!_batchQuiet) await _load();
           _toast('已导入听书插件「${zip.name}」，到「听书」页展开使用');
           return (oldIdx >= 0 ? 'updated' : 'added',
               oldIdx >= 0 ? '听书插件已覆盖更新' : '');
@@ -960,7 +1188,7 @@ class _HomePageState extends State<HomePage> {
             group: group,
           );
           final status = await _saveSub(sub);
-          await _load();
+          if (!_batchQuiet) await _load();
           _toast('已识别猫源并保存：猫源是 Node 服务端 bundle，'
               '当前版本引擎待接入，暂不能直接播放');
           return (status, '猫源引擎待接入');
@@ -971,7 +1199,7 @@ class _HomePageState extends State<HomePage> {
             url: '${LocalFiles.storedRef(zip.dir)}/${zip.entry}',
             group: group,
           ));
-          await _load();
+          if (!_batchQuiet) await _load();
           _toast('已导入 TVBox 源包「${zip.name}」');
           return (status, status == 'updated' ? '源包已覆盖更新' : '');
         }
@@ -1057,13 +1285,15 @@ class _HomePageState extends State<HomePage> {
             name: old.userNamed ? old.name : entry.name,
             userNamed: old.userNamed,
             pinned: old.pinned,
-            enabled: old.enabled));
+            enabled: old.enabled,
+            addedAtMs: old.addedAtMs,
+            updatedAtMs: DateTime.now().millisecondsSinceEpoch));
       } else {
         entries.add(entry);
       }
       await MediaSources.save(mediaKind, entries);
       MediaSources.invalidateCaches();
-      await _load();
+      if (!_batchQuiet) await _load();
       _toast(detected.engineReady
           ? '已导入${detected.label}「${entry.name}」，到「${mediaKind.label}」页使用'
           : '已识别${detected.label}并保存，引擎待接入');
@@ -1119,7 +1349,7 @@ class _HomePageState extends State<HomePage> {
         }
       });
       await Store.saveLiveSources(_lives);
-      await _load();
+      if (!_batchQuiet) await _load();
       _toast(detected.engineReady
           ? '已导入${detected.label}「$displayName」'
           : '已识别${detected.label}并保存，引擎待接入');
@@ -1127,7 +1357,7 @@ class _HomePageState extends State<HomePage> {
           idx >= 0 ? '直播源已覆盖更新' : '');
     }
     final status = await _saveSub(sub);
-    await _load();
+    if (!_batchQuiet) await _load();
     // 覆盖更新时 _saveSub 已弹 8 秒提示（批量时汇总），不再叠一条。
     if (status == 'added') {
       _toast(detected.engineReady
@@ -1138,8 +1368,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 保存直播源条目（统一链接入口分流进来，含重复覆盖提示）。
-  Future<String> _saveLive(Subscription asked) async {
-    var live = await _withAutoName(asked);
+  /// text 为已拉到的原文：名字/版本同步解析零请求。
+  Future<String> _saveLive(Subscription asked, {String? text}) async {
+    var live = await _withAutoName(asked, text: text);
     final key = _normKey(live.url);
     final idx = _lives.indexWhere((s) => _normKey(s.url) == key);
     if (idx >= 0) {
@@ -1152,13 +1383,24 @@ class _HomePageState extends State<HomePage> {
           group: _lives[idx].group,
           remark: _lives[idx].remark,
           name: _lives[idx].userNamed ? _lives[idx].name : live.name,
-          userNamed: _lives[idx].userNamed || live.userNamed);
-      setState(() => _lives = [..._lives]..[idx] = live);
-      await Store.saveLiveSources(_lives);
+          userNamed: _lives[idx].userNamed || live.userNamed,
+          addedAtMs: _lives[idx].addedAtMs,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch);
+      if (mounted) {
+        setState(() => _lives = [..._lives]..[idx] = live);
+      } else {
+        _lives = [..._lives]..[idx] = live;
+      }
+      await _persistLives();
       return 'updated';
     }
-    setState(() => _lives = [..._lives, live]);
-    await Store.saveLiveSources(_lives);
+    live = live.copyWith(addedAtMs: DateTime.now().millisecondsSinceEpoch);
+    if (mounted) {
+      setState(() => _lives = [..._lives, live]);
+    } else {
+      _lives = [..._lives, live];
+    }
+    await _persistLives();
     return 'added';
   }
 
@@ -1520,6 +1762,375 @@ class _HomePageState extends State<HomePage> {
   Map<String, int> _siteCounts = {};
   final Map<MediaKind, List<MediaSourceEntry>> _media = {};
 
+  // ---- 插件区（2026-12-22）：插件源归入点播源，按订阅展开。
+  // 影视订阅里的 HG/WeBox/iDuanju 插件站（type 5/6/7）按订阅
+  // 分组，媒体插件条目（iDuanju/Venera/MusicFree/Legado/听书/LX）
+  // 按条目（订阅/仓库/单插件）分组；展开后点插件直接进内容页
+  // 播放，不再只能在插件管理页看日志。
+  final Map<String, List<Site>> _pluginSitesBySub = {};
+  final Set<String> _pluginSubsLoading = {};
+  final Set<String> _pluginSubsFailed = {};
+  final Map<String, List<MediaPlugin>> _expandedMediaPlugins = {};
+  final Set<String> _mediaPluginsLoading = {};
+  final Map<String, String> _mediaPluginsError = {};
+  Set<String> _expandedPluginGroups = {};
+  Set<String> _disabledPluginManifests = {};
+  Map<String, ({bool pinned, bool enabled, String name, String remark, String group})>
+      _pluginSitePrefs = {};
+  bool _pluginSectionStarted = false;
+
+  static const _pluginFormats = {
+    'idj-sub', 'idj-plugin', 'venera', 'venera-repo',
+    'musicfree', 'musicfree-sub', 'legado', 'ctts', 'lx',
+  };
+
+  List<({MediaKind kind, MediaSourceEntry entry})> get _pluginEntries => [
+        for (final kind in MediaKind.values)
+          for (final e in _media[kind] ?? const <MediaSourceEntry>[])
+            if (_pluginFormats.contains(e.format) &&
+                (_showDisabled || e.enabled))
+              (kind: kind, entry: e),
+      ];
+
+  /// 插件区数据：缓存先行出计数，没缓存的订阅 4 路并发只拉
+  /// 站点列表（不执行插件），逐个更新。_load 后调用，防重入。
+  Future<void> _loadPluginSection() async {
+    if (_pluginSectionStarted) return;
+    _pluginSectionStarted = true;
+    try {
+      final expanded =
+          await Store.loadJsonList('home_expanded_plugin_groups');
+      _expandedPluginGroups = {for (final c in expanded) '${c['key']}'}..remove('');
+      _disabledPluginManifests = await PluginRegistry.disabledManifests();
+      _pluginSitePrefs = await Store.loadSitePrefs();
+      final missing = <Subscription>[];
+      for (final sub in _subs.where((e) => e.enabled)) {
+        final cached = await TvBox.cachedSites(sub.url);
+        if (cached != null && cached.isNotEmpty) {
+          _pluginSitesBySub[sub.url] =
+              cached.where((x) => const [5, 6, 7].contains(x.type)).toList();
+        } else {
+          missing.add(sub);
+        }
+      }
+      if (mounted) setState(() {});
+      var i = 0;
+      Future<void> worker() async {
+        while (i < missing.length) {
+          final sub = missing[i++];
+          _pluginSubsLoading.add(sub.url);
+          if (mounted) setState(() {});
+          try {
+            final sites = await TvBox.fetchSites(sub.url)
+                .timeout(const Duration(seconds: 15));
+            _pluginSitesBySub[sub.url] =
+                sites.where((x) => const [5, 6, 7].contains(x.type)).toList();
+            _pluginSubsFailed.remove(sub.url);
+          } catch (_) {
+            _pluginSubsFailed.add(sub.url);
+          } finally {
+            _pluginSubsLoading.remove(sub.url);
+            if (mounted) setState(() {});
+          }
+        }
+      }
+      await Future.wait([for (var k = 0; k < 4; k++) worker()]);
+    } finally {
+      _pluginSectionStarted = false;
+    }
+  }
+
+  void _togglePluginGroup(String key) {
+    setState(() {
+      if (!_expandedPluginGroups.remove(key)) _expandedPluginGroups.add(key);
+    });
+    Store.saveJsonList('home_expanded_plugin_groups',
+        [for (final k in _expandedPluginGroups) {'key': k}]);
+  }
+
+  bool _pluginGroupExpanded(String key) =>
+      _query.isNotEmpty || _expandedPluginGroups.contains(key);
+
+  Future<void> _expandMediaPlugins(MediaSourceEntry entry) async {
+    if (_expandedMediaPlugins.containsKey(entry.key) ||
+        _mediaPluginsLoading.contains(entry.key)) {
+      return;
+    }
+    _mediaPluginsLoading.add(entry.key);
+    _mediaPluginsError.remove(entry.key);
+    if (mounted) setState(() {});
+    try {
+      _expandedMediaPlugins[entry.key] = await MediaSources.expand(entry)
+          .timeout(const Duration(seconds: 15));
+    } catch (e) {
+      _mediaPluginsError[entry.key] = '$e';
+    } finally {
+      _mediaPluginsLoading.remove(entry.key);
+      if (mounted) setState(() {});
+    }
+  }
+
+  String _pluginSiteLabel(Site site) => switch (site.type) {
+        5 => 'HG 插件',
+        6 => 'WeBox 插件',
+        _ => 'iDuanju 插件',
+      };
+
+  /// 插件区分组卡：订阅/条目一行，点开在卡内展开插件列表。
+  Widget _pluginGroupCard({
+    required String groupKey,
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String subtitle,
+    required List<Widget> children,
+    VoidCallback? onExpand,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final expanded = _pluginGroupExpanded(groupKey);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(children: [
+        ListTile(
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          leading: Icon(icon, color: iconColor, size: 32),
+          title: Text(title,
+              maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text(subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: cs.onSurfaceVariant)),
+          trailing: AnimatedRotation(
+            turns: expanded ? 0.5 : 0,
+            duration: const Duration(milliseconds: 200),
+            child: Icon(Icons.expand_more, color: cs.onSurfaceVariant),
+          ),
+          onTap: () {
+            _togglePluginGroup(groupKey);
+            if (!expanded) onExpand?.call();
+          },
+        ),
+        if (expanded) ...[
+          Divider(height: 1, indent: 16, endIndent: 16,
+              color: cs.outlineVariant),
+          ...children,
+          const SizedBox(height: 6),
+        ],
+      ]),
+    );
+  }
+
+  Widget _pluginRow({
+    required String title,
+    required String subtitle,
+    bool dim = false,
+    required VoidCallback onTap,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return ListTile(
+      dense: true,
+      contentPadding: const EdgeInsets.fromLTRB(64, 0, 16, 0),
+      title: Text(title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: dim ? cs.onSurfaceVariant : null)),
+      subtitle: Text(subtitle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+      trailing: Icon(Icons.play_circle_outline,
+          size: 22, color: dim ? cs.onSurfaceVariant : cs.primary),
+      onTap: onTap,
+    );
+  }
+
+  List<Widget> _pluginSection() {
+    final cs = Theme.of(context).colorScheme;
+    final q = _query.toLowerCase();
+    bool nameHit(String name) =>
+        q.isEmpty || name.toLowerCase().contains(q);
+    final widgets = <Widget>[];
+    var groupCount = 0;
+
+    // 影视订阅里的插件站，按订阅展开
+    for (final sub in _subs.where((e) => e.enabled)) {
+      final sites = _pluginSitesBySub[sub.url];
+      final loading = _pluginSubsLoading.contains(sub.url);
+      final failed = _pluginSubsFailed.contains(sub.url) && sites == null;
+      // 已知没有插件的订阅不进插件区；未确认/失败先展示可重试
+      if (sites != null && sites.isEmpty) continue;
+      final shown = (sites ?? const <Site>[])
+          .where((x) => nameHit(sub.name) || nameHit(x.name))
+          .toList();
+      if (q.isNotEmpty && shown.isEmpty && !nameHit(sub.name)) continue;
+      groupCount++;
+      widgets.add(_pluginGroupCard(
+        groupKey: 'sub:${sub.url}',
+        icon: Icons.extension,
+        iconColor: Colors.deepPurpleAccent,
+        title: sub.name,
+        subtitle: failed
+            ? '加载失败，展开重试'
+            : loading || sites == null
+                ? '正在确认插件…'
+                : '${sites.length} 个插件 · 点插件打开播放',
+        onExpand: () {
+          if (failed) _loadPluginSection();
+        },
+        children: [
+          if (failed)
+            _pluginRow(
+                title: '重新加载',
+                subtitle: '拉取该订阅的插件列表',
+                onTap: _loadPluginSection)
+          else if (sites == null)
+            const ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.fromLTRB(64, 0, 16, 0),
+                title: Text('加载中…'))
+          else
+            for (final site in shown)
+              Builder(builder: (_) {
+                final enabled = _pluginSitePrefs[
+                            Store.sitePrefKey(sub.url, site)]
+                        ?.enabled !=
+                    false;
+                return _pluginRow(
+                  title: site.name,
+                  subtitle:
+                      '${_pluginSiteLabel(site)}${site.version.isEmpty ? '' : ' · v${site.version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${enabled ? '' : ' · 已禁用'}',
+                  dim: !enabled,
+                  onTap: () => enabled
+                      ? Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                              builder: (_) => SitePage(site: site)),
+                        ).then((_) => _load())
+                      : _disabledToast(),
+                );
+              }),
+        ],
+      ));
+    }
+
+    // 媒体插件条目（订阅/仓库/单插件），按条目展开
+    for (final (:kind, :entry) in _pluginEntries) {
+      final plugins = _expandedMediaPlugins[entry.key];
+      final shown = (plugins ?? const <MediaPlugin>[])
+          .where((x) => nameHit(entry.name) || nameHit(x.name))
+          .toList();
+      if (q.isNotEmpty &&
+          plugins != null &&
+          shown.isEmpty &&
+          !nameHit(entry.name)) {
+        continue;
+      }
+      groupCount++;
+      final loading = _mediaPluginsLoading.contains(entry.key);
+      final error = _mediaPluginsError[entry.key];
+      widgets.add(_pluginGroupCard(
+        groupKey: 'media:${entry.key}',
+        icon: Icons.extension,
+        iconColor: Colors.tealAccent.shade700,
+        title: entry.name,
+        subtitle: withRemark(
+            '${kind.label} · ${MediaSources.formatLabel(entry.format)}'
+            '${plugins != null ? ' · ${plugins.length} 个插件' : ''}'
+            '${entry.enabled ? '' : ' · 已禁用'}',
+            entry.remark),
+        onExpand: () => _expandMediaPlugins(entry),
+        children: [
+          if (loading)
+            const ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.fromLTRB(64, 0, 16, 0),
+                title: Text('展开插件中…'))
+          else if (error != null)
+            _pluginRow(
+                title: '展开失败，点按重试',
+                subtitle: error,
+                onTap: () => _expandMediaPlugins(entry))
+          else if (plugins == null)
+            _pluginRow(
+                title: '展开插件',
+                subtitle: '点开看这个订阅里的插件',
+                onTap: () => _expandMediaPlugins(entry))
+          else if (shown.isEmpty)
+            const ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.fromLTRB(64, 0, 16, 0),
+                title: Text('没有插件'))
+          else
+            for (final plugin in shown)
+              Builder(builder: (_) {
+                final disabled =
+                    _disabledPluginManifests.contains(plugin.manifestUrl);
+                return _pluginRow(
+                  title: plugin.name,
+                  subtitle:
+                      '${kind.label}插件${plugin.version.isEmpty ? '' : ' · v${plugin.version}'}${disabled ? ' · 已停用（插件管理里启用）' : ' · 点开播放'}',
+                  dim: disabled || !entry.enabled,
+                  onTap: () {
+                    if (!entry.enabled) {
+                      _disabledToast();
+                      return;
+                    }
+                    if (disabled) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                              content: Text('该插件已停用，到插件管理里打开开关')));
+                      return;
+                    }
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                          builder: (_) => MediaHomePage(
+                                kind: kind,
+                                audiobook: kind == MediaKind.audiobook,
+                                initialPlugin: plugin,
+                                onlyEntry: entry,
+                              )),
+                    ).then((_) => _load());
+                  },
+                );
+              }),
+        ],
+      ));
+    }
+
+    return [
+      _sectionHead('插件  $groupCount',
+          action: '插件管理',
+          section: '插件',
+          onAction: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const PluginPage()),
+              ).then((_) => _load())),
+      if (!_isCollapsed('插件')) ...[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(2, 0, 2, 10),
+          child: Text('按订阅展开，点插件打开内容，选片/选集即可播放',
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+        ),
+        if (widgets.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text('还没有插件源，添加带插件的订阅后会出现在这里',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: cs.onSurfaceVariant)),
+          )
+        else
+          ...widgets,
+      ],
+    ];
+  }
+
   int get _siteTotal =>
       _siteCounts.values.fold(0, (a, b) => a + b);
   int get _mediaTotal =>
@@ -1852,6 +2463,12 @@ class _HomePageState extends State<HomePage> {
     return Uri.tryParse(url)?.host ?? url;
   }
 
+  /// 卡片小字的时间段：更新过显示更新时间，否则添加时间。
+  String _timeSeg(int addedAtMs, int updatedAtMs) {
+    final label = SourceTimes.label(addedAtMs, updatedAtMs);
+    return label.isEmpty ? '' : ' · $label';
+  }
+
   Future<void> _batchPage({required bool delete}) async {
     final picked = <int>{};
     final result = await showDialog<bool>(
@@ -1964,6 +2581,15 @@ class _HomePageState extends State<HomePage> {
         children: [
           CompactRootHeader(title: '点播源', actions: [
             IconButton.filledTonal(
+              icon: const Icon(Icons.ios_share_outlined),
+              tooltip: '导出订阅',
+              onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                      builder: (_) => const ExportSubscriptionPage())),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filledTonal(
               icon: const Icon(Icons.add),
               onPressed: _showAddMenu,
             ),
@@ -1985,7 +2611,7 @@ class _HomePageState extends State<HomePage> {
                 children: [
                   SourceOverviewSection(onChanged: _load),
                   const SizedBox(height: 14),
-                  TextField(
+                  ClearableSearchField(
                     decoration: InputDecoration(
                       hintText: '查找订阅中的站点',
                       prefixIcon: const Icon(Icons.search),
@@ -2000,37 +2626,51 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 12),
                   SizedBox(
                     height: 42,
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      children: [
-                        for (final f in [
+                    child: LiquidChipRow(
+                      labels: const [
+                        '全部',
+                        '订阅',
+                        '直播',
+                        '插件',
+                        '音乐',
+                        '漫画',
+                        '小说',
+                        '听书',
+                        '管理'
+                      ],
+                      selectedIndex: const [
+                        '全部',
+                        '订阅',
+                        '直播',
+                        '插件',
+                        '音乐',
+                        '漫画',
+                        '小说',
+                        '听书',
+                        '管理'
+                      ].indexOf(_filter),
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      onTap: (i) => setState(() {
+                        final f = const [
                           '全部',
                           '订阅',
                           '直播',
+                          '插件',
                           '音乐',
                           '漫画',
                           '小说',
                           '听书',
                           '管理'
-                        ])
-                          Padding(
-                            padding: const EdgeInsets.only(right: 8),
-                            child: ChoiceChip(
-                              label: Text(f),
-                              selected: _filter == f,
-                              onSelected: (_) => setState(() {
-                                _filter = f;
-                                // 底部「管理」默认收起（2026-12-21）：
-                                // 切分类一律收起，点管理盒子标题才展开。
-                                // 本页 IndexedStack 保活，不重置会一直展开。
-                                _manageExpanded = false;
-                                // 单独切到某分类时展开它，
-                                // 不然整页只剩一个收起的标题。
-                                _collapsed.remove(f);
-                              }),
-                            ),
-                          ),
-                      ],
+                        ][i];
+                        _filter = f;
+                        // 底部「管理」默认收起（2026-12-21）：
+                        // 切分类一律收起，点管理盒子标题才展开。
+                        // 本页 IndexedStack 保活，不重置会一直展开。
+                        _manageExpanded = false;
+                        // 单独切到某分类时展开它，
+                        // 不然整页只剩一个收起的标题。
+                        _collapsed.remove(f);
+                      }),
                     ),
                   ),
                   if (show('订阅')) ...[
@@ -2108,9 +2748,7 @@ class _HomePageState extends State<HomePage> {
                         iconColor: Colors.indigoAccent,
                         title: _subs[i].name,
                         subtitle: withRemark(
-                            _subs[i].version.isEmpty
-                                ? _hostOf(_subs[i].url)
-                                : '${_hostOf(_subs[i].url)} · v${_subs[i].version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}',
+                            '${_subs[i].version.isEmpty ? _hostOf(_subs[i].url) : '${_hostOf(_subs[i].url)} · v${_subs[i].version.replaceFirst(RegExp(r'^v', caseSensitive: false), '')}'}${_timeSeg(_subs[i].addedAtMs, _subs[i].updatedAtMs)}',
                             _subs[i].remark),
                         trailing: _siteCounts[_subs[i].url] != null
                             ? '${_siteCounts[_subs[i].url]} 个来源'
@@ -2174,8 +2812,9 @@ class _HomePageState extends State<HomePage> {
                         icon: Icons.sensors,
                         iconColor: Colors.redAccent,
                         title: _lives[i].name,
-                        subtitle:
-                            withRemark(_hostOf(_lives[i].url), _lives[i].remark),
+                        subtitle: withRemark(
+                            '${_hostOf(_lives[i].url)}${_timeSeg(_lives[i].addedAtMs, _lives[i].updatedAtMs)}',
+                            _lives[i].remark),
                         trailing: '1 个直播',
                         dim: !_lives[i].enabled,
                         onTap: () => _lives[i].enabled
@@ -2204,6 +2843,7 @@ class _HomePageState extends State<HomePage> {
                     ],
                     ],
                   ],
+                  if (show('插件')) ..._pluginSection(),
                   for (final kind in MediaKind.values)
                     if (show(kind.label)) ...[
                       _sectionHead(
@@ -2243,7 +2883,7 @@ class _HomePageState extends State<HomePage> {
                           },
                           title: e.name,
                           subtitle: withRemark(
-                              '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎待接入'}${e.group.isEmpty ? '' : ' · ${e.group}'}',
+                              '${MediaSources.formatLabel(e.format)}${MediaSources.engineReady(e.format) ? '' : ' · 引擎待接入'}${e.group.isEmpty ? '' : ' · ${e.group}'}${_timeSeg(e.addedAtMs, e.updatedAtMs)}',
                               e.remark),
                           dim: !e.enabled,
                           onLongPress: () => showSourceMenu(
@@ -2309,7 +2949,7 @@ class _HomePageState extends State<HomePage> {
 String _spiderLabel(Site site) {
   final api = site.api.toLowerCase();
   if (api.contains('drpy')) return 'drpy JS 源';
-  if (api.endsWith('.py')) return 'py 源';
+  if (api.split('?').first.split('#').first.endsWith('.py')) return 'py 源';
   if (api.startsWith('csp_')) return JarHint.label(site.api);
   return '爬虫源';
 }
@@ -2329,6 +2969,22 @@ class _SiteListPageState extends State<_SiteListPage> {
   late List<Site> _sites = widget.sites;
   final Map<int, SourceCheckResult> _results = {};
   bool _hideFailed = false;
+  // 单订阅内搜索源（2026-12-22）：按显示名/原名/备注/key
+  // 实时过滤，清空恢复全列表。过滤是 O(n) 字符串包含，
+  // 几百站也无压力，不做拼音（无拼音库，硬塞映射表不值）。
+  final TextEditingController _searchCtrl = TextEditingController();
+  String _query = '';
+
+  bool _matchesQuery(int i) {
+    if (_query.isEmpty) return true;
+    final site = _sites[i];
+    final pref = _pref(site);
+    final q = _query.toLowerCase();
+    return site.name.toLowerCase().contains(q) ||
+        pref.name.toLowerCase().contains(q) ||
+        pref.remark.toLowerCase().contains(q) ||
+        site.key.toLowerCase().contains(q);
+  }
   // 分组默认：未分组展开、其余分组收起（2026-12-21），点标题切换。
   final Set<String> _expandedSiteGroups = {};
   bool _ungroupedCollapsed = false;
@@ -2351,10 +3007,21 @@ class _SiteListPageState extends State<_SiteListPage> {
   /// 避免概览加了分组、这里却显示未分组。
   List<GroupMember> _members = [];
 
+  /// 子源添加/更新时间表（键=订阅链接|站点key|api）。
+  Map<String, ({int added, int updated, String sig})> _siteTimes = {};
+
   ({bool pinned, bool enabled, String name, String remark, String group})
       _pref(Site site) =>
           _prefs[Store.sitePrefKey(widget.sub.url, site)] ??
           (pinned: false, enabled: true, name: '', remark: '', group: '');
+
+  /// 子源小字时间段：更新过显示更新时间，否则添加时间。
+  String _siteTimeSeg(Site site) {
+    final rec = _siteTimes[SourceTimes.siteKey(widget.sub.url, site)];
+    if (rec == null) return '';
+    final label = SourceTimes.label(rec.added, rec.updated);
+    return label.isEmpty ? '' : ' · $label';
+  }
 
   /// 站点的显示分组：旧单字段优先，没有则取单源引用里的第一个。
   String _siteGroupOf(Site site) {
@@ -2408,6 +3075,12 @@ class _SiteListPageState extends State<_SiteListPage> {
     Store.loadHideFailedSubs().then((v) {
       if (mounted) setState(() => _hideFailed = v.contains(widget.sub.url));
     });
+    // 子源时间：先对账（首次见到补记添加、定义变化记更新）
+    // 再读表显示；对账在后台，不阻塞列表。
+    SourceTimes.reconcileSites(widget.sub.url, _sites).then((_) async {
+      final times = await SourceTimes.loadSiteTimes();
+      if (mounted) setState(() => _siteTimes = times);
+    });
     _reloadResults();
     // 后台自动检测写新结果时状态点跟着更新，不用重进页面。
     SourceChecker.resultsRevision.addListener(_reloadResults);
@@ -2415,6 +3088,7 @@ class _SiteListPageState extends State<_SiteListPage> {
 
   @override
   void dispose() {
+    _searchCtrl.dispose();
     SourceChecker.resultsRevision.removeListener(_reloadResults);
     super.dispose();
   }
@@ -2645,12 +3319,12 @@ class _SiteListPageState extends State<_SiteListPage> {
     }
   }
 
-  List<int> get _visibleOrder => _hideFailed
-      ? _order
-          .where((i) =>
-              _results[i]?.status != SourceCheckStatus.failed)
-          .toList()
-      : _order;
+  List<int> get _visibleOrder => _order
+      .where((i) =>
+          (!_hideFailed ||
+              _results[i]?.status != SourceCheckStatus.failed) &&
+          _matchesQuery(i))
+      .toList();
 
   @override
   Widget build(BuildContext context) {
@@ -2674,6 +3348,45 @@ class _SiteListPageState extends State<_SiteListPage> {
       ),
       body: Column(
         children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+            child: TextField(
+              controller: _searchCtrl,
+              decoration: InputDecoration(
+                hintText: '搜索本订阅的源',
+                prefixIcon: const Icon(Icons.search),
+                suffixIcon: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.clear),
+                        tooltip: '清空',
+                        onPressed: () => setState(() {
+                          _searchCtrl.clear();
+                          _query = '';
+                        }),
+                      ),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(28),
+                  borderSide: BorderSide.none,
+                ),
+                filled: true,
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _query = v.trim()),
+            ),
+          ),
+          if (_query.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text('找到 ${_visibleOrder.length} 个源',
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        color:
+                            Theme.of(context).colorScheme.onSurfaceVariant)),
+              ),
+            ),
           if (_checking || _results.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
@@ -2709,7 +3422,17 @@ class _SiteListPageState extends State<_SiteListPage> {
           Expanded(
             child: Builder(builder: (ctx) {
               final order = _visibleOrder;
-              final hasGroups =
+              if (order.isEmpty && _query.isNotEmpty) {
+                return Center(
+                    child: Text('没有找到名字含「$_query」的源',
+                        style: TextStyle(
+                            color: Theme.of(ctx)
+                                .colorScheme
+                                .onSurfaceVariant)));
+              }
+              // 搜索时平铺结果，不受分组收起影响，免得
+              // 匹配的源藏在收起的分组里像没搜到。
+              final hasGroups = _query.isEmpty &&
                   order.any((i) => _siteGroupOf(sites[i]).isNotEmpty);
               // 有单源分组时按分组分段显示（未分组最后），
               // 段内仍是置顶/禁用沉底顺序。旧单字段与单源
@@ -2841,14 +3564,7 @@ class _SiteListPageState extends State<_SiteListPage> {
                               color: grey, fontSize: 16, fontWeight: FontWeight.w600, height: 1.15)),
                       subtitle: Text(
                           withRemark(
-                              r?.msg ??
-                                  (!pref.enabled
-                                      ? '已禁用'
-                                      : (site.type == 7
-                                          ? 'iDuanju 插件源'
-                                          : (site.type == 3
-                                              ? _spiderLabel(site)
-                                              : 'CMS 源'))),
+                              '${r?.msg ?? (!pref.enabled ? '已禁用' : (site.type == 7 ? 'iDuanju 插件源' : (site.type == 3 ? _spiderLabel(site) : 'CMS 源')))}${_siteTimeSeg(site)}',
                               pref.remark),
                           // 失效原因完整展示：不截断、多行换行
                           // （2026-12-21 截图，原因被省略号吃掉）。

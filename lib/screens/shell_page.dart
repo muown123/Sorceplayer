@@ -3,7 +3,9 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import '../widgets/responsive.dart';
+import '../widgets/clearable_search_field.dart';
 import '../widgets/glass.dart';
+import '../widgets/liquid_capsule.dart';
 import '../widgets/library_entries.dart';
 import '../widgets/confirm_delete.dart';
 
@@ -168,10 +170,12 @@ class _ShellPageState extends State<ShellPage>
   }
   Timer? _collapseTimer; // 上滑收起延迟 0.3 秒，防误收
 
+  // 参考图式实心图标：首页播放块、点播源九宫格、
+  // 资源库叠层、搜索放大镜、我的实心人像、更多三点。
   static const _tabs = {
-    'home': (Icons.home_rounded, '首页'),
+    'home': (Icons.ondemand_video, '首页'),
     'sources': (Icons.grid_view_rounded, '点播源'),
-    'library': (Icons.dns_rounded, '资源库'),
+    'library': (Icons.video_library, '资源库'),
     'search': (Icons.search, '搜索'),
     'mine': (Icons.account_circle, '我的'),
     'more': (Icons.more_horiz, '更多'),
@@ -184,19 +188,27 @@ class _ShellPageState extends State<ShellPage>
     // 更亮的描边 + 外阴影，透得出底下海报又不糊字。
     // 文字/图标加深：深色主题用近纯白（未选中也不发灰），
     // 浅色主题用近纯黑，未选中 alpha 0.72 而非原来的 0.45。
-    final glassColor =
-        dark ? const Color(0xB31C1C1F) : const Color(0xBFFFFFFF);
+    final glassColor = dark
+        ? const Color(0x991C1C1F)
+        : Colors.white.withValues(alpha: 0.58);
     final glassBorder = dark
-        ? Colors.white.withValues(alpha: 0.28)
-        : Colors.white.withValues(alpha: 0.9);
+        ? Colors.white.withValues(alpha: 0.24)
+        : Colors.white.withValues(alpha: 0.95);
     // Rex 式底栏：选中用强调色 + 淡色胶囊，未选中中性灰白，
     // 不再整栏纯白靠字重区分。
-    final accent = Theme.of(context).colorScheme.primary;
-    final selectedPill = accent.withValues(alpha: dark ? 0.20 : 0.14);
+    // 参考图色号：选中 iOS 蓝，未选图标近黑、文字中灰。
+    final accent =
+        dark ? const Color(0xFF0A84FF) : const Color(0xFF007AFF);
+    final selectedPill = dark
+        ? Colors.white.withValues(alpha: 0.16)
+        : Colors.black.withValues(alpha: 0.07);
     final fg = dark ? Colors.white : const Color(0xFF111114);
     final fgDim = dark
-        ? Colors.white.withValues(alpha: 0.82)
-        : Colors.black.withValues(alpha: 0.72);
+        ? Colors.white.withValues(alpha: 0.85)
+        : const Color(0xFF111114);
+    final fgText = dark
+        ? Colors.white.withValues(alpha: 0.62)
+        : const Color(0xFF6E6E73);
     // 自定义底栏：设置里改显示/隐藏/排序后即时重绘。
     return ValueListenableBuilder<BottomBarConfig>(
       valueListenable: BottomBarSettings.notifier,
@@ -290,7 +302,7 @@ class _ShellPageState extends State<ShellPage>
                     onTap: () => setState(() => _barCollapsed = false),
                     child: ClipOval(
                       child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+                        filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
                         child: Container(
                           width: 50,
                           height: 50,
@@ -323,16 +335,17 @@ class _ShellPageState extends State<ShellPage>
                   boxShadow: [
                     BoxShadow(
                       color: Colors.black
-                          .withValues(alpha: dark ? 0.45 : 0.18),
-                      blurRadius: 24,
-                      offset: const Offset(0, 8),
+                          .withValues(alpha: dark ? 0.40 : 0.12),
+                      blurRadius: 28,
+                      spreadRadius: -4,
+                      offset: const Offset(0, 10),
                     ),
                   ],
                 ),
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(32),
                   child: BackdropFilter(
-                    filter: ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+                    filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 5, vertical: 5),
@@ -341,46 +354,43 @@ class _ShellPageState extends State<ShellPage>
                         borderRadius: BorderRadius.circular(32),
                         border: Border.all(color: glassBorder, width: 1),
                       ),
-                      child: Row(
-                        children: [
-                          for (final id in barConfig.visible)
-                            Expanded(
-                              child: GestureDetector(
-                                behavior: HitTestBehavior.opaque,
-                                // 点哪个回哪个自己的最开始页面
-                                //（不是回 App 首页），已在该栏也重置。
-                                onTap: () => _goTab(id),
-                                child: Container(
-                                  padding:
-                                      const EdgeInsets.symmetric(vertical: 6),
-                                  decoration: BoxDecoration(
-                                    color: _tabId == id
-                                        ? selectedPill
-                                        : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(26),
-                                  ),
-                                  child: Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(_tabs[id]!.$1,
-                                          size: 24,
-                                          color: _tabId == id ? accent : fgDim),
-                                      const SizedBox(height: 1),
-                                      Text(_tabs[id]!.$2,
-                                          style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: _tabId == id
-                                                  ? FontWeight.w700
-                                                  : FontWeight.w600,
-                                              color: _tabId == id
-                                                  ? accent
-                                                  : fgDim)),
-                                    ],
-                                  ),
-                                ),
-                              ),
+                      // 液态胶囊：选中底滑到目标栏，拉伸形变，
+                      // 图标/文字颜色随覆盖度渐变（参考录屏）。
+                      child: LiquidCapsuleGroup(
+                        itemCount: barConfig.visible.length,
+                        selectedIndex:
+                            barConfig.visible.indexOf(_tabId),
+                        equalWidth: true,
+                        radius: 26,
+                        indicatorColor: selectedPill,
+                        // 点哪个回哪个自己的最开始页面
+                        //（不是回 App 首页），已在该栏也重置。
+                        onTap: (i) => _goTab(barConfig.visible[i]),
+                        itemBuilder: (context, i, highlight) {
+                          final id = barConfig.visible[i];
+                          return Padding(
+                            padding:
+                                const EdgeInsets.symmetric(vertical: 6),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(_tabs[id]!.$1,
+                                    size: 25,
+                                    color: Color.lerp(
+                                        fgDim, accent, highlight)),
+                                const SizedBox(height: 2),
+                                Text(_tabs[id]!.$2,
+                                    style: TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: highlight > 0.5
+                                            ? FontWeight.w600
+                                            : FontWeight.w500,
+                                        color: Color.lerp(
+                                            fgText, accent, highlight))),
+                              ],
                             ),
-                        ],
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -1640,28 +1650,20 @@ class _HomePageState extends State<_HomePage> {
                     // 服务器列表），不平铺各订阅里的源。
                     SizedBox(
                       height: 44,
-                      child: ListView.separated(
-                        scrollDirection: Axis.horizontal,
-                        padding:
-                            const EdgeInsets.symmetric(horizontal: 16),
-                        itemCount: groups.length,
-                        separatorBuilder: (_, __) =>
-                            const SizedBox(width: 8),
-                        itemBuilder: (_, i) => ChoiceChip(
-                          label: Text(groups[i]),
-                          selected: group == i,
-                          onSelected: (_) => setSheet(() {
-                            group = i;
-                            openedSub = null;
-                            query = '';
-                            searchCtl.clear();
-                          }),
-                        ),
+                      child: LiquidChipRow(
+                        labels: groups,
+                        selectedIndex: group,
+                        onTap: (i) => setSheet(() {
+                          group = i;
+                          openedSub = null;
+                          query = '';
+                          searchCtl.clear();
+                        }),
                       ),
                     ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                      child: TextField(
+                      child: ClearableSearchField(
                         controller: searchCtl,
                         decoration: InputDecoration(
                           hintText: group == 3
@@ -2556,11 +2558,7 @@ class _HomePageState extends State<_HomePage> {
           ConstrainedBox(
             constraints: BoxConstraints(
                 maxWidth: MediaQuery.sizeOf(context).width * 0.58),
-            child: Material(
-              color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
-              borderRadius: BorderRadius.circular(28),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(28),
+            child: GlassSurface(
                 onTap: _pickHomeSource,
                 child: Padding(
                   padding:
@@ -2585,7 +2583,6 @@ class _HomePageState extends State<_HomePage> {
                     Icon(Icons.keyboard_arrow_down, color: cs.primary),
                   ]),
                 ),
-              ),
             ),
           ),
           const Spacer(),
@@ -2600,21 +2597,14 @@ class _HomePageState extends State<_HomePage> {
               onPressed: _edit,
             ),
           ),
-          SizedBox(
-            width: 44,
-            height: 44,
-            child: Material(
-              color: cs.surfaceContainerHighest.withValues(alpha: 0.75),
-              shape: const CircleBorder(),
-              child: IconButton(
-                tooltip: '搜索',
-                padding: EdgeInsets.zero,
-                icon: Icon(Icons.search, color: cs.primary),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(builder: (_) => const SearchPage()),
-                ),
-              ),
+          GlassCircleButton(
+            icon: Icons.search,
+            size: 44,
+            iconSize: 22,
+            tooltip: '搜索',
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const SearchPage()),
             ),
           ),
         ],
@@ -2802,43 +2792,33 @@ class _HomePageState extends State<_HomePage> {
     if (_homeSite == null || _homeCats.isEmpty) {
       return const SizedBox.shrink();
     }
-    Widget capsule(String label, bool selected, VoidCallback onTap) {
-      final cs = Theme.of(context).colorScheme;
-      return Padding(
-        padding: const EdgeInsets.only(right: 10),
-        child: Material(
-          color: selected
-              ? cs.primaryContainer
-              : cs.surfaceContainerHighest.withValues(alpha: 0.7),
-          borderRadius: BorderRadius.circular(24),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(24),
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
-              child: Text(label,
-                  style: TextStyle(
-                      fontSize: 15,
-                      fontWeight:
-                          selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected ? cs.onPrimaryContainer : cs.onSurface)),
-            ),
-          ),
-        ),
-      );
-    }
-
+    final cs = Theme.of(context).colorScheme;
+    final labels = ['最新', for (final cat in _homeCats) cat.name];
+    final selected = _homeCatId == null
+        ? 0
+        : _homeCats.indexWhere((c) => c.id == _homeCatId) + 1;
     return SizedBox(
       height: 56,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(16, 10, 6, 2),
-        children: [
-          capsule('最新', _homeCatId == null, () => _pickCategory(null)),
-          for (final cat in _homeCats)
-            capsule(cat.name, _homeCatId == cat.id,
-                () => _pickCategory(cat)),
-        ],
+      child: LiquidCapsuleGroup(
+        itemCount: labels.length,
+        selectedIndex: selected,
+        scrollable: true,
+        spacing: 10,
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 2),
+        onTap: (i) =>
+            _pickCategory(i == 0 ? null : _homeCats[i - 1]),
+        itemBackgroundBuilder: (context, i) => DecoratedBox(
+            decoration: glassChipDecoration(context, selected: false)),
+        itemBuilder: (context, i, highlight) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 11),
+          child: Text(labels[i],
+              style: TextStyle(
+                  fontSize: 15,
+                  fontWeight:
+                      highlight > 0.5 ? FontWeight.w700 : FontWeight.w500,
+                  color: Color.lerp(
+                      cs.onSurface, cs.onPrimaryContainer, highlight))),
+        ),
       ),
     );
   }
@@ -3768,7 +3748,7 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
             padding: centeredPadding(context, top: 8, bottom: 0),
             child: Column(
               children: [
-                TextField(
+                ClearableSearchField(
                   decoration: InputDecoration(
                     hintText: _tab == 0 ? '搜索收藏' : '搜索浏览记录',
                     prefixIcon: const Icon(Icons.search),
@@ -3823,25 +3803,18 @@ class _FavoritesHistoryPageState extends State<_FavoritesHistoryPage> {
                 const SizedBox(height: 10),
                 SizedBox(
                   height: 40,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    children: [
-                      for (final (kind, label) in tabs)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 8),
-                          child: ChoiceChip(
-                            label: Text(label),
-                            selected: filter == kind,
-                            onSelected: (_) => setState(() {
-                              if (_tab == 0) {
-                                _favFilter = kind;
-                              } else {
-                                _historyFilter = kind;
-                              }
-                            }),
-                          ),
-                        ),
-                    ],
+                  child: LiquidChipRow(
+                    labels: [for (final (_, label) in tabs) label],
+                    selectedIndex:
+                        tabs.indexWhere((e) => e.$1 == filter),
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    onTap: (i) => setState(() {
+                      if (_tab == 0) {
+                        _favFilter = tabs[i].$1;
+                      } else {
+                        _historyFilter = tabs[i].$1;
+                      }
+                    }),
                   ),
                 ),
               ],

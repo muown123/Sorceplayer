@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import '../widgets/responsive.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -11,6 +12,7 @@ import '../services/bottom_bar.dart';
 import '../services/discover_layout.dart';
 import '../services/store.dart';
 import 'backup_page.dart';
+import 'export_subscription_page.dart';
 import 'discover_edit_page.dart';
 import 'data_resources_page.dart';
 import 'icon_library_page.dart';
@@ -300,14 +302,11 @@ class _SettingsPageState extends State<SettingsPage> {
           const SizedBox(height: 8),
           ValueListenableBuilder<ThemeMode>(
             valueListenable: AppSettings.themeMode,
-            builder: (ctx, mode, _) => SegmentedButton<ThemeMode>(
-              segments: const [
-                ButtonSegment(value: ThemeMode.system, label: Text('跟随系统')),
-                ButtonSegment(value: ThemeMode.light, label: Text('浅色')),
-                ButtonSegment(value: ThemeMode.dark, label: Text('深色')),
-              ],
-              selected: {mode},
-              onSelectionChanged: (s) => AppSettings.setThemeMode(s.first),
+            builder: (ctx, mode, _) => LiquidSegmented<ThemeMode>(
+              values: const [ThemeMode.system, ThemeMode.light, ThemeMode.dark],
+              labels: const ['跟随系统', '浅色', '深色'],
+              selected: mode,
+              onChanged: AppSettings.setThemeMode,
             ),
           ),
           const SizedBox(height: 24),
@@ -561,6 +560,18 @@ class _SettingsPageState extends State<SettingsPage> {
                   onTap: () => Navigator.push(
                     context,
                     MaterialPageRoute(builder: (_) => const BackupPage()),
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.ios_share_outlined),
+                  title: const Text('导出订阅'),
+                  subtitle: const Text('勾选源生成订阅 JSON，放到网上就是订阅链接'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                        builder: (_) => const ExportSubscriptionPage()),
                   ),
                 ),
                 const Divider(height: 1),
@@ -893,19 +904,14 @@ class _PlayerSettingsPageState extends State<PlayerSettingsPage> {
           Card(
             child: Padding(
               padding: const EdgeInsets.all(12),
-              child: Wrap(
-                spacing: 8,
-                children: [
-                  for (final s in _speeds)
-                    ChoiceChip(
-                      label: Text(_speedLabel(s)),
-                      selected: s == _speed,
-                      onSelected: (_) async {
-                        setState(() => _speed = s);
-                        await Store.saveDefaultSpeed(s);
-                      },
-                    ),
-                ],
+              child: LiquidChipRow(
+                labels: [for (final s in _speeds) _speedLabel(s)],
+                selectedIndex: _speeds.indexOf(_speed),
+                padding: EdgeInsets.zero,
+                onTap: (i) async {
+                  setState(() => _speed = _speeds[i]);
+                  await Store.saveDefaultSpeed(_speeds[i]);
+                },
               ),
             ),
           ),

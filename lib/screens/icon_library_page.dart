@@ -6,6 +6,7 @@ import 'package:image_picker/image_picker.dart';
 import '../services/cover_image.dart';
 import '../services/icon_library.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/clearable_search_field.dart';
 
 /// 自定义图标库：添加图标库 JSON 链接（如 Rex-icons.json），
 /// 图标清单本地缓存，网格点选返回图标图片地址。
@@ -300,7 +301,7 @@ class _IconGridPageState extends State<_IconGridPage> {
       body: Column(children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-          child: TextField(
+          child: ClearableSearchField(
             decoration: InputDecoration(
               hintText: '搜索图标（共 ${widget.library.icons.length} 个）',
               prefixIcon: const Icon(Icons.search),

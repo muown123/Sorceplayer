@@ -6,6 +6,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../services/cloud_drives.dart';
 import '../widgets/cloud_icons.dart';
+import '../widgets/clearable_search_field.dart';
 import '../widgets/confirm_delete.dart';
 import 'player_page.dart';
 import 'tianyi_web_login.dart';
@@ -672,7 +673,7 @@ class _CloudFilesPageState extends State<_CloudFilesPage> {
           ],
         ),
         body: Column(children: [
-          if (_showSearch) Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 8), child: TextField(decoration: InputDecoration(hintText: '搜索', prefixIcon: const Icon(Icons.search), filled: true, border: OutlineInputBorder(borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none), contentPadding: EdgeInsets.zero), onChanged: (v)=>setState(()=>_query=v))),
+          if (_showSearch) Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 8), child: ClearableSearchField(decoration: InputDecoration(hintText: '搜索', prefixIcon: const Icon(Icons.search), filled: true, border: OutlineInputBorder(borderRadius: BorderRadius.circular(24), borderSide: BorderSide.none), contentPadding: EdgeInsets.zero), onChanged: (v)=>setState(()=>_query=v))),
           if (_selecting) Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: Row(children: [Text('已选 ${_selected.length}'), const Spacer(), TextButton(onPressed: (){ final v=files.where((e)=>_selected.contains(e.id)&&(e.isVideo||e.isAudio)).firstOrNull; if(v!=null)_open(v); }, child: const Text('播放')), TextButton(onPressed: ()=>setState((){_selecting=false;_selected.clear();}), child: const Text('取消'))])),
           Expanded(child: _loading
             ? const Center(child: CircularProgressIndicator())

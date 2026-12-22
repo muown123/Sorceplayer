@@ -1,5 +1,33 @@
 import 'package:flutter/material.dart';
 
+/// 来源弹窗输入框统一样式（2026-12-22）：独立描边框 + 填充底，
+/// 深浅主题都看得清，不再是黏连的下划线。label 浮在框边上。
+InputDecoration sourceFieldDecoration(
+  BuildContext context, {
+  required String label,
+  String? hint,
+  Widget? suffixIcon,
+}) {
+  final cs = Theme.of(context).colorScheme;
+  OutlineInputBorder border(Color color, double width) =>
+      OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide(color: color, width: width),
+      );
+  return InputDecoration(
+    labelText: label,
+    hintText: hint,
+    suffixIcon: suffixIcon,
+    filled: true,
+    fillColor: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+    contentPadding:
+        const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+    border: border(cs.outline, 1.2),
+    enabledBorder: border(cs.outline, 1.2),
+    focusedBorder: border(cs.primary, 2),
+  );
+}
+
 /// 改名/备注对话框（订阅、直播源、媒体源、订阅内站点共用）。
 /// 名称不能为空；备注可空（清空即删除备注）。取消返回 null。
 Future<({String name, String remark})?> showNameRemarkDialog(
@@ -20,12 +48,13 @@ Future<({String name, String remark})?> showNameRemarkDialog(
           TextField(
             controller: nameCtl,
             autofocus: true,
-            decoration: const InputDecoration(labelText: '名称'),
+            decoration: sourceFieldDecoration(ctx, label: '名称'),
           ),
+          const SizedBox(height: 16),
           TextField(
             controller: remarkCtl,
             decoration:
-                const InputDecoration(labelText: '备注（可空，显示在副标题）'),
+                sourceFieldDecoration(ctx, label: '备注（可空，显示在副标题）'),
           ),
         ],
       ),

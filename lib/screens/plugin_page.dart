@@ -1,8 +1,14 @@
 import 'package:flutter/material.dart';
+import '../widgets/liquid_capsule.dart';
 import 'package:flutter/services.dart';
 import '../widgets/responsive.dart';
+import '../widgets/clearable_search_field.dart';
 
+import '../models/models.dart';
+import '../services/media_sources.dart';
 import '../services/plugin_registry.dart';
+import 'media_pages.dart';
+import 'site_page.dart';
 import '../services/source_config.dart';
 
 /// i短剧式插件页：已启用/可更新/订阅源统计、频道工作台/订阅双页签、
@@ -218,6 +224,59 @@ class _PluginPageState extends State<PluginPage> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content:
             Text('已${enabled ? '启用' : '停用'} ${targets.length} 个插件')));
+  }
+
+  /// 点插件打开内容播放（2026-12-22）：以前点按只看日志，
+  /// 用户找不到播放入口。iDuanju 影视插件按 type7 站打开，
+  /// 媒体插件进对应媒体页；HG/WeBox/Rex 需要订阅里的站点
+  /// 配置才能打开，引导到点播源「插件」区点开。
+  void _openPlugin(PluginRecord p) {
+    if (!p.enabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('该插件已停用，先打开右侧开关')));
+      return;
+    }
+    if (p.format == 'idj' && (p.group == '长视频' || p.group == '短剧')) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+            builder: (_) => SitePage(
+                site: Site(
+                    key: p.id, name: p.name, type: 7, api: p.manifestUrl))),
+      );
+      return;
+    }
+    final kind = switch (p.group) {
+      '音乐' => MediaKind.music,
+      '漫画' => MediaKind.comic,
+      '小说' => MediaKind.novel,
+      '听书' => MediaKind.audiobook,
+      _ => null,
+    };
+    if (kind != null &&
+        const {'idj', 'venera', 'musicfree', 'legado', 'ctts', 'lx'}
+            .contains(p.format)) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+            builder: (_) => MediaHomePage(
+                  kind: kind,
+                  audiobook: kind == MediaKind.audiobook,
+                  initialPlugin: MediaPlugin(
+                    name: p.name,
+                    manifestUrl: p.manifestUrl,
+                    type: kind.typeName,
+                    format: p.format,
+                    adult: p.adult,
+                    version: p.version,
+                    description: p.description,
+                  ),
+                )),
+      );
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('到点播源「插件」区按订阅展开，点这个插件即可打开播放')));
   }
 
   /// JS/调试日志：复用源配置的 SourceDebugLog（按源 URL 分桶），
@@ -451,7 +510,7 @@ class _PluginPageState extends State<PluginPage> {
             _stat('订阅源', '$okSubs 正常'),
           ]),
           const SizedBox(height: 14),
-          TextField(
+          ClearableSearchField(
             decoration: const InputDecoration(
               hintText: '搜索插件名 / 来源订阅…',
               prefixIcon: Icon(Icons.search),
@@ -464,20 +523,20 @@ class _PluginPageState extends State<PluginPage> {
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(children: [
-              for (final f in ['全部', '已启用', '已停用', '可更新'])
-                Padding(
-                  padding: const EdgeInsets.only(right: 8),
-                  child: ChoiceChip(
-                    label: Text(switch (f) {
-                      '全部' => '全部 ${_plugins.length}',
-                      '已启用' => '已启用 $enabled',
-                      '已停用' => '已停用 ${_plugins.length - enabled}',
-                      _ => '可更新 $updates',
-                    }),
-                    selected: _filter == f,
-                    onSelected: (_) => setState(() => _filter = f),
-                  ),
-                ),
+              LiquidChipRow(
+                labels: [
+                  '全部 ${_plugins.length}',
+                  '已启用 $enabled',
+                  '已停用 ${_plugins.length - enabled}',
+                  '可更新 $updates',
+                ],
+                selectedIndex:
+                    const ['全部', '已启用', '已停用', '可更新'].indexOf(_filter),
+                padding: const EdgeInsets.only(right: 8),
+                scrollable: false,
+                onTap: (i) => setState(() =>
+                    _filter = const ['全部', '已启用', '已停用', '可更新'][i]),
+              ),
               TextButton(
                 onPressed: _batching ? null : () => _batchSetEnabled(true),
                 child: const Text('筛选内启用'),
@@ -583,7 +642,7 @@ class _PluginPageState extends State<PluginPage> {
             ],
           ]),
           subtitle: Text(p.sourceName),
-          onTap: () => _showLog(p),
+          onTap: () => _openPlugin(p),
           trailing: Row(mainAxisSize: MainAxisSize.min, children: [
             IconButton(
               icon: const Icon(Icons.article_outlined, size: 20),
@@ -683,14 +742,11 @@ class _PluginPageState extends State<PluginPage> {
           : Column(children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: SegmentedButton<int>(
-                  segments: [
-                    const ButtonSegment(value: 0, label: Text('频道工作台')),
-                    ButtonSegment(
-                        value: 1, label: Text('订阅 (${_subs.length})')),
-                  ],
-                  selected: {_tab},
-                  onSelectionChanged: (s) => setState(() => _tab = s.first),
+                child: LiquidSegmented<int>(
+                  values: const [0, 1],
+                  labels: ['频道工作台', '订阅 (${_subs.length})'],
+                  selected: _tab,
+                  onChanged: (v) => setState(() => _tab = v),
                 ),
               ),
               Expanded(child: _tab == 0 ? _workbench() : _subscriptions()),

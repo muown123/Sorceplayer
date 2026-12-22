@@ -4,6 +4,9 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import '../widgets/confirm_delete.dart';
+import '../widgets/clearable_search_field.dart';
+import '../widgets/glass.dart';
+import '../widgets/liquid_capsule.dart';
 
 import '../models/models.dart';
 import '../services/cover_image.dart';
@@ -401,7 +404,7 @@ class _SitePageState extends State<SitePage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
+              ClearableSearchField(
                 controller: controller,
                 autofocus: true,
                 decoration: const InputDecoration(hintText: '输入片名'),
@@ -598,30 +601,34 @@ class _SitePageState extends State<SitePage> {
           if (_cats.isNotEmpty)
             SizedBox(
               height: 48,
-              // 分类可能几十个：懒加载只建可见 chip（任务8）。
-              child: ListView.builder(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
+              // 液态胶囊分类：选中底滑动拉伸到目标分类。
+              child: LiquidCapsuleGroup(
                 itemCount: _cats.length + 1,
-                itemBuilder: (ctx, i) {
-                  if (i == 0) {
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: ChoiceChip(
-                        label: const Text('最新'),
-                        selected: _currentCat == null,
-                        onSelected: (_) => _loadHome(),
-                      ),
-                    );
-                  }
-                  final cat = _cats[i - 1];
+                selectedIndex: _currentCat == null
+                    ? 0
+                    : _cats.indexWhere((c) => c.id == _currentCat) + 1,
+                scrollable: true,
+                spacing: 8,
+                padding: const EdgeInsets.symmetric(
+                    horizontal: 12, vertical: 6),
+                onTap: (i) =>
+                    i == 0 ? _loadHome() : _loadCategory(_cats[i - 1]),
+                itemBackgroundBuilder: (ctx, i) => DecoratedBox(
+                    decoration:
+                        glassChipDecoration(ctx, selected: false)),
+                itemBuilder: (ctx, i, highlight) {
+                  final cs = Theme.of(ctx).colorScheme;
                   return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: ChoiceChip(
-                      label: Text(cat.name),
-                      selected: _currentCat == cat.id,
-                      onSelected: (_) => _loadCategory(cat),
-                    ),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 8),
+                    child: Text(i == 0 ? '最新' : _cats[i - 1].name,
+                        style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: highlight > 0.5
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: Color.lerp(cs.onSurface,
+                                cs.onPrimaryContainer, highlight))),
                   );
                 },
               ),
