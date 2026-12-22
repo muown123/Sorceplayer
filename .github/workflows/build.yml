@@ -11,7 +11,7 @@ on:
 jobs:
   ios:
     name: iOS 未签名 IPA
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       SERIOUS_PYTHON_VERSION: '3.13'
       SERIOUS_PYTHON_APP: ${{ github.workspace }}/build/serious-python/app
@@ -19,7 +19,7 @@ jobs:
       SERIOUS_PYTHON_BUNDLE_ID: com.muown.muownPlayer
     steps:
       - uses: actions/checkout@v4
-      - name: 选择 Xcode 26（macos-15）
+      - name: 选择 Xcode 26（macos-26）
         run: |
           ls /Applications | grep -i xcode || true
           XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
@@ -96,6 +96,7 @@ jobs:
           print(p.read_text())
           PY
       - name: 注入本机翻译桥（OnDeviceTranslateBridge）
+        if: false
         run: |
           cp ios_native/OnDeviceTranslateBridge.swift ios/Runner/OnDeviceTranslateBridge.swift
           python3 - <<'PY'
