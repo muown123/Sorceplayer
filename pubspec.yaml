@@ -78,7 +78,7 @@ dependencies:
 # AGP 8.13.2 / Gradle 8.13 / compileSdk 36 / targetSdk 35 /
 # --android-skip-build-dependency-validation，勿升 1.3.8。
 dependency_overrides:
-  media_kit_libs_android_video: 1.3.7
+  media_kit_libs_android_video: 1.3.8
 
 dev_dependencies:
   flutter_test:
