@@ -19,6 +19,12 @@ jobs:
       SERIOUS_PYTHON_BUNDLE_ID: com.muown.muownPlayer
     steps:
       - uses: actions/checkout@v4
+      - name: 选择 Xcode 26（macos-15）
+        run: |
+          ls /Applications | grep -i xcode || true
+          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          xcodebuild -version
       - name: 解压 sorce-lib（覆盖 lib/app/pubspec.yaml）
         run: unzip -o sorce-lib.zip
       - uses: subosito/flutter-action@v2
