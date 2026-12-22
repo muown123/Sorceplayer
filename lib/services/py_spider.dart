@@ -10,6 +10,7 @@ import 'package:serious_python/serious_python.dart';
 import '../models/models.dart';
 import 'spider.dart';
 import 'local_files.dart';
+import 'cover_proxy.dart';
 
 /// py 源执行失败（源加载失败、宿主报错、运行时起不来等）。
 /// [message] 为可直接展示给用户的中文说明。
@@ -336,9 +337,21 @@ class PySpider implements Spider {
     await _ensureRuntime();
     if (_loadedKey == _key) return;
     final code = _codeCache[apiUrl] ??= await _fetchCode();
+    // py 请求经 Dart 转发端点（CoverProxy /pyfetch）：每次 load
+    // 把当前随机端口告诉宿主，宿主写进 SORCE_PY_FETCH 环境变量，
+    // 插件与 requests 顶替层优先走它，绕开 urllib TLS 被掐。
+    try {
+      await CoverProxy.ensureStarted();
+    } catch (_) {}
     await _post(
       '/load',
-      {'name': name, 'code': code, 'ext': _ext ?? '', 'key': _key},
+      {
+        'name': name,
+        'code': code,
+        'ext': _ext ?? '',
+        'key': _key,
+        'fetch_base': CoverProxy.baseUrl,
+      },
       timeout: _probeCap(const Duration(seconds: 30)),
       what: '加载 py 源「$name」',
     );

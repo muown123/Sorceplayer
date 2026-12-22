@@ -51,6 +51,7 @@ class CoverProxy {
   static Future<void> _handle(HttpRequest req) async {
     if (req.uri.path == '/vimg') return _handleVenera(req);
     if (req.uri.path == '/img') return _handleImg(req);
+    if (req.uri.path == '/pyfetch') return _handlePyFetch(req);
     try {
       final u = req.uri.queryParameters['u'] ?? '';
       final key = req.uri.queryParameters['k'] ?? '';
@@ -147,3 +148,53 @@ Future<void> _handleImg(HttpRequest req) async {
     }
     await req.response.close();
   }
+
+/// py 源请求经 Dart 转发：插件 urllib 的 TLS 指纹/DNS 在部分站点
+/// （CF 前置）被无响应掐断，浏览器与 Dart http 却能通。宿主把
+/// SORCE_PY_FETCH 指向这里，py 侧 POST {url,method,headers,
+/// body_b64,timeout}，回 {status,headers,body_b64,url} 或 {error}。
+Future<void> _handlePyFetch(HttpRequest req) async {
+  Map<String, dynamic> out;
+  try {
+    final raw = await utf8.decoder.bind(req).join();
+    final j = jsonDecode(raw) as Map;
+    final url = '${j['url'] ?? ''}';
+    final method = ('${j['method'] ?? 'GET'}').toUpperCase();
+    final headers = <String, String>{};
+    ((j['headers'] as Map?) ?? {}).forEach((k, v) {
+      final key = '$k';
+      // 转发层自己处理编码/连接，透传会让 http 包解压错乱
+      if (!['accept-encoding', 'connection', 'host', 'content-length']
+          .contains(key.toLowerCase())) {
+        headers[key] = '$v';
+      }
+    });
+    var secs = (j['timeout'] as num?)?.toDouble() ?? 10;
+    if (secs < 1) secs = 1;
+    if (secs > 20) secs = 20;
+    final bodyB64 = '${j['body_b64'] ?? ''}';
+    final request = http.Request(method, Uri.parse(url))
+      ..headers.addAll(headers)
+      ..followRedirects = true
+      ..maxRedirects = 5;
+    if (bodyB64.isNotEmpty) request.bodyBytes = base64Decode(bodyB64);
+    final streamed =
+        await request.send().timeout(Duration(milliseconds: (secs * 1000).round()));
+    final resp = await http.Response.fromStream(streamed)
+        .timeout(Duration(milliseconds: (secs * 1000).round()));
+    final bytes = resp.bodyBytes.length > 8388608
+        ? resp.bodyBytes.sublist(0, 8388608)
+        : resp.bodyBytes;
+    out = {
+      'status': resp.statusCode,
+      'headers': resp.headers,
+      'body_b64': base64Encode(bytes),
+      'url': '${resp.request?.url ?? url}',
+    };
+  } catch (e) {
+    out = {'error': '$e'};
+  }
+  req.response.headers.contentType = ContentType('application', 'json');
+  req.response.write(jsonEncode(out));
+  await req.response.close();
+}

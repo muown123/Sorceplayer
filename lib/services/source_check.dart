@@ -57,7 +57,8 @@ class SourceChecker {
   static final resultsRevision = ValueNotifier<int>(0);
 
   static bool _isPy(Site s) =>
-      s.type == 3 && s.api.trim().toLowerCase().endsWith('.py');
+      s.type == 3 &&
+      s.api.trim().toLowerCase().split('?').first.split('#').first.endsWith('.py');
   static bool _isJar(Site s) =>
       s.type == 3 && s.api.trim().toLowerCase().startsWith('csp_');
   static bool _isJs(Site s) =>

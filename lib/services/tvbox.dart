@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/models.dart';
 import 'encrypted_source.dart';
 import 'local_files.dart';
+import 'source_times.dart';
 
 /// TVBox 订阅与 type=1 CMS API 客户端。
 class TvBox {
@@ -144,52 +145,46 @@ class TvBox {
     return jsonDecode(text);
   }
 
-  /// 导入时自动备注名：订阅 JSON name / 插件 manifest name /
-  /// iDuanju 订阅 name / WeBox name / py 文件名 / m3u 标题，
-  /// 取不到用文件名，再取不到用域名。拉取失败不抛错，走兜底。
-  static Future<String> suggestName(String url) async {
-    String fallback() {
-      final uri = Uri.tryParse(normalizeUrl(url));
-      final seg = uri?.pathSegments.where((s) => s.isNotEmpty).toList() ?? [];
-      if (seg.isNotEmpty) {
-        var f = safeDecode(seg.last);
-        f = f.replaceAll(
-            RegExp(r'\.(json|py|m3u8?|txt|js|db|sqlite3?)$', caseSensitive: false), '');
-        if (f.isNotEmpty) return f;
-      }
-      return uri?.host ?? url;
+  /// 链接兜底名（文件名/域名）：同步无请求，乐观添加先显这个，
+  /// 后台识别到真源名再更新。
+  static String fallbackName(String url) {
+    final uri = Uri.tryParse(normalizeUrl(url));
+    final seg = uri?.pathSegments.where((s) => s.isNotEmpty).toList() ?? [];
+    if (seg.isNotEmpty) {
+      var f = safeDecode(seg.last);
+      f = f.replaceAll(
+          RegExp(r'\.(json|py|m3u8?|txt|js|db|sqlite3?)$',
+              caseSensitive: false),
+          '');
+      if (f.isNotEmpty) return f;
     }
+    return uri?.host ?? url;
+  }
 
-    final path = LocalFiles.isLocalRef(url)
-        ? LocalFiles.fileNameOf(url).toLowerCase()
-        : Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
-    if (path.endsWith('.py') ||
-        RegExp(r'\.(db|sqlite3?)$').hasMatch(path)) {
-      return fallback();
-    }
+  /// 从已拉到的源原文同步解析源名（不发请求）：订阅 JSON name /
+  /// 插件 manifest name / Rex title / WeBox name / m3u 标题，
+  /// 取不到走 [fallbackName]。添加流程已拉过原文时用这个，
+  /// 不再为取名字重复拉一次链接。
+  static String nameFromText(String url, String text) {
+    final t0 = text.trim();
     try {
-      final resp = await _client
-          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
-          .timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) return fallback();
-      final text = utf8.decode(resp.bodyBytes, allowMalformed: true).trim();
-      if (text.contains('WidgetMetadata')) {
-        final m = RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]')
-            .firstMatch(text);
+      if (t0.contains('WidgetMetadata')) {
+        final m =
+            RegExp(r'title\s*:\s*["\x27]([^"\x27]+)["\x27]').firstMatch(t0);
         if (m != null) return m.group(1)!;
       }
-      if (text.contains('WeBox.define')) {
-        final m = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(text);
+      if (t0.contains('WeBox.define')) {
+        final m = RegExp(r"name\s*:\s*'([^']+)'").firstMatch(t0);
         if (m != null) return m.group(1)!;
       }
-      if (text.startsWith('#EXTM3U')) {
-        final m = RegExp(r'(?:name|tvg-name)="([^"]+)"').firstMatch(text);
+      if (t0.startsWith('#EXTM3U')) {
+        final m = RegExp(r'(?:name|tvg-name)="([^"]+)"').firstMatch(t0);
         if (m != null && m.group(1)!.trim().isNotEmpty) {
           return m.group(1)!.trim();
         }
-        return fallback();
+        return fallbackName(url);
       }
-      var t = text;
+      var t = t0;
       if (t.startsWith('\uFEFF')) t = t.substring(1);
       t = t
           .split('\n')
@@ -210,9 +205,29 @@ class TvBox {
         }
       }
     } catch (_) {}
-    return fallback();
+    return fallbackName(url);
   }
 
+  /// 导入时自动备注名：拉原文后 [nameFromText]，拉取失败走兜底。
+  /// 已有原文的调用方直接用 nameFromText，勿再走这里重复拉取。
+  static Future<String> suggestName(String url) async {
+    final path = LocalFiles.isLocalRef(url)
+        ? LocalFiles.fileNameOf(url).toLowerCase()
+        : Uri.tryParse(normalizeUrl(url))?.path.toLowerCase() ?? '';
+    if (path.endsWith('.py') ||
+        RegExp(r'\.(db|sqlite3?)$').hasMatch(path)) {
+      return fallbackName(url);
+    }
+    try {
+      final resp = await _client
+          .get(Uri.parse(normalizeUrl(url)), headers: {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 15));
+      if (resp.statusCode != 200) return fallbackName(url);
+      return nameFromText(
+          url, utf8.decode(resp.bodyBytes, allowMalformed: true));
+    } catch (_) {}
+    return fallbackName(url);
+  }
 
   /// 从源原文解析版本号：JSON 的 manifest.version / version /
   /// bookSourceVersion、Venera 仓库/Legado 数组首项、JS/py 的
@@ -406,6 +421,9 @@ class TvBox {
       }
       if (sites.isEmpty) return null;
       _sitesCache[url] = (sites: sites, at: at);
+      // 存量子源首次见到补记添加时间（后台，不阻塞秒开）；
+      // 缓存内容与时间表签名不一致说明期间更新过，同样对账。
+      unawaited(SourceTimes.reconcileSites(url, sites));
       return _withoutDeleted(url, sites);
     } catch (_) {
       return null;
@@ -489,6 +507,14 @@ class TvBox {
     if (sites.isNotEmpty) {
       _sitesCache[subscriptionUrl] = (sites: sites, at: DateTime.now());
       unawaited(_writeDiskCache(subscriptionUrl, sites));
+      // 源时间对账（后台不阻塞返回）：子源首次见到记添加、
+      // 定义变化记更新；订阅内容确有变化时订阅本身记更新
+      // 时间（首次建表不算，见 SourceTimes.reconcileSites）。
+      unawaited(() async {
+        if (await SourceTimes.reconcileSites(subscriptionUrl, sites)) {
+          await SourceTimes.markSubscriptionUpdated(subscriptionUrl);
+        }
+      }());
     }
     return sites;
   }
@@ -606,7 +632,7 @@ class TvBox {
               version: '${mf['version'] ?? ''}');
         }
         // 单个 iDuanju 插件 {manifest,files}
-        if (m['manifest'] is Map && m['files'] is Map) {
+        if (m['manifest'] is Map && (m['files'] is Map || m['files'] is List)) {
           final mf = (m['manifest'] as Map).cast<String, dynamic>();
           return Site(
               key: '${mf['id'] ?? 'idj'}',
@@ -916,7 +942,7 @@ class TvBox {
     // 单个 iDuanju 插件链接 {manifest, files:{main.js}}：一个站点。
     if (data is Map<String, dynamic> &&
         data['manifest'] is Map &&
-        data['files'] is Map) {
+        (data['files'] is Map || data['files'] is List)) {
       final m = data['manifest'] as Map;
       return [
         Site(

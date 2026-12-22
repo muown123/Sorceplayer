@@ -225,6 +225,9 @@ class VideoCover {
             RegExp(r'^t\d+\.cdn2020\.com$').hasMatch(uri.host) &&
             uri.host != 't33.cdn2020.com') {
           candidates.add(uri.replace(host: 't33.cdn2020.com').toString());
+          // build57 深查：只截镜像时镜像在用户网络被拦=全灭，
+          // 镜像失败后回退原主机（播放 play() 本就是这个顺序）。
+          candidates.add(url);
         } else {
           candidates.add(url);
         }
@@ -382,7 +385,7 @@ class VideoCover {
     mk.Player? player;
     final subs = <StreamSubscription<dynamic>>[];
     var stage = '初始化';
-    final deadline = DateTime.now().add(const Duration(seconds: 14));
+    final deadline = DateTime.now().add(const Duration(seconds: 18));
     bool timeLeft() => DateTime.now().isBefore(deadline);
     try {
       player = mk.Player(
@@ -412,6 +415,8 @@ class VideoCover {
         await Future.wait([
           set('hwdec', 'no'), // 软解：硬解帧在 GPU 里截不到像素
           set('aid', 'no'),
+          set('mute', 'yes'),
+          set('volume', '0'),
           set('cache', 'yes'),
           // 缩到 360 宽再截：三列网格约 118dp，够用且轻。
           set('vf', 'scale=360:-2'),
@@ -442,16 +447,18 @@ class VideoCover {
           if (!ready.isCompleted) ready.complete();
         }
       }));
-      // 暂停打开：只加载不播放，seek 后解目标帧，
-      // 不为封面预缓冲播放段。
+      // build57 深查（build56 真机全灭）：暂停打开+seek 后
+      // mpv 不解码出帧，旧补救只 play 600ms 就截，HLS 分片
+      // 还在缓冲必然截空，三个时间点全空。改静音直接播放，
+      // seek 后轮询截帧等帧真正出来。
       await p
           .open(
             mk.Media(url, httpHeaders: const {'User-Agent': _ua}),
-            play: false,
+            play: true,
           )
-          .timeout(const Duration(seconds: 6));
+          .timeout(const Duration(seconds: 8));
       stage = '等时长';
-      await ready.future.timeout(const Duration(seconds: 5),
+      await ready.future.timeout(const Duration(seconds: 8),
           onTimeout: () {});
       if (streamError != null && p.state.duration <= Duration.zero) {
         return (null, '播放器报错：$streamError', false);
@@ -459,44 +466,34 @@ class VideoCover {
       final duration = p.state.duration;
       var sawFrame = false;
       var sawBlack = false;
+      var shotError = '';
       for (final target in _targets(duration)) {
         if (!timeLeft()) break;
         stage = '跳到 ${target.inSeconds} 秒截帧';
         try {
           await p.seek(target).timeout(const Duration(seconds: 3));
         } catch (_) {}
-        // 等缓冲结束且位置接近目标，最长 2.5 秒。
+        try {
+          await p.play().timeout(const Duration(seconds: 2));
+        } catch (_) {}
+        // 轮询截帧最长 5 秒：等分片缓冲+解码出帧，
+        // 截到帧先验亮度，黑场才跳下一时间点。
         final waitEnd =
-            DateTime.now().add(const Duration(milliseconds: 2500));
+            DateTime.now().add(const Duration(seconds: 5));
+        var gotBlack = false;
         while (DateTime.now().isBefore(waitEnd) && timeLeft()) {
-          if (!p.state.buffering &&
-              p.state.position >= target - const Duration(seconds: 3)) {
-            break;
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 150));
-        }
-        final bytes = await _shot(p, platform, cacheDir);
-        if (bytes == null) {
-          // 暂停态没出帧：播放一小段再截一次（个别流暂停
-          // seek 不解码出帧）。
-          try {
-            await p.play().timeout(const Duration(seconds: 2));
-          } catch (_) {}
-          await Future<void>.delayed(const Duration(milliseconds: 600));
-          final retry = await _shot(p, platform, cacheDir);
-          try {
-            await p.pause().timeout(const Duration(seconds: 2));
-          } catch (_) {}
-          if (retry == null) continue;
+          await Future<void>.delayed(const Duration(milliseconds: 700));
+          final (bytes, err) = await _shot(p, platform, cacheDir);
+          if (err.isNotEmpty) shotError = err;
+          if (bytes == null) continue;
           sawFrame = true;
-          if (await _frameScore(retry) != null) return (retry, '', false);
-          sawBlack = true;
-          continue;
+          if (await _frameScore(bytes) != null) {
+            return (bytes, '', false);
+          }
+          gotBlack = true;
+          break;
         }
-        sawFrame = true;
-        if (await _frameScore(bytes) != null) return (bytes, '', false);
-        sawBlack = true;
-        // 黑场/白场：跳下一时间点，不缓存。
+        if (gotBlack) sawBlack = true;
       }
       if (sawBlack) {
         return (
@@ -507,8 +504,11 @@ class VideoCover {
       }
       return (
         null,
-        '已打开（时长 ${duration.inSeconds}s）但截不到帧'
+        '已打开（时长 ${duration.inSeconds}s，位置 '
+            '${p.state.position.inSeconds}s，缓冲=${p.state.buffering}，'
+            '宽=${p.state.width}）但截不到帧'
             '${streamError != null ? '，播放器报错：$streamError' : ''}'
+            '${shotError.isNotEmpty ? '，截帧报错：$shotError' : ''}'
             '${sawFrame ? '' : '，无帧输出'}',
         false
       );
@@ -524,8 +524,9 @@ class VideoCover {
 
   /// 截一帧：主路 screenshot-to-file video（解码帧），
   /// 副路 player.screenshot（vo 帧，个别平台兜底）。
-  static Future<List<int>?> _shot(
+  static Future<(List<int>?, String)> _shot(
       mk.Player p, Object? platform, Directory cacheDir) async {
+    var lastErr = '';
     if (platform is mk.NativePlayer) {
       File? shotFile;
       try {
@@ -540,12 +541,14 @@ class VideoCover {
           if (st.type == FileSystemEntityType.file && st.size > 1024) {
             final bytes = await shotFile.readAsBytes();
             unawaited(shotFile.delete().catchError((_) => shotFile!));
-            if (_isJpegOrPng(bytes)) return bytes;
+            if (_isJpegOrPng(bytes)) return (bytes, '');
             break;
           }
           await Future<void>.delayed(const Duration(milliseconds: 120));
         }
-      } catch (_) {}
+      } catch (e) {
+        lastErr = 'screenshot-to-file：$e';
+      }
       if (shotFile != null) {
         unawaited(shotFile.delete().catchError((_) => shotFile!));
       }
@@ -555,10 +558,15 @@ class VideoCover {
           .screenshot(format: 'image/jpeg')
           .timeout(const Duration(seconds: 2));
       if (shot != null && shot.length > 1024 && _isJpegOrPng(shot)) {
-        return shot;
+        return (shot, '');
       }
-    } catch (_) {}
-    return null;
+      if (lastErr.isEmpty) {
+        lastErr = 'screenshot 返回 ${shot?.length ?? 0} 字节';
+      }
+    } catch (e) {
+      lastErr = '$lastErr；screenshot：$e';
+    }
+    return (null, lastErr);
   }
 
   static bool _isJpegOrPng(List<int> b) =>

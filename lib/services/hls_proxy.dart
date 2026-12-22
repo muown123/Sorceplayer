@@ -699,7 +699,10 @@ class HlsProxy {
       'meter': meter ? '1' : '0',
       if (passthrough) 'mode': 'pass',
     }).query;
-    return 'http://127.0.0.1:$_port/hls?$q';
+    // 路径带 .m3u8/.ts 后缀：ffmpeg HLS demuxer 对无扩展名
+    // 分片 URL 报 Refusing to load potentially unsafe URL
+    // from a playlist（虎牙放映厅 MPV 内核实证），AVPlayer 不挑。
+    return 'http://127.0.0.1:$_port/hls.m3u8?$q';
   }
 
   /// Emby/Jellyfin 转码 HLS 计量透传：清单/分片全经本地代理
@@ -785,7 +788,8 @@ class HlsProxy {
         uri.host == '127.0.0.1' &&
         _port != 0 &&
         uri.port == _port &&
-        (uri.path == '/hls' || uri.path == '/media' || uri.path == '/seg');
+        (uri.path == '/hls' || uri.path == '/hls.m3u8' ||
+            uri.path == '/media' || uri.path == '/seg' || uri.path == '/seg.ts');
   }
 
   /// 已是本代理地址时改写 meter 标记（主播放器计量 / PiP 不计量）。
@@ -833,7 +837,7 @@ class HlsProxy {
       if (headers.isNotEmpty) 'h': base64UrlEncode(utf8.encode(jsonEncode(headers))),
       'meter': meter ? '1' : '0',
     }).query;
-    return 'http://127.0.0.1:$_port/seg?$q';
+    return 'http://127.0.0.1:$_port/seg.ts?$q';
   }
 
   /// 预处理：拉 playlist、去广告、缓存。返回 (播放地址, 去掉的广告秒数,
@@ -1102,7 +1106,7 @@ class HlsProxy {
   static Future<void> _handle(HttpRequest req) async {
     try {
       final u = req.uri.queryParameters['u'] ?? '';
-      if (req.uri.path == '/seg') {
+      if (req.uri.path == '/seg' || req.uri.path == '/seg.ts') {
         await _handleSeg(req, u);
         return;
       }

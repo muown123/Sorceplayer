@@ -69,7 +69,7 @@ bool showScroll;
 bool showTop;
 bool showBottom;
 String blockKeywords;
-bool antiBlock; // 防挡人：中间区域降透明+密度自适应
+bool antiBlock; // 防挡人：中间人脸带不排弹幕+密度自适应
 bool searchRecord; // 弹幕搜索记录：记录匹配历史（设置页可查看/清空）
 bool matchWithYear; // 匹配弹幕携带年份：搜索词带年份
 bool pipDanmaku; // 画中画弹幕（系统 PiP 小窗无法叠加弹幕层，开关预留）
@@ -89,10 +89,10 @@ DanmakuSettings({
 this.enabled = true,
 this.apiBase = 'https://api.dandanplay.net',
 this.apiKey = '',
-this.opacity = 0.9,
-this.fontSize = 16,
+this.opacity = 0.95,
+this.fontSize = 18,
 this.speed = 1.0,
-this.area = 0.5,
+this.area = 0.6,
 this.showScroll = true,
 this.showTop = true,
 this.showBottom = true,
@@ -108,8 +108,8 @@ this.convertMode = 'simplified',
 this.fixedToScroll = false,
 this.skipShortVideo = false,
 this.delaySec = 0,
-this.strokeWidth = 1.5,
-this.spacing = 1.0,
+this.strokeWidth = 2.0,
+this.spacing = 0.95,
 this.fontFamily = 'default',
 this.colorMode = 'auto',
 }) : apis = apis ?? [];
@@ -144,10 +144,10 @@ enabled: prefs.getBool('${_prefix}enabled')?? true,
 apiBase: prefs.getString('${_prefix}apiBase')??
 'https://api.dandanplay.net',
 apiKey: prefs.getString('${_prefix}apiKey')?? '',
-opacity: prefs.getDouble('${_prefix}opacity')?? 0.9,
-fontSize: prefs.getDouble('${_prefix}fontSize')?? 16,
+opacity: prefs.getDouble('${_prefix}opacity')?? 0.95,
+fontSize: prefs.getDouble('${_prefix}fontSize')?? 18,
 speed: prefs.getDouble('${_prefix}speed')?? 1.0,
-area: prefs.getDouble('${_prefix}area')?? 0.5,
+area: prefs.getDouble('${_prefix}area')?? 0.6,
 showScroll: prefs.getBool('${_prefix}showScroll')?? true,
 showTop: prefs.getBool('${_prefix}showTop')?? true,
 showBottom: prefs.getBool('${_prefix}showBottom')?? true,
@@ -162,8 +162,8 @@ convertMode: prefs.getString('${_prefix}convertMode')?? 'simplified',
 fixedToScroll: prefs.getBool('${_prefix}fixedToScroll')?? false,
 skipShortVideo: prefs.getBool('${_prefix}skipShortVideo')?? false,
 delaySec: prefs.getDouble('${_prefix}delaySec')?? 0,
-strokeWidth: prefs.getDouble('${_prefix}strokeWidth')?? 1.5,
-spacing: prefs.getDouble('${_prefix}spacing')?? 1.0,
+strokeWidth: prefs.getDouble('${_prefix}strokeWidth')?? 2.0,
+spacing: prefs.getDouble('${_prefix}spacing')?? 0.95,
 fontFamily: prefs.getString('${_prefix}fontFamily')?? 'default',
 colorMode: prefs.getString('${_prefix}colorMode')?? 'auto',
 );
@@ -321,7 +321,10 @@ typedef _FetchResult = ({List<DanmakuItem> items, String matchedTitle,
 /// 弹弹play 兼容接口拉弹幕：搜番 → 选集 → 拉评论。
 /// 任何失败/无匹配都返回空列表，不抛错、不打扰播放。
 class DanmakuService {
-static const _timeout = Duration(seconds: 12);
+static const _timeout = Duration(seconds: 9);
+// 复用同一 Client 保活连接：搜番→详情→评论三连请求
+// 不再每请求新建连接+TLS 握手，识别明显变快
+static final _client = http.Client();
 
 /// 解析集数：第12集 / 第十二集 / E12 / EP12 / Episode 12 /
 /// S01E12 / 12集 / 纯数字。解析不出返回 null。
@@ -449,7 +452,7 @@ if (api.apiKey.trim().isNotEmpty)
 
 static Future<Map<String, dynamic>?> _getJson(
 DanmakuApi api, String path) async {
-final resp = await http
+final resp = await _client
 .get(Uri.parse('${api.base}$path'), headers: _headers(api))
 .timeout(_timeout);
 if (resp.statusCode!= 200) return null;
@@ -633,6 +636,20 @@ return decoded is Map<String, dynamic>? decoded: null;
     apiStatuses: <DanmakuApiStatus>[]
   );
 
+  static String _autoKey(String title, int? season) =>
+      'danmaku_auto_${_norm(title)}_s${season ?? 0}';
+
+  static void unawaitedSaveAuto(String title, int? season,
+      DanmakuApi api, DanmakuCandidate best) {
+    () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setString(_autoKey(title, season),
+            '${api.id}|${best.animeId}|${best.title}');
+      } catch (_) {}
+    }();
+  }
+
   static DanmakuApiStatus _status(DanmakuApi api, String status) =>
       DanmakuApiStatus(api.id, api.name, status);
 
@@ -739,9 +756,15 @@ return decoded is Map<String, dynamic>? decoded: null;
       }.where((v) => v.isNotEmpty).toList();
       var candidates = <DanmakuCandidate>[];
       var searchOk = false;
-      for (final kw in variants) {
-        final search = await _cached(api,
-            '/api/v2/search/anime?keyword=${Uri.encodeQueryComponent(kw)}');
+      // 变体并发搜（旧串行：带季号→原词→去年份逐个等，
+      // 慢接口时识别要等两三轮往返）
+      final searches = await Future.wait([
+        for (final kw in variants)
+          _cached(api,
+              '/api/v2/search/anime?keyword=${Uri.encodeQueryComponent(kw)}')
+              .catchError((_) => null),
+      ]);
+      for (final search in searches) {
         final animes = search?['animes'];
         if (animes is! List) continue;
         searchOk = true;
@@ -771,7 +794,6 @@ return decoded is Map<String, dynamic>? decoded: null;
             (candidates.isEmpty || list.first.score > candidates.first.score)) {
           candidates = list;
         }
-        if (candidates.isNotEmpty && candidates.first.score >= 0.85) break;
       }
       candidates =
           candidates.where((c) => c.score >= 0.25).take(5).toList();
@@ -812,6 +834,14 @@ return decoded is Map<String, dynamic>? decoded: null;
             _status(api, '弹幕匹配失败${r.reason.isEmpty ? '' : '：${r.reason}'}')
           ],
         );
+      }
+      // 记住自动匹配（片名+季→apiId|animeId|匹配名），
+      // 下次同片跳过搜番直拉详情+评论；预拉下一集评论
+      // 进缓存，切集弹幕秒出。
+      unawaitedSaveAuto(title, season, api, best);
+      if (epNum != null) {
+        _fromAnime(api, best.animeId, epNum + 1, 0)
+            .catchError((_) => (items: <DanmakuItem>[], reason: ''));
       }
       return (
         items: r.items, matchedTitle: best.title,
@@ -901,6 +931,44 @@ return decoded is Map<String, dynamic>? decoded: null;
           }
         }
       } catch (_) {}
+
+      // 自动匹配记忆：上次高置信匹配过的同片同季，跳过
+      // 搜番直拉（自定义搜索词时不用，避免盖掉用户词）
+      if (!customKeyword) {
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          final savedAuto = prefs.getString(_autoKey(title, season));
+          if (savedAuto != null && savedAuto.isNotEmpty) {
+            final parts = savedAuto.split('|');
+            if (parts.length >= 3) {
+              final api = _apiById(settings, parts[0]);
+              if (api != null) {
+                final id = int.tryParse(parts[1]) ?? parts[1];
+                final r = await _fromAnime(api, id, epNum, durationSec);
+                if (r.items.isNotEmpty) {
+                  if (epNum != null) {
+                    _fromAnime(api, id, epNum + 1, 0).catchError(
+                        (_) => (items: <DanmakuItem>[], reason: ''));
+                  }
+                  return (
+                    items: r.items, matchedTitle: parts[2],
+                    confidence: 1.0,
+                    candidates: const <DanmakuCandidate>[],
+                    needsManual: false, reason: '',
+                    apiStatuses: [
+                      _status(api, '已匹配 ${r.items.length} 条 · ${parts[2]}'),
+                      for (final a in apis)
+                        if (a.id != api.id) _status(a, '未尝试'),
+                    ],
+                  );
+                }
+                // 记忆失效（条目被删/集数对不上）：清掉走正常搜
+                await prefs.remove(_autoKey(title, season));
+              }
+            }
+          }
+        } catch (_) {}
+      }
 
       if (!settings.mergeApis || apis.length == 1) {
         // 顺序尝试（切换模式）：第一条有弹幕就用它
@@ -1086,20 +1154,31 @@ static Future<List<DanmakuItem>> fromEmbyPlugin(String playUrl) async {
       '$prefix/Danmaku/$itemId',
       '$prefix/emby/Items/$itemId/Danmaku',
     ];
-    for (final path in paths) {
-      try {
-        final u = Uri.parse('$origin$path').replace(queryParameters: {
-          if (key.isNotEmpty) 'api_key': key,
-        });
-        final resp = await http.get(u, headers: {
-          'Accept': 'application/json, text/xml, */*',
-          if (key.isNotEmpty) 'X-Emby-Token': key,
-        }).timeout(const Duration(seconds: 6));
-        if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) continue;
-        final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
-        final items = DanmakuLocal.parse(body, 'emby.xml');
-        if (items.isNotEmpty) return items;
-      } catch (_) {}
+    // 四个端点并发试（旧串行：没插件时每个等满 6 秒，
+    // 在线匹配被拖到 24 秒后才开始——识别慢的主因之一）
+    final results = await Future.wait([
+      for (final path in paths)
+        () async {
+          try {
+            final u = Uri.parse('$origin$path').replace(queryParameters: {
+              if (key.isNotEmpty) 'api_key': key,
+            });
+            final resp = await _client.get(u, headers: {
+              'Accept': 'application/json, text/xml, */*',
+              if (key.isNotEmpty) 'X-Emby-Token': key,
+            }).timeout(const Duration(seconds: 3));
+            if (resp.statusCode != 200 || resp.bodyBytes.isEmpty) {
+              return const <DanmakuItem>[];
+            }
+            final body = utf8.decode(resp.bodyBytes, allowMalformed: true);
+            return DanmakuLocal.parse(body, 'emby.xml');
+          } catch (_) {
+            return const <DanmakuItem>[];
+          }
+        }(),
+    ]);
+    for (final items in results) {
+      if (items.isNotEmpty) return items;
     }
   } catch (_) {}
   return const [];

@@ -49,6 +49,9 @@ class MediaSourceEntry {
   final String format;
   final int addedAtMs;
 
+  /// 内容更新时间（毫秒）：重新导入覆盖时记，0=从未更新。
+  final int updatedAtMs;
+
   /// 导入时解析到的版本号（解析不到为空，旧数据无此字段）。
   final String version;
 
@@ -73,6 +76,7 @@ class MediaSourceEntry {
     required this.origin,
     required this.format,
     required this.addedAtMs,
+    this.updatedAtMs = 0,
     this.version = '',
     this.group = '',
     this.remark = '',
@@ -91,13 +95,16 @@ class MediaSourceEntry {
           String? remark,
           bool? userNamed,
           bool? pinned,
-          bool? enabled}) =>
+          bool? enabled,
+          int? addedAtMs,
+          int? updatedAtMs}) =>
       MediaSourceEntry(
         kind: kind ?? this.kind,
         name: name ?? this.name,
         origin: origin ?? this.origin,
         format: format ?? this.format,
-        addedAtMs: addedAtMs,
+        addedAtMs: addedAtMs ?? this.addedAtMs,
+        updatedAtMs: updatedAtMs ?? this.updatedAtMs,
         version: version ?? this.version,
         group: group ?? this.group,
         remark: remark ?? this.remark,
@@ -126,6 +133,7 @@ class MediaSourceEntry {
         'origin': origin,
         'format': format,
         'addedAtMs': addedAtMs,
+        'updatedAtMs': updatedAtMs,
         'version': version,
         'group': group,
         'remark': remark,
@@ -142,6 +150,7 @@ class MediaSourceEntry {
         origin: '${j['origin'] ?? ''}',
         format: '${j['format'] ?? ''}',
         addedAtMs: (j['addedAtMs'] as num?)?.toInt() ?? 0,
+        updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
         version: '${j['version'] ?? ''}',
         group: '${j['group'] ?? ''}',
         remark: '${j['remark'] ?? ''}',
@@ -260,23 +269,53 @@ class MediaSources {
     if (kind == MediaKind.novel || kind == MediaKind.audiobook) {
       await _migrateCtts();
     }
-    final list = (await Store.loadJsonList(kind.storeKey))
+    var list = (await Store.loadJsonList(kind.storeKey))
         .map(MediaSourceEntry.fromJson)
         .map((e) => e.copyWith(
             kind: kind, origin: LocalFiles.storedRef(e.origin)))
         .toList();
+    // 存量无添加时间：按首次见到补记，不编造历史。
+    if (list.any((e) => e.addedAtMs <= 0)) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      list = [
+        for (final e in list)
+          e.addedAtMs > 0 ? e : e.copyWith(addedAtMs: now)
+      ];
+      await save(kind, list);
+    }
     // 保持保存顺序（上移/下移的手动排序），不再按添加时间重排。
     return list;
   }
 
   static Future<void> save(
       MediaKind kind, List<MediaSourceEntry> list) async {
+    // 与存量按 origin 合并添加/更新时间，覆盖导入的新对象
+    // 与界面旧快照都不会把已记的时间冲掉。
+    final stored = <String, MediaSourceEntry>{};
+    for (final j in await Store.loadJsonList(kind.storeKey)) {
+      final e = MediaSourceEntry.fromJson(j);
+      stored[LocalFiles.storedRef(e.origin)] = e;
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
     await Store.saveJsonList(
         kind.storeKey,
-        list
-            .map((e) =>
-                e.copyWith(origin: LocalFiles.storedRef(e.origin)).toJson())
-            .toList());
+        list.map((e) {
+          final origin = LocalFiles.storedRef(e.origin);
+          final old = stored[origin];
+          return e
+              .copyWith(
+                origin: origin,
+                addedAtMs: e.addedAtMs > 0
+                    ? e.addedAtMs
+                    : (old != null && old.addedAtMs > 0
+                        ? old.addedAtMs
+                        : now),
+                updatedAtMs: e.updatedAtMs > (old?.updatedAtMs ?? 0)
+                    ? e.updatedAtMs
+                    : (old?.updatedAtMs ?? 0),
+              )
+              .toJson();
+        }).toList());
   }
 
   /// 拉取链接或读取本地文件原文。
@@ -295,7 +334,7 @@ class MediaSources {
       'User-Agent': _ua,
       'Cache-Control': 'no-cache',
       'Pragma': 'no-cache',
-    }).timeout(const Duration(seconds: 25));
+    }).timeout(const Duration(seconds: 15));
     if (resp.statusCode != 200) throw Exception('HTTP ${resp.statusCode}');
     return utf8.decode(resp.bodyBytes, allowMalformed: true);
   }
@@ -419,7 +458,7 @@ class MediaSources {
           }
           return 'idj-sub';
         }
-        if (data['manifest'] is Map && data['files'] is Map) {
+        if (data['manifest'] is Map && (data['files'] is Map || data['files'] is List)) {
           return 'idj-plugin';
         }
         if (data['bookSourceName'] != null &&
@@ -1015,10 +1054,12 @@ class MediaSources {
     }
     if (entry.format == 'idj-plugin' && data is Map) {
       final manifest = (data['manifest'] ?? {}) as Map;
-      final files = (data['files'] ?? {}) as Map;
       final type = '${manifest['type'] ?? entry.kind.typeName}';
-      final code = '${files[manifest['entry'] ?? 'main.js'] ?? files['main.js'] ?? ''}';
-      if (code.isEmpty) throw Exception('插件缺少代码');
+      final code = IdjSpider.entryCodeFromPackage(data) ?? '';
+      if (code.isEmpty) {
+        throw Exception(
+            '插件缺少入口文件（包内文件：${IdjSpider.packageFileNames(data)}）');
+      }
       final key = 'local:${entry.origin}';
       IdjSpider.seedLocalCode(key, code, type,
           manifest: manifest.cast<String, dynamic>());
@@ -1362,6 +1403,34 @@ class IdjMedia {
           .map((e) => _item(Map<String, dynamic>.from(e)))
           .where((i) => i.id.isNotEmpty && i.title.isNotEmpty)
           .toList();
+
+  /// 检测探针（2026-12-22 媒体子源列表检测）：绕结果缓存直跑
+  /// 首页（音乐跑榜单），有内容才算可用；空列表判失效写明。
+  /// 超时/探针模式由调用方封顶（单站 15 秒）。
+  Future<({bool ok, String msg})> probe() async {
+    final isMusic = plugin.type == 'music' ||
+        plugin.format == 'musicfree' ||
+        plugin.format == 'lx' ||
+        plugin.format == 'podcast';
+    if (isMusic) {
+      final charts = await this.charts();
+      final tracks =
+          charts.fold<int>(0, (s, c) => s + c.tracks.length);
+      if (tracks == 0) return (ok: false, msg: '失效 · 榜单为空');
+      return (ok: true, msg: '可用 · 榜单 $tracks 首');
+    }
+    final r = await _invoke('home', {});
+    final items = _items(r);
+    final cats = (((r as Map?)?['categories'] as List?) ?? []).length;
+    if (items.isEmpty && cats == 0) {
+      return (ok: false, msg: '失效 · 首页无内容');
+    }
+    if (items.isEmpty) {
+      // 只有分类没列表：点开可能有内容，标需确认不误判失效。
+      return (ok: false, msg: '需确认 · 只有分类，首页列表为空');
+    }
+    return (ok: true, msg: '可用 · 首页 ${items.length} 条');
+  }
 
   Future<(List<({String id, String name})>, List<MediaItem>)> home() async {
     final r = await _cached('home', {});

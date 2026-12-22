@@ -6,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:path_provider/path_provider.dart';
@@ -734,15 +735,26 @@ class _CoverImageState extends State<CoverImage> {
     final picHost = Uri.tryParse(_url)?.host ?? _url;
     final vidHost = Uri.tryParse(widget.videoUrl)?.host ?? widget.videoUrl;
     final reason = VideoCover.lastErrorOf(widget.videoUrl);
+    final status = VideoCover.statusOf(widget.videoUrl);
+    final diag = '封面图：$picHost'
+        '${_isFakePic ? '（已知假地址，直接截帧）' : ''}\n'
+        '截帧直链：$vidHost\n'
+        '状态：${status?.name ?? '无'}\n'
+        '截帧结果：${reason.isEmpty ? '未记录（可能还在排队/负缓存中）' : reason}';
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('封面诊断'),
-        content: Text('封面图：$picHost'
-            '${_isFakePic ? '（已知假地址，直接截帧）' : ''}\n'
-            '截帧直链：$vidHost\n'
-            '截帧结果：${reason.isEmpty ? '未记录（可能还在排队/负缓存中）' : reason}'),
+        content: SelectableText(diag),
         actions: [
+          TextButton(
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: diag));
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                  const SnackBar(content: Text('诊断已复制')));
+            },
+            child: const Text('复制诊断'),
+          ),
           TextButton(
             onPressed: () {
               Navigator.pop(ctx);
@@ -863,10 +875,12 @@ class _CoverImageState extends State<CoverImage> {
                     setState(() => _failed = false);
                     _load(force: true);
                   },
-                  child: const Padding(
-                    padding: EdgeInsets.all(4),
-                    child: Icon(Icons.refresh,
-                        size: 16, color: Colors.white54),
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: const BoxDecoration(
+                        color: Colors.black54, shape: BoxShape.circle),
+                    child: const Icon(Icons.refresh,
+                        size: 16, color: Colors.white),
                   ),
                 ),
               ),
@@ -876,10 +890,12 @@ class _CoverImageState extends State<CoverImage> {
                 child: GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onTap: _showCoverDiag,
-                  child: const Padding(
-                    padding: EdgeInsets.all(4),
-                    child: Icon(Icons.info_outline,
-                        size: 16, color: Colors.white54),
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: const BoxDecoration(
+                        color: Colors.black54, shape: BoxShape.circle),
+                    child: const Icon(Icons.info_outline,
+                        size: 16, color: Colors.white),
                   ),
                 ),
               ),

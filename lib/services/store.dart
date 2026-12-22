@@ -18,24 +18,67 @@ class Store {
   static const _historyKey = 'watch_history';
   static const _historyCap = 100;
 
-  static Future<List<Subscription>> loadSubscriptions() async {
+  static Future<List<Subscription>> loadSubscriptions() =>
+      _loadSubs(_subsKey);
+
+  static Future<List<Subscription>> _loadSubs(String key) async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getStringList(_subsKey) ?? [];
+    final raw = prefs.getStringList(key) ?? [];
     // 旧绝对容器路径迁移为相对路径（imported_files/文件名）
-    return raw
+    var list = raw
         .map((s) => Subscription.fromJson(jsonDecode(s) as Map<String, dynamic>))
         .map((s) => s.copyWith(url: LocalFiles.storedRef(s.url)))
         .toList();
+    // 存量无添加时间：按首次见到（现在）补记并落盘，
+    // 不编造历史添加时间（2026-12-22 源列表显示时间）。
+    if (list.any((s) => s.addedAtMs <= 0)) {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      list = [
+        for (final s in list)
+          s.addedAtMs > 0 ? s : s.copyWith(addedAtMs: now)
+      ];
+      await prefs.setStringList(
+          key, list.map((s) => jsonEncode(s.toJson())).toList());
+    }
+    return list;
   }
 
-  static Future<void> saveSubscriptions(List<Subscription> subs) async {
+  static Future<void> saveSubscriptions(List<Subscription> subs) =>
+      _saveSubs(_subsKey, subs);
+
+  /// 保存时与存量按链接合并添加/更新时间：覆盖导入的
+  /// 新对象、界面旧快照都不会把已记的时间冲掉；新条目
+  /// 无添加时间的记现在。覆盖更新本身由调用方在合并
+  /// 对象上写 updatedAtMs=now。
+  static Future<void> _saveSubs(String key, List<Subscription> subs) async {
     final prefs = await SharedPreferences.getInstance();
+    final stored = <String, Subscription>{};
+    for (final s in prefs.getStringList(key) ?? []) {
+      try {
+        final sub =
+            Subscription.fromJson(jsonDecode(s) as Map<String, dynamic>);
+        stored[LocalFiles.storedRef(sub.url)] = sub;
+      } catch (_) {}
+    }
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final merged = [
+      for (final s in subs)
+        () {
+          final url = LocalFiles.storedRef(s.url);
+          final old = stored[url];
+          return s.copyWith(
+            url: url,
+            addedAtMs: s.addedAtMs > 0
+                ? s.addedAtMs
+                : (old != null && old.addedAtMs > 0 ? old.addedAtMs : now),
+            updatedAtMs: s.updatedAtMs > (old?.updatedAtMs ?? 0)
+                ? s.updatedAtMs
+                : (old?.updatedAtMs ?? 0),
+          );
+        }()
+    ];
     await prefs.setStringList(
-        _subsKey,
-        subs
-            .map((s) => jsonEncode(
-                s.copyWith(url: LocalFiles.storedRef(s.url)).toJson()))
-            .toList());
+        key, merged.map((s) => jsonEncode(s.toJson())).toList());
   }
 
   /// Emby/Jellyfin 服务器列表（独立分类）。
@@ -186,24 +229,10 @@ class Store {
   }
 
   /// 直播源：[(名称, 链接)]，链接可为 M3U 或 TXT。
-  static Future<List<Subscription>> loadLiveSources() async {
-    final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getStringList(_livesKey) ?? [];
-    return raw
-        .map((s) => Subscription.fromJson(jsonDecode(s) as Map<String, dynamic>))
-        .map((s) => s.copyWith(url: LocalFiles.storedRef(s.url)))
-        .toList();
-  }
+  static Future<List<Subscription>> loadLiveSources() => _loadSubs(_livesKey);
 
-  static Future<void> saveLiveSources(List<Subscription> lives) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-        _livesKey,
-        lives
-            .map((s) => jsonEncode(
-                s.copyWith(url: LocalFiles.storedRef(s.url)).toJson()))
-            .toList());
-  }
+  static Future<void> saveLiveSources(List<Subscription> lives) =>
+      _saveSubs(_livesKey, lives);
 
   /// 观看历史：最新在前，最多保留 100 条。
   static Future<List<WatchHistory>> loadHistory() async {
@@ -1371,6 +1400,8 @@ class SkipProfile {
   int? introSec; // 本剧片头秒数（null=跟随全局设置）
   int? outroSec; // 本剧片尾秒数（null=跟随全局设置）
   bool? autoSkip; // 本剧自动跳（null=跟随全局模式，false=只出胶囊）
+  int? learnedIntroEndSec; // 同剧学到：标记集的片头终点（秒）
+  int? learnedOutroLenSec; // 同剧学到：标记集的片尾长度（秒）
   int updatedAtMs;
 
   SkipProfile({
@@ -1379,6 +1410,8 @@ class SkipProfile {
     this.introSec,
     this.outroSec,
     this.autoSkip,
+    this.learnedIntroEndSec,
+    this.learnedOutroLenSec,
     this.updatedAtMs = 0,
   });
 
@@ -1387,7 +1420,9 @@ class SkipProfile {
       outroStartSec == null &&
       introSec == null &&
       outroSec == null &&
-      autoSkip == null;
+      autoSkip == null &&
+      learnedIntroEndSec == null &&
+      learnedOutroLenSec == null;
 
   Map<String, dynamic> toJson() => {
         if (introEndSec != null) 'introEndSec': introEndSec,
@@ -1395,6 +1430,10 @@ class SkipProfile {
         if (introSec != null) 'introSec': introSec,
         if (outroSec != null) 'outroSec': outroSec,
         if (autoSkip != null) 'autoSkip': autoSkip,
+        if (learnedIntroEndSec != null)
+          'learnedIntroEndSec': learnedIntroEndSec,
+        if (learnedOutroLenSec != null)
+          'learnedOutroLenSec': learnedOutroLenSec,
         'updatedAtMs': updatedAtMs,
       };
 
@@ -1404,6 +1443,8 @@ class SkipProfile {
         introSec: (j['introSec'] as num?)?.toInt(),
         outroSec: (j['outroSec'] as num?)?.toInt(),
         autoSkip: j['autoSkip'] is bool ? j['autoSkip'] as bool : null,
+        learnedIntroEndSec: (j['learnedIntroEndSec'] as num?)?.toInt(),
+        learnedOutroLenSec: (j['learnedOutroLenSec'] as num?)?.toInt(),
         updatedAtMs: (j['updatedAtMs'] as num?)?.toInt() ?? 0,
       );
 

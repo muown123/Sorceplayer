@@ -279,8 +279,10 @@ class DeepLink {
       group: group,
       userNamed: name.isNotEmpty,
     );
+    String? fetchedText;
     try {
       final text = await MediaSources.fetchText(url);
+      fetchedText = text;
       final detected = SourceDetect.detect(text, fileName: url);
       final mediaKind = switch (detected.target) {
         'music' => MediaKind.music,
@@ -333,7 +335,9 @@ class DeepLink {
               name: old.userNamed ? old.name : entry.name,
               userNamed: old.userNamed,
               pinned: old.pinned,
-              enabled: old.enabled);
+              enabled: old.enabled,
+              addedAtMs: old.addedAtMs,
+              updatedAtMs: DateTime.now().millisecondsSinceEpoch);
         } else {
           entries.add(entry);
         }
@@ -348,7 +352,11 @@ class DeepLink {
         return (null, 'failed', detected.encryptedMessage);
       }
       if (detected.target == 'live') {
-        final status = await _saveLive(asked);
+        final status = await _saveLive(asked.copyWith(
+            name: asked.userNamed
+                ? asked.name
+                : TvBox.nameFromText(asked.url, text),
+            version: TvBox.parseVersion(text) ?? asked.version));
         revision.value++;
         _toast('已导入${detected.label}，到直播源打开');
         return (null, status, status == 'skipped' ? '已存在，未覆盖' : '');
@@ -373,12 +381,29 @@ class DeepLink {
       }
     }
     var sub = asked;
-    if (!sub.userNamed && sub.name == sub.url) {
-      sub = sub.copyWith(name: await TvBox.suggestName(sub.url));
-    }
-    if (sub.version.isEmpty) {
-      final v = await TvBox.fetchVersion(sub.url);
-      if (v != null) sub = sub.copyWith(version: v);
+    // 名字/版本复用已拉原文同步解析，不再各拉一次同一链接；
+    // 原文没拉到时取名与取版本并行。
+    if (fetchedText != null) {
+      if (!sub.userNamed && sub.name == sub.url) {
+        sub = sub.copyWith(name: TvBox.nameFromText(sub.url, fetchedText));
+      }
+      if (sub.version.isEmpty) {
+        final v = TvBox.parseVersion(fetchedText);
+        if (v != null) sub = sub.copyWith(version: v);
+      }
+    } else {
+      final needName = !sub.userNamed && sub.name == sub.url;
+      final results = await Future.wait<dynamic>([
+        needName
+            ? TvBox.suggestName(sub.url)
+            : Future<String>.value(sub.name),
+        sub.version.isEmpty
+            ? TvBox.fetchVersion(sub.url)
+            : Future<String?>.value(sub.version),
+      ]);
+      sub = sub.copyWith(
+          name: results[0] as String,
+          version: (results[1] as String?) ?? sub.version);
     }
     final subs = await Store.loadSubscriptions();
     final idx = subs.indexWhere((s) => _normKey(s.url) == _normKey(sub.url));
@@ -407,7 +432,9 @@ class DeepLink {
           group: subs[idx].group,
           remark: subs[idx].remark,
           name: subs[idx].userNamed ? subs[idx].name : sub.name,
-          userNamed: subs[idx].userNamed || sub.userNamed);
+          userNamed: subs[idx].userNamed || sub.userNamed,
+          addedAtMs: subs[idx].addedAtMs,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch);
       subs[idx] = sub;
       await Store.saveSubscriptions(subs);
       await TvBox.invalidateCache(sub.url);
@@ -450,7 +477,9 @@ class DeepLink {
           group: lives[idx].group,
           remark: lives[idx].remark,
           name: lives[idx].userNamed ? lives[idx].name : live.name,
-          userNamed: lives[idx].userNamed || live.userNamed);
+          userNamed: lives[idx].userNamed || live.userNamed,
+          addedAtMs: lives[idx].addedAtMs,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch);
       await Store.saveLiveSources(lives);
       return 'updated';
     }

@@ -63,6 +63,167 @@ class IdjSpider implements Spider {
 
   static void clearCodeCache() => _cache.clear();
 
+  /// 从插件包 {manifest, files} 里自动识别入口代码。
+  ///
+  /// 标准包 entry=main.js、files={"main.js": 代码}；变体包
+  /// （如多多全量）入口可能叫 index.js、藏在子目录
+  /// （src/main.js、插件名/main.js）、files 是嵌套目录或
+  /// [{path,content}] 列表、值是 {content: 代码}。顺序：
+  /// manifest 声明（entry/main/entryPoint/script 等）→
+  /// integrity 文件清单 → 常见入口名 → 带 export default 的
+  /// js → 唯一/最大 js。找不到返回 null，调用方报错带包内
+  /// 文件名清单便于定位。
+  static String? entryCodeFromPackage(Map data) {
+    final manifest =
+        data['manifest'] is Map ? data['manifest'] as Map : const {};
+    final flat = <String, String>{};
+    void addFile(String path, dynamic v) {
+      final p = _normPath(path);
+      if (p.isEmpty) return;
+      if (v is String) {
+        if (v.trim().isNotEmpty) flat[p] = v;
+      } else if (v is Map) {
+        for (final k in const ['content', 'code', 'source', 'text', 'data']) {
+          if (v[k] is String && (v[k] as String).trim().isNotEmpty) {
+            flat[p] = v[k] as String;
+            return;
+          }
+        }
+        // 嵌套目录 {src: {main.js: 代码}}：递归拼路径。
+        v.forEach((k, sub) => addFile('$p/$k', sub));
+      }
+    }
+
+    final files = data['files'];
+    if (files is Map) {
+      files.forEach((k, v) => addFile('$k', v));
+    } else if (files is List) {
+      for (final f in files.whereType<Map>()) {
+        addFile(
+            '${f['path'] ?? f['name'] ?? f['file'] ?? f['filename'] ?? ''}', f);
+      }
+    }
+    // 包顶层直接带代码的变体。
+    for (final k in const ['code', 'main', 'script']) {
+      if (data[k] is String && (data[k] as String).trim().isNotEmpty) {
+        return data[k] as String;
+      }
+    }
+    if (flat.isEmpty) return null;
+
+    String? matchPath(String cand) {
+      final c = _normPath(cand);
+      if (c.isEmpty) return null;
+      if (flat.containsKey(c)) return flat[c];
+      // 子目录/前缀差异：任一方向以 /候选 结尾。
+      for (final e in flat.entries) {
+        if (e.key.endsWith('/$c') || c.endsWith('/${e.key}')) return e.value;
+      }
+      // 只比文件名：声明 src/index.js、包内只有 index.js 等。
+      final base = c.split('/').last;
+      final hits = flat.entries
+          .where((e) => e.key.split('/').last == base)
+          .toList()
+        ..sort((a, b) =>
+            a.key.split('/').length.compareTo(b.key.split('/').length));
+      return hits.isEmpty ? null : hits.first.value;
+    }
+
+    for (final k in const [
+      'entry',
+      'main',
+      'entryPoint',
+      'entrypoint',
+      'script',
+      'index',
+      'file'
+    ]) {
+      if (manifest[k] is String) {
+        final hit = matchPath(manifest[k] as String);
+        if (hit != null) return hit;
+      }
+    }
+    final integrity = manifest['integrity'];
+    if (integrity is Map && integrity['files'] is Map) {
+      for (final k in (integrity['files'] as Map).keys) {
+        final hit = matchPath('$k');
+        if (hit != null) return hit;
+      }
+    }
+    for (final name in const [
+      'main.js',
+      'index.js',
+      'app.js',
+      'plugin.js',
+      'spider.js',
+      'source.js',
+      'bundle.js',
+      'main.mjs',
+      'index.mjs'
+    ]) {
+      final hit = matchPath(name);
+      if (hit != null) return hit;
+    }
+    final js = flat.entries
+        .where((e) =>
+            e.key.toLowerCase().endsWith('.js') ||
+            e.key.toLowerCase().endsWith('.mjs'))
+        .toList();
+    if (js.isEmpty) return null;
+    if (js.length == 1) return js.first.value;
+    // 多个 js：入口带 export default（兼容层），优先它里面最大的；
+    // 都没有就取最大 js（打包入口通常最大）。
+    final exported = js
+        .where((e) => RegExp(r'export\s+default').hasMatch(e.value))
+        .toList();
+    final pool = exported.isNotEmpty ? exported : js;
+    pool.sort((a, b) => b.value.length.compareTo(a.value.length));
+    return pool.first.value;
+  }
+
+  static String _normPath(String p) {
+    var s = p.trim().replaceAll('\\', '/');
+    try {
+      s = Uri.decodeComponent(s);
+    } catch (_) {}
+    s = s.replaceAll(RegExp(r'/+'), '/');
+    while (s.startsWith('./')) {
+      s = s.substring(2);
+    }
+    while (s.startsWith('/')) {
+      s = s.substring(1);
+    }
+    return s;
+  }
+
+  /// 包内文件名清单（报错诊断用，最多 8 个）。
+  static String packageFileNames(Map data) {
+    final names = <String>[];
+    void walk(String prefix, dynamic v) {
+      if (names.length >= 8) return;
+      if (v is Map) {
+        final hasCode = const ['content', 'code', 'source', 'text', 'data']
+            .any((k) => v[k] is String);
+        if (hasCode || prefix.isEmpty) {
+          if (hasCode) names.add(prefix);
+          if (prefix.isNotEmpty && hasCode) return;
+        }
+        v.forEach((k, sub) => walk(prefix.isEmpty ? '$k' : '$prefix/$k', sub));
+      } else if (v is List) {
+        for (final f in v.whereType<Map>()) {
+          names.add(
+              '${f['path'] ?? f['name'] ?? f['file'] ?? f['filename'] ?? '?'}');
+          if (names.length >= 8) return;
+        }
+      } else if (prefix.isNotEmpty) {
+        names.add(prefix);
+      }
+    }
+
+    walk('', data['files']);
+    return names.isEmpty ? '无文件' : names.join('、');
+  }
+
   /// manifest 声明的域名/Cloudflare 权限（拉 manifest 时记录），
   /// 供新域名弹窗与真人验证判定。
   static final _guardInfo =
@@ -121,10 +282,11 @@ class IdjSpider implements Spider {
           cloudflare: PluginGuard.cloudflareFromManifest(
               manifest.cast<String, dynamic>()),
         );
-        final files = (data['files'] ?? {}) as Map;
-        final entry = '${manifest['entry'] ?? 'main.js'}';
-        var code = '${files[entry] ?? files['main.js'] ?? ''}';
-        if (code.isEmpty) throw Exception('插件缺少 $entry');
+        var code = entryCodeFromPackage(data) ?? '';
+        if (code.isEmpty) {
+          throw Exception(
+              '插件缺少入口文件（包内文件：${packageFileNames(data)}）');
+        }
         // ES module → 普通脚本：export default 表达式赋给全局变量。
         code = code.replaceFirst(
             RegExp(r'export\s+default\s+'), 'var __idjPlugin = ');

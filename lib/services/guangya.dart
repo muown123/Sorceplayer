@@ -46,6 +46,7 @@ class Guangya {
   static const _kDevice = 'guangya_device_id';
   static const _kPhone = 'guangya_phone_masked';
   static const _kLastLogin = 'guangya_last_login';
+  static const _kLastOpened = 'guangya_last_opened';
 
   static String _access = '';
   static String _refresh = '';
@@ -55,6 +56,9 @@ class Guangya {
 
   /// 最近一次登录成功时间（落盘，卡片显示用）；0 = 无记录。
   static int lastLoginMs = 0;
+
+  /// 上次打开光鸭页时间（落盘，卡片显示用）；0 = 没打开过。
+  static int lastOpenedMs = 0;
 
   static bool get loggedIn => _access.isNotEmpty || _refresh.isNotEmpty;
 
@@ -67,6 +71,7 @@ class Guangya {
     _deviceId = p.getString(_kDevice) ?? '';
     phoneMasked = p.getString(_kPhone) ?? '';
     lastLoginMs = p.getInt(_kLastLogin) ?? 0;
+    lastOpenedMs = p.getInt(_kLastOpened) ?? 0;
     if (_deviceId.isEmpty) {
       final r = Random.secure();
       _deviceId = List.generate(
@@ -95,6 +100,15 @@ class Guangya {
     } catch (_) {}
   }
 
+  static Future<void> markOpened() async {
+    await load();
+    lastOpenedMs = DateTime.now().millisecondsSinceEpoch;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setInt(_kLastOpened, lastOpenedMs);
+    } catch (_) {}
+  }
+
   /// 多账号槽位切换时恢复该账号自己的登录时间（不算新登录）。
   static Future<void> setLastLoginMs(int ms) async {
     await load();
@@ -119,7 +133,9 @@ class Guangya {
     _refresh = '';
     phoneMasked = '';
     lastLoginMs = 0;
+    lastOpenedMs = 0;
     final p = await SharedPreferences.getInstance();
+    await p.remove(_kLastOpened);
     await p.remove(_kAccess);
     await p.remove(_kRefresh);
     await p.remove(_kPhone);

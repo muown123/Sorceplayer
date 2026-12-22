@@ -16,6 +16,7 @@ import '../widgets/swipe_delete.dart';
 import 'cloud_drives.dart';
 import 'media_sources.dart';
 import 'site_cache.dart';
+import 'source_times.dart';
 import 'store.dart';
 import 'tvbox.dart';
 
@@ -1122,7 +1123,7 @@ class _AllSubscriptionsPageState extends State<_AllSubscriptionsPage> {
                         title: Text(sub.name,
                             maxLines: 1, overflow: TextOverflow.ellipsis),
                         subtitle: Text(
-                            '${widget.subtitleOf(sub)}${used ? ' · 最近用过' : ''}'
+                            '${widget.subtitleOf(sub)}${used ? ' · 最近用过' : ''}${SourceTimes.label(sub.addedAtMs, sub.updatedAtMs).isEmpty ? '' : ' · ${SourceTimes.label(sub.addedAtMs, sub.updatedAtMs)}'}'
                             '${sub.group.isEmpty ? '' : ' · ${sub.group}'}'),
                         trailing: widget.closedOnly
                             ? FilledButton(
@@ -1399,7 +1400,7 @@ class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
                               icon: Icons.movie_filter_outlined,
                               title: sub.name,
                               subtitle:
-                                  '订阅${sub.enabled ? '' : '（已关闭）'}',
+                                  '订阅${sub.enabled ? '' : '（已关闭）'}${SourceTimes.label(sub.addedAtMs, sub.updatedAtMs).isEmpty ? '' : ' · ${SourceTimes.label(sub.addedAtMs, sub.updatedAtMs)}'}',
                               onTap: () => _openSub(sub),
                               onRemove: () => _removeSub(sub, live: false),
                             ),
@@ -1408,7 +1409,7 @@ class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
                               icon: Icons.sensors,
                               title: live.name,
                               subtitle:
-                                  '直播${live.enabled ? '' : '（已关闭）'}',
+                                  '直播${live.enabled ? '' : '（已关闭）'}${SourceTimes.label(live.addedAtMs, live.updatedAtMs).isEmpty ? '' : ' · ${SourceTimes.label(live.addedAtMs, live.updatedAtMs)}'}',
                               onTap: () => Navigator.push(
                                   context,
                                   MaterialPageRoute(
@@ -1426,7 +1427,7 @@ class _GroupPlaylistPageState extends State<_GroupPlaylistPage> {
                               },
                               title: e.name,
                               subtitle:
-                                  '${e.kind.label}源${e.enabled ? '' : '（已关闭）'}',
+                                  '${e.kind.label}源${e.enabled ? '' : '（已关闭）'}${SourceTimes.label(e.addedAtMs, e.updatedAtMs).isEmpty ? '' : ' · ${SourceTimes.label(e.addedAtMs, e.updatedAtMs)}'}',
                               onTap: () {
                                 if (!e.enabled) {
                                   _toast('这个源已关闭，先开启再打开');

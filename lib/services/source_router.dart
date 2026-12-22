@@ -119,7 +119,9 @@ Spider? _spiderForFresh(Site site) {
             '本地源文件「${LocalFiles.fileNameOf(api)}」格式无法识别，'
                 '请确认文件完整后重新导入');
       }
-      throw Exception('「${site.name}」爬虫源类型暂不支持（api=$api）');
+      // api 可能带 token 查询参数，提示里只显示路径不泄漏
+      throw Exception(
+          '「${site.name}」爬虫源类型暂不支持（api=${api.split('?').first.split('#').first}）');
     default:
       return null;
   }

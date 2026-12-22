@@ -196,7 +196,7 @@ class SourceDetect {
           (m['plugins'] as List).any((e) => e is Map && e['manifest'] != null)) {
         return DetectedSource('idj-sub', _idjTarget(m));
       }
-      if (m['manifest'] is Map && m['files'] is Map) {
+      if (m['manifest'] is Map && (m['files'] is Map || m['files'] is List)) {
         return DetectedSource('idj-plugin', _idjTarget(m));
       }
       if (m['manifest'] is Map && m['code'] is String) {

@@ -142,6 +142,11 @@ class EmbyItem {
   final String logo; // Logo 图标题（详情页大标题图）
   final double criticRating; // 烂番茄等影评人评分（0=无）
   final List<String> backdrops; // 全部背景图（艺术图横滑）
+  final String still; // 集剧照（Primary 有 tag 才有，无 tag 空，不拼 404）
+  final int videoWidth; // MediaSources 视频轨宽（0=服务器没给）
+  final int videoHeight;
+  final double frameRate; // 帧率（0=没给/异常值）
+  final int fileSizeBytes; // 文件大小（0=没给）
   const EmbyItem({
     required this.id,
     required this.name,
@@ -170,6 +175,11 @@ class EmbyItem {
     this.logo = '',
     this.criticRating = 0,
     this.backdrops = const [],
+    this.still = '',
+    this.videoWidth = 0,
+    this.videoHeight = 0,
+    this.frameRate = 0,
+    this.fileSizeBytes = 0,
   });
   bool get isSeries => type == 'Series';
   String get metaLine => [
@@ -1577,6 +1587,28 @@ class EmbySpider implements Spider {
     final episodeCount = (type == 'Series' || type == 'Season')
         ? (recursive > 0 ? recursive : (type == 'Season' ? child : 0))
         : (child > 0 ? child : recursive);
+    // 每集基本信息（选集面板 1920P·60FPS·大小）：取第一条
+    // MediaSource 的大小与视频轨宽高/帧率；字段没请求到就
+    // 全 0，界面有什么显示什么，不编造。
+    var vWidth = 0, vHeight = 0, fileSize = 0;
+    var vFps = 0.0;
+    final mediaSources = (m['MediaSources'] as List?) ?? const [];
+    if (mediaSources.isNotEmpty && mediaSources.first is Map) {
+      final ms = (mediaSources.first as Map).cast<String, dynamic>();
+      fileSize = (ms['Size'] as num?)?.toInt() ?? 0;
+      for (final st in (ms['MediaStreams'] as List?) ?? const []) {
+        if (st is! Map || '${st['Type'] ?? ''}' != 'Video') continue;
+        vWidth = (st['Width'] as num?)?.toInt() ?? 0;
+        vHeight = (st['Height'] as num?)?.toInt() ?? 0;
+        double saneFps(Object? v) {
+          final d = (v as num?)?.toDouble() ?? 0;
+          return (d >= 1 && d <= 240) ? d : 0;
+        }
+        vFps = saneFps(st['AverageFrameRate']);
+        if (vFps == 0) vFps = saneFps(st['RealFrameRate']);
+        break;
+      }
+    }
     return EmbyItem(
       id: id,
       name: '${m['Name'] ?? ''}',
@@ -1620,6 +1652,14 @@ class EmbySpider implements Spider {
         for (final t in backdropTags)
           _image(id, 'Backdrop', cfg, maxWidth: 1280, quality: 85, tag: '$t'),
       ],
+      still: primaryTag.isEmpty
+          ? ''
+          : _image(id, 'Primary', cfg,
+              maxWidth: 640, quality: 85, tag: primaryTag),
+      videoWidth: vWidth,
+      videoHeight: vHeight,
+      frameRate: vFps,
+      fileSizeBytes: fileSize,
     );
   }
 
@@ -1968,7 +2008,9 @@ class EmbySpider implements Spider {
               _get('/Shows/$id/Episodes', query: {
                 'userId': cfg.userId,
                 'seasonId': '${sn['Id'] ?? ''}',
-                'Fields': _listFields,
+                // 选集面板要每集剧照+分辨率/帧率/大小，
+                // 集列表额外带 MediaSources（仍不带 People）
+                'Fields': '$_listFields,MediaSources',
               }),
               cfg),
       ]);

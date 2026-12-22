@@ -153,7 +153,7 @@ class KernelVideoController extends ChangeNotifier {
       configuration: const mk.PlayerConfiguration(
         title: 'Sorce',
         // 缓冲与起播：弱网先出画，demuxer 缓存上限防内存涨
-        bufferSize: 64 * 1024 * 1024,
+        bufferSize: 128 * 1024 * 1024,
       ),
     );
     _mpv = player;
@@ -163,14 +163,26 @@ class KernelVideoController extends ChangeNotifier {
       // 能硬解就硬解（VideoToolbox/MediaCodec），解不了自动软解
       await platform.setProperty('hwdec', 'auto-safe');
       await platform.setProperty('cache', 'yes');
-      await platform.setProperty('demuxer-max-bytes', '67108864');
+      await platform.setProperty('demuxer-max-bytes', '134217728');
       // .cas 云盘冷启动：不等缓存填满才出帧/报时长，
       // paused 打开时 cache-pause-initial 会让 duration
       // 一直不来、初始化干等到超时（2026-12-21 Emby 截图）。
       await platform.setProperty('cache-pause-initial', 'no');
-      await platform.setProperty('cache-secs', '10');
-      await platform.setProperty('demuxer-readahead-secs', '5');
+      // cache-secs 20：PiP 期间主播放器暂停、demuxer 继续
+      // 预读，回前台 seek 到小窗位置尽量命中本地缓存，
+      // 不重新拉流等关键帧（画面卡 2-3 秒的主因之一）。
+      // 内存仍受 demuxer-max-bytes 64MB 封顶。
+      // 暂停续缓存：cache-secs 拉大，暂停时 demuxer 继续
+      // 预读到内存上限（128MB 封顶，14Mbps 约 70 秒量级），
+      // 不再只缓存 20 秒就停。
+      await platform.setProperty('cache-secs', '300');
+      await platform.setProperty('demuxer-readahead-secs', '30');
+      await platform.setProperty('demuxer-max-back-bytes', '33554432');
       await platform.setProperty('network-timeout', '20');
+      // HLS 清单内分片放行：本地代理分片/特殊协议分片被
+      // ffmpeg 白名单拒绝时报 unsafe URL（虎牙放映厅）。
+      await platform.setProperty('demuxer-lavf-o',
+          'protocol_whitelist=[file,http,https,tcp,tls,crypto,data],allowed_extensions=ALL');
     }
     final ready = Completer<void>();
     void maybeReady() {
@@ -348,6 +360,36 @@ class KernelVideoController extends ChangeNotifier {
         await _ksChannel
             ?.invokeMethod<void>('seek', {'positionMs': position.inMilliseconds});
     }
+  }
+
+  /// 回前台视频重同步：后台期间渲染停、音频继续走，
+  /// 回前台后视频队列里积压旧帧/纹理重建，画面快进式
+  /// 卡顿 2-3 秒才跟上声音。对当前音频位置做一次精确
+  /// seek 冲掉旧视频队列、按音频时钟重新出帧；位置就在
+  /// demuxer 缓存内（刚播过），不重新拉流。缓冲中不做，
+  /// 免得雪上加霜。
+  Future<void> resyncAfterForeground() async {
+    if (_disposed || !_value.isPlaying || _value.isBuffering) return;
+    try {
+      switch (kernel) {
+        case PlayerKernel.mpv:
+          final player = _mpv;
+          final platform = player?.platform;
+          if (player == null || platform is! mk.NativePlayer) return;
+          final pos = player.state.position;
+          if (pos <= Duration.zero) return;
+          await platform.command(
+              ['seek', '${pos.inMilliseconds / 1000}', 'absolute+exact']);
+        case PlayerKernel.system:
+          final c = _system;
+          if (c == null) return;
+          await c.seekTo(c.value.position);
+        case PlayerKernel.aether:
+        case PlayerKernel.ksplayer:
+          await _ksChannel?.invokeMethod<void>(
+              'seek', {'positionMs': _value.position.inMilliseconds});
+      }
+    } catch (_) {}
   }
 
   Future<void> setVolume(double volume) async {
