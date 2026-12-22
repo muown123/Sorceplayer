@@ -89,6 +89,33 @@ jobs:
               p.write_text(''.join(out))
           print(p.read_text())
           PY
+      - name: 注入本机翻译桥（OnDeviceTranslateBridge）
+        run: |
+          cp ios_native/OnDeviceTranslateBridge.swift ios/Runner/OnDeviceTranslateBridge.swift
+          python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path('ios/Runner/AppDelegate.swift')
+          s = p.read_text()
+          if 'OnDeviceTranslateBridgePlugin' not in s:
+              assert 'GeneratedPluginRegistrant.register(with: self)' in s, 'GeneratedPluginRegistrant not found in AppDelegate'
+              line = '    OnDeviceTranslateBridgePlugin.register(with: self.registrar(forPlugin: "OnDeviceTranslateBridgePlugin")!)\n'
+              s = s.replace('GeneratedPluginRegistrant.register(with: self)\n', 'GeneratedPluginRegistrant.register(with: self)\n' + line, 1)
+              p.write_text(s)
+          print(p.read_text())
+          pbx = pathlib.Path('ios/Runner.xcodeproj/project.pbxproj')
+          t = pbx.read_text()
+          if '-weak_framework Translation' not in t:
+              if 'OTHER_LDFLAGS = "' in t:
+                  t = re.sub(r'(OTHER_LDFLAGS = "[^"]*)"', r'\1 -weak_framework Translation"', t)
+              elif 'OTHER_LDFLAGS = (' in t:
+                  t = t.replace('OTHER_LDFLAGS = (', 'OTHER_LDFLAGS = (\n\t\t\t\t"-weak_framework",\n\t\t\t\tTranslation,', 1)
+              else:
+                  assert 'LD_RUNPATH_SEARCH_PATHS' in t, 'LD_RUNPATH_SEARCH_PATHS not found in pbxproj'
+                  t = re.sub(r'(LD_RUNPATH_SEARCH_PATHS = [^;]*;\n)', r'\1\t\t\t\tOTHER_LDFLAGS = "$(inherited) -weak_framework Translation";\n', t)
+              pbx.write_text(t)
+          assert '-weak_framework Translation' in pbx.read_text()
+          print('OnDeviceTranslateBridge injected')
+          PY
       - name: 固定 iOS Bundle ID 为 com.muown.muownPlayer（覆盖旧版安装）
         run: |
           sed -i '' 's/com\.muown\.sorcePlayer/com.muown.muownPlayer/g; s/com\.muown\.sorce_player/com.muown.muownPlayer/g; s/com\.muown\.Runner/com.muown.muownPlayer/g' ios/Runner.xcodeproj/project.pbxproj
@@ -146,8 +173,6 @@ jobs:
               t = t.replace('</dict>', ipad + '</dict>', 1)
               plist.write_text(t)
           EOF
-      - name: KSPlayer 条件注入
-        run: python3 ios_native/inject_ksplayer.py
       - name: 编译未签名 iOS 应用
         run: |
           flutter build ios --release --no-codesign --config-only --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
