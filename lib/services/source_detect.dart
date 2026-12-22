@@ -58,26 +58,6 @@ class DetectedSource {
       };
 
 
-  /// iDuanju 订阅/单插件归属：含 video/shortdrama 进点播
-  /// （混合订阅里的音乐/漫画/小说插件在点播源列表里点开
-  /// 自动转对应媒体页）；纯音乐/漫画/小说/听书订阅进对应
-  /// 媒体页展开，不再误判 video 后报「没有 video 插件」。
-  static String _idjTarget(Map<String, dynamic> m) {
-    final types = <String>[];
-    if (m['plugins'] is List) {
-      for (final e in (m['plugins'] as List).whereType<Map>()) {
-        types.add('${e['type'] ?? ''}'.trim().toLowerCase());
-      }
-    } else if (m['manifest'] is Map) {
-      types.add('${(m['manifest'] as Map)['type'] ?? ''}'.trim().toLowerCase());
-    }
-    if (types.any((t) => t == 'video' || t == 'shortdrama')) return 'video';
-    for (final t in types) {
-      if (const {'music', 'comic', 'novel', 'audiobook'}.contains(t)) return t;
-    }
-    return 'video';
-  }
-
   /// 确凿加密（文件头 REXENC/FWENC/WBXJS1、.webox.enc 或
   /// .sjs 专属加密后缀）：提示与种类对应（见 EncryptedSource）。
   bool get isEncrypted =>
@@ -108,6 +88,26 @@ class DetectedSource {
 }
 
 class SourceDetect {
+  /// iDuanju 订阅/单插件归属：含 video/shortdrama 进点播
+  /// （混合订阅里的音乐/漫画/小说插件在点播源列表里点开
+  /// 自动转对应媒体页）；纯音乐/漫画/小说/听书订阅进对应
+  /// 媒体页展开，不再误判 video 后报「没有 video 插件」。
+  static String _idjTarget(Map<String, dynamic> m) {
+    final types = <String>[];
+    if (m['plugins'] is List) {
+      for (final e in (m['plugins'] as List).whereType<Map>()) {
+        types.add('${e['type'] ?? ''}'.trim().toLowerCase());
+      }
+    } else if (m['manifest'] is Map) {
+      types.add('${(m['manifest'] as Map)['type'] ?? ''}'.trim().toLowerCase());
+    }
+    if (types.any((t) => t == 'video' || t == 'shortdrama')) return 'video';
+    for (final t in types) {
+      if (const {'music', 'comic', 'novel', 'audiobook'}.contains(t)) return t;
+    }
+    return 'video';
+  }
+
   static DetectedSource detect(String text, {String fileName = ''}) {
     final t = text.trim();
     final lowerName = fileName.toLowerCase();

@@ -115,7 +115,7 @@ class Store {
       final offset = (e['offset'] as num?)?.toDouble() ?? 0;
       final carousel = (e['carousel'] as num?)?.toInt() ?? 0;
       if (offset <= 0 && carousel <= 0) return null;
-      return (offset: offset < 0 ? 0 : offset, carousel: carousel < 0 ? 0 : carousel);
+      return (offset: offset < 0 ? 0.0 : offset, carousel: carousel < 0 ? 0 : carousel);
     } catch (_) {
       return null;
     }
