@@ -80,6 +80,43 @@ _spider = None
 _lock = threading.Lock()
 
 
+
+def _dart_fetch(url, method="GET", headers=None, body=None, timeout=15):
+    """经 Dart http 转发请求（SORCE_PY_FETCH 由 Dart 每次 /load 注入）。
+
+    插件 urllib 直连在 CF 前置站点常被按 TLS 指纹无响应掐断，
+    浏览器/Dart 却能通（91/51 现场）。返回
+    (status, headers_dict, body_bytes, final_url)；转发端点不存在
+    或连不上本地端口抛 ConnectionError，调用方回退 urllib；
+    远端失败抛 RuntimeError 带 Dart 原始错误，不回退（避免双倍等待）。
+    """
+    base = os.environ.get("SORCE_PY_FETCH", "").rstrip("/")
+    if not base or "127.0.0.1" in url or "localhost" in url:
+        raise ConnectionError("no dart fetch endpoint")
+    import base64
+    import urllib.error
+    import urllib.request
+    payload = json.dumps({
+        "url": url, "method": method, "headers": headers or {},
+        "body_b64": base64.b64encode(body).decode() if body else "",
+        "timeout": timeout,
+    }).encode()
+    req = urllib.request.Request(
+        base + "/pyfetch", data=payload,
+        headers={"Content-Type": "application/json"}, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout + 5) as r:
+            out = json.loads(r.read().decode("utf-8", "ignore"))
+    except (urllib.error.URLError, OSError) as e:
+        raise ConnectionError(str(e))
+    if out.get("error"):
+        raise RuntimeError("Dart转发失败: " + str(out["error"])[:160])
+    return (int(out.get("status", 200)), out.get("headers") or {},
+            base64.b64decode(out.get("body_b64") or ""),
+            out.get("url") or url)
+
+
 def _install_requests_shim():
     """真实 requests 不可用时，用 urllib 顶一个最小子集（get/post/Session）。"""
     try:
@@ -126,6 +163,11 @@ def _install_requests_shim():
             elif data is not None:
                 body = (urllib.parse.urlencode(data).encode()
                         if isinstance(data, dict) else data)
+            try:
+                st, hd, bd, fu = _dart_fetch(url, method, hdrs, body, timeout)
+                return Resp(st, hd, bd, fu)
+            except ConnectionError:
+                pass
             req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
             try:
                 with self._opener.open(req, timeout=timeout) as r:
@@ -210,10 +252,15 @@ def _ensure_base_spider():
             # 否则 urllib 会等 15000 秒。
             import urllib.request
             t = timeout / 1000.0 if timeout and timeout > 1000 else (timeout or 15)
-            req = urllib.request.Request(url, headers=headers or {})
-            with urllib.request.urlopen(req, timeout=t) as resp:
-                body = resp.read().decode("utf-8", "ignore")
-                status = getattr(resp, "status", 200)
+            try:
+                status, _hd, _bd, _fu = _dart_fetch(
+                    url, "GET", headers or {}, None, t)
+                body = _bd.decode("utf-8", "ignore")
+            except ConnectionError:
+                req = urllib.request.Request(url, headers=headers or {})
+                with urllib.request.urlopen(req, timeout=t) as resp:
+                    body = resp.read().decode("utf-8", "ignore")
+                    status = getattr(resp, "status", 200)
 
             class _Resp:
                 text = body
@@ -259,8 +306,10 @@ def _ensure_base_spider():
     sys.modules["base.spider"] = spider_mod
 
 
-def load_spider(name, code, ext=""):
+def load_spider(name, code, ext="", fetch_base=""):
     global _spider
+    if fetch_base:
+        os.environ["SORCE_PY_FETCH"] = fetch_base
     _install_requests_shim()
     _ensure_base_spider()
     # 让 `from base.spider import Spider` 能找到随包的兼容层。
@@ -333,7 +382,7 @@ def _call(fn_name, *args):
 
 
 ROUTES = {
-    "/load": lambda b: load_spider(b.get("name", ""), b["code"], b.get("ext", "")),
+    "/load": lambda b: load_spider(b.get("name", ""), b["code"], b.get("ext", ""), b.get("fetch_base", "")),
     "/home": lambda b: _merge_home(),
     "/category": lambda b: _call("categoryContent", b["tid"], int(b.get("pg", 1)), False, {}),
     "/detail": lambda b: _call("detailContent", [b["id"]]),
