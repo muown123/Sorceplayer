@@ -19,6 +19,8 @@ jobs:
       SERIOUS_PYTHON_BUNDLE_ID: com.muown.muownPlayer
     steps:
       - uses: actions/checkout@v4
+      - name: 解压 sorce-lib（覆盖 lib/app/pubspec.yaml）
+        run: unzip -o sorce-lib.zip
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -28,6 +30,10 @@ jobs:
           flutter create --platforms=ios --org com.muown --project-name sorce_player --no-overwrite .
           sed -i '' -E "s/platform :ios, '[0-9.]+'/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' -E "s/IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+/IPHONEOS_DEPLOYMENT_TARGET = 16.0/g" ios/Runner.xcodeproj/project.pbxproj || true; /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Sorce" ios/Runner/Info.plist; /usr/libexec/PlistBuddy -c "Set :CFBundleName Sorce" ios/Runner/Info.plist || /usr/libexec/PlistBuddy -c "Add :CFBundleName string Sorce" ios/Runner/Info.plist; grep -A1 -E "CFBundleDisplayName|CFBundleName" ios/Runner/Info.plist
+      - name: 钉 TARGETED_DEVICE_FAMILY = "1,2" 并 grep 核对
+        run: |
+          sed -i '' -E 's/TARGETED_DEVICE_FAMILY = [^;]*;/TARGETED_DEVICE_FAMILY = "1,2";/g' ios/Runner.xcodeproj/project.pbxproj
+          grep -n 'TARGETED_DEVICE_FAMILY = "1,2";' ios/Runner.xcodeproj/project.pbxproj
       - name: iOS Info.plist 注入（相册/文件共享/sorce scheme/相机）
         run: |
           python3 - <<'PY'
@@ -213,6 +219,8 @@ jobs:
       SERIOUS_PYTHON_SITE_PACKAGES: ${{ github.workspace }}/build/serious-python/site-packages
     steps:
       - uses: actions/checkout@v4
+      - name: 解压 sorce-lib（覆盖 lib/app/pubspec.yaml）
+        run: unzip -o sorce-lib.zip
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -436,9 +444,16 @@ jobs:
               out.parent.mkdir(parents=True, exist_ok=True)
               src.resize((px, px), Image.LANCZOS).save(out)
               print(out, px)
-          for xml in res.glob("mipmap-anydpi*/ic_launcher.xml"):
-              xml.unlink()
-              print("removed adaptive icon", xml)
+          fg_sizes = {"mdpi": 108, "hdpi": 162, "xhdpi": 216, "xxhdpi": 324, "xxxhdpi": 432}
+          for density, px in fg_sizes.items():
+              out = res / f"mipmap-{density}" / "ic_launcher_foreground.png"
+              out.parent.mkdir(parents=True, exist_ok=True)
+              src.resize((px, px), Image.LANCZOS).save(out)
+              print(out, px)
+          anydpi = res / "mipmap-anydpi-v26"
+          anydpi.mkdir(parents=True, exist_ok=True)
+          (anydpi / "ic_launcher.xml").write_text(chr(10).join(['<?xml version="1.0" encoding="utf-8"?>', '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">', '    <background android:drawable="@android:color/white"/>', '    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>', '</adaptive-icon>', '']))
+          print(anydpi / "ic_launcher.xml")
           PY
       - name: 统一 Java/Kotlin JVM target 为 17
         run: |
@@ -521,6 +536,9 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
+      - name: 解压 sorce-lib（覆盖 lib/app/pubspec.yaml）
+        shell: pwsh
+        run: Expand-Archive -Path sorce-lib.zip -DestinationPath . -Force
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -537,6 +555,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+      - name: 同步 Windows 图标（多尺寸 ico）
+        shell: pwsh
+        run: |
+          pip install Pillow
+          python -c "from PIL import Image; im=Image.open('assets/sorce-icon-1024.png').convert('RGBA'); im.save('windows/runner/resources/app_icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)]); print('app_icon.ico written')"
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Windows
       - name: 编译 Windows 版
@@ -545,10 +568,9 @@ jobs:
         shell: pwsh
         run: |
           Rename-Item build/windows/x64/runner/Release/sorce_player.exe Sorce.exe
-          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "Sorce-v${env:APP_VERSION}-windows.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: Sorce-v${{ env.APP_VERSION }}-windows.zip
-          path: Sorce-v${{ env.APP_VERSION }}-windows.zip
+          path: build/windows/x64/runner/Release/**
 
       
