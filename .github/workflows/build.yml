@@ -97,9 +97,16 @@ jobs:
           p = pathlib.Path('ios/Runner/AppDelegate.swift')
           s = p.read_text()
           if 'OnDeviceTranslateBridgePlugin' not in s:
-              assert 'GeneratedPluginRegistrant.register(with: self)' in s, 'GeneratedPluginRegistrant not found in AppDelegate'
-              line = '    OnDeviceTranslateBridgePlugin.register(with: self.registrar(forPlugin: "OnDeviceTranslateBridgePlugin")!)\n'
-              s = s.replace('GeneratedPluginRegistrant.register(with: self)\n', 'GeneratedPluginRegistrant.register(with: self)\n' + line, 1)
+              print(s)
+              if 'GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)' in s:
+                  anchor = 'GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)'
+                  line = '    OnDeviceTranslateBridgePlugin.register(with: engineBridge.pluginRegistry.registrar(forPlugin: "OnDeviceTranslateBridgePlugin")!)\n'
+              elif 'GeneratedPluginRegistrant.register(with: self)' in s:
+                  anchor = 'GeneratedPluginRegistrant.register(with: self)'
+                  line = '    OnDeviceTranslateBridgePlugin.register(with: self.registrar(forPlugin: "OnDeviceTranslateBridgePlugin")!)\n'
+              else:
+                  raise SystemExit('GeneratedPluginRegistrant anchor not found in AppDelegate')
+              s = s.replace(anchor + '\n', anchor + '\n' + line, 1)
               p.write_text(s)
           print(p.read_text())
           pbx = pathlib.Path('ios/Runner.xcodeproj/project.pbxproj')
