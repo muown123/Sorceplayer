@@ -16,26 +16,31 @@ jobs:
           pip install -q pyyaml
           python3 - <<'PY'
           import yaml,subprocess,sys,os,re
+          def sub(x):
+              x=str(x)
+              x=re.sub(r'\$\{\{[^}]*run_number[^}]*\}\}','77',x)
+              x=re.sub(r'\$\{\{\s*github\.workspace\s*\}\}',os.environ.get('GITHUB_WORKSPACE','.'),x)
+              x=re.sub(r'\$\{\{\s*env\.(\w+)\s*\}\}',lambda m: os.environ.get(m.group(1),''),x)
+              return re.sub(r'\$\{\{[^}]*\}\}','',x)
           d=yaml.safe_load(open('.github/workflows/build.yml'))
           job=[j for j in d['jobs'].values() if 'ubuntu' in str(j.get('runs-on'))][0]
           env=dict(os.environ)
-          for k,v in (job.get('env') or {}).items(): env[str(k)]=str(v)
+          for k,v in (job.get('env') or {}).items(): env[str(k)]=sub(v)
+          os.environ.update(env)
           for s in job['steps']:
               r=s.get('run')
               if not r: continue
-              r=re.sub(r'\$\{\{[^}]*run_number[^}]*\}\}','77',r)
-              r=re.sub(r'\$\{\{\s*env\.(\w+)\s*\}\}',r'$\1',r)
-              r=re.sub(r'\$\{\{\s*github\.workspace\s*\}\}','$GITHUB_WORKSPACE',r)
-              r=re.sub(r'\$\{\{[^}]*\}\}','',r)
+              r=sub(r)
+              r=re.sub(r'\$\{(\w+)\}',lambda m: env.get(m.group(1),m.group(0)),r) if False else r
               print('STEP',s.get('name'),flush=True)
               e=dict(env)
-              for k,v in (s.get('env') or {}).items(): e[str(k)]=str(v)
+              for k,v in (s.get('env') or {}).items(): e[str(k)]=sub(v)
               res=subprocess.run(['bash','-e','-c',r],env=e,cwd=s.get('working-directory'))
               gf=env.get('GITHUB_ENV')
               if gf and os.path.exists(gf):
                   for line in open(gf):
                       if '=' in line:
-                          k,v=line.rstrip('\n').split('=',1); env[k]=v
+                          k,v=line.rstrip('\n').split('=',1); env[k]=v; os.environ[k]=v
               if res.returncode: sys.exit(res.returncode)
           PY
       - uses: actions/upload-artifact@v4
