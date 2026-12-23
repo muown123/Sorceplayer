@@ -563,8 +563,9 @@ jobs:
           ls "$ANDROID_HOME/platforms" || ls "$ANDROID_SDK_ROOT/platforms"
       - name: 打包 Python 运行时与 app/src
         run: dart run serious_python:main package app/src -p Android
-      - name: 编译 APK
-        run: flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
+      - name: 安卓诊断钉SDK挂android.jar后编译 APK
+        run: set -x; SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"; [ -d "$SDK/platforms/android-36" ] || SDK=/usr/local/lib/android/sdk; echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"; echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"; export ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK"; ls -la "$SDK/platforms"; ls -lh "$SDK/platforms/android-36/android.jar"; test -f "$SDK/platforms/android-36/android.jar"; python3 -c 'import os,pathlib; sdk=os.environ["ANDROID_HOME"]; jar=sdk+"/platforms/android-36/android.jar"; assert pathlib.Path(jar).is_file(); lp=pathlib.Path("android/local.properties"); ls=[l for l in (lp.read_text().splitlines() if lp.exists() else []) if not l.startswith("sdk.dir=")]; ls.append("sdk.dir="+sdk); lp.write_text(chr(10).join(ls)+chr(10)); print("DIAG",sdk,jar,pathlib.Path(jar).stat().st_size)'; G=android/app/build.gradle.kts; [ -f "$G" ] || G=android/app/build.gradle; grep -q SORCE_ANDROID_JAR "$G" || printf 'dependencies { compileOnly(files("%s/platforms/android-36/android.jar")) } // SORCE_ANDROID_JAR
+' "$SDK" >> "$G"; cat android/local.properties; tail -n 20 "$G"; flutter config --android-sdk "$SDK" || true; flutter doctor -v || true; java -version; flutter build apk --release --target-platform android-arm64 --obfuscate --split-debug-info=build/debug-info --dart-define=APP_VERSION=${{ env.APP_VERSION }} --dart-define=APP_BUILD=${{ env.APP_BUILD }}
       - name: 改名 APK
         run: cp build/app/outputs/flutter-apk/app-release.apk "Sorce-v${APP_VERSION}.apk"
       - uses: actions/upload-artifact@v7
