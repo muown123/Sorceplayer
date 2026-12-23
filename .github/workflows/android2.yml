@@ -15,7 +15,7 @@ jobs:
           printf '%s\n' "allprojects { p -> p.afterEvaluate { if (p.configurations.findByName('compileOnly')) { p.dependencies.add('compileOnly', p.files(System.getenv('ANDROID_HOME') + '/platforms/android-36/android.jar')) } } }" > ~/.gradle/init.gradle
           pip install -q pyyaml
           python3 - <<'PY'
-          import yaml,subprocess,sys,os
+          import yaml,subprocess,sys,os,re
           d=yaml.safe_load(open('.github/workflows/build.yml'))
           job=[j for j in d['jobs'].values() if 'ubuntu' in str(j.get('runs-on'))][0]
           env=dict(os.environ)
@@ -23,6 +23,7 @@ jobs:
           for s in job['steps']:
               r=s.get('run')
               if not r: continue
+              r=re.sub(r'\$\{\{[^}]*run_number[^}]*\}\}','77',r)
               print('STEP',s.get('name'),flush=True)
               e=dict(env)
               for k,v in (s.get('env') or {}).items(): e[str(k)]=str(v)
