@@ -24,6 +24,9 @@ jobs:
               r=s.get('run')
               if not r: continue
               r=re.sub(r'\$\{\{[^}]*run_number[^}]*\}\}','77',r)
+              r=re.sub(r'\$\{\{\s*env\.(\w+)\s*\}\}',r'$\1',r)
+              r=re.sub(r'\$\{\{\s*github\.workspace\s*\}\}','$GITHUB_WORKSPACE',r)
+              r=re.sub(r'\$\{\{[^}]*\}\}','',r)
               print('STEP',s.get('name'),flush=True)
               e=dict(env)
               for k,v in (s.get('env') or {}).items(): e[str(k)]=str(v)
