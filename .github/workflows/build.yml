@@ -437,7 +437,7 @@ jobs:
               print('tts queries exist')
           print('sorce intent + CAMERA injected')
           PY
-      - name: 核对 AGP/Gradle 并固定 targetSdk 35（compileSdk 36）
+      - name: 核对 AGP/Gradle 并固定 targetSdk 35（compileSdkVersion 36）
         run: |
           python3 - <<'PY'
           import pathlib,re,os
@@ -539,7 +539,7 @@ jobs:
           for f in roots:
               p = pathlib.Path(f); t = p.read_text(errors="replace"); orig = t
               is_kts = f.endswith(".kts")
-              want = "compileSdk = 36" if is_kts else "compileSdk 36"
+              want = "compileSdk = 36" if is_kts else "compileSdkVersion 36"
               t = re.sub(
                   r"(?m)^([ \t]*)compileSdk(?:Version)?[ \t]*=?[ \t]*[^\s\n}]+",
                   r"\g<1>" + want, t)
@@ -551,8 +551,8 @@ jobs:
           for f in patched: print(" ", f)
           mk = [f for f in roots if "media_kit_libs_android_video" in f]
           assert mk, "media_kit_libs_android_video not in pub cache"
-          mk_text = pathlib.Path(mk[0]).read_text()
-          assert re.search(r"(?m)^[ \t]*compileSdk 36[ \t]*$", mk_text), \
+          mk_text = pathlib.Path(mk[0]).read_text(); print('DIAG media_kit compileSdk:', mk[0], [l.strip() for l in mk_text.splitlines() if 'compileSdk' in l])
+          assert re.search(r"(?m)^[ \t]*compileSdkVersion 36[ \t]*$", mk_text), \
               "media_kit compileSdk method-form patch missed: " + mk[0]
           assert "compileSdk = 36" not in mk_text, \
               "media_kit still has assignment form (legacy DSL swallows it)"
