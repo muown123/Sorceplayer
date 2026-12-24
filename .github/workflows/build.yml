@@ -7,9 +7,11 @@ name: Build
 #   Sorce-v<版本>-windows.zip（实验性，失败不影响上面两份）
 on:
   workflow_dispatch:
+    inputs: {platform: {default: ios}}
 
 jobs:
   ios:
+    if: inputs.platform == 'ios' || inputs.platform == 'all'
     name: iOS 未签名 IPA
     runs-on: macos-15
     env:
@@ -258,6 +260,7 @@ jobs:
           archive: false
 
   android:
+    if: inputs.platform == 'android' || inputs.platform == 'all'
     name: 安卓 APK
     runs-on: ubuntu-latest
     env:
@@ -575,6 +578,7 @@ jobs:
           archive: false
 
   windows:
+    if: inputs.platform == 'windows' || inputs.platform == 'all'
     name: Windows 客户端（实验性）
     runs-on: windows-latest
     env:
