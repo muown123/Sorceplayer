@@ -6,89 +6,30 @@ on:
       - '.github/workflows/build-native26.yml'
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Unzip native project
         run: |
+          shasum -a 256 sorce-native.zip
           rm -rf native-src && mkdir native-src
           unzip -q sorce-native.zip -d native-src
-          sed -i '' 's/args\.map { strdup($0) }/args.map { UnsafePointer(strdup($0)) }/' native-src/Sorce/Services/MPVEngine.swift || true
-          grep -n 'UnsafePointer(strdup' native-src/Sorce/Services/MPVEngine.swift || true
-          python3 - <<'PY'
-          import pathlib, re
-          p=list(pathlib.Path('native-src').rglob('CookieDriveLoginViews.swift'))[0]
-          lines=p.read_text().splitlines()
-          print(lines[303:308])
-          if 'replacingOccurrences' in lines[304]:
-              indent=lines[304][:len(lines[304])-len(lines[304].lstrip())]
-              lines[304]=indent+'"用 App 扫码登录",'
-              del lines[305]
-              p.write_text('\n'.join(lines)+'\n')
-          q=list(pathlib.Path('native-src').rglob('DanmakuService.swift'))[0]
-          text=q.read_text()
-          print(text[:2000])
-          for name in ('double','setDouble'):
-              while True:
-                  m=re.search(r'^[ \t]*static func '+name+r'\(', text, re.M)
-                  if not m:
-                      break
-                  brace=text.index('{', m.end())
-                  depth=0
-                  i=brace
-                  while i<len(text):
-                      if text[i]=='{':
-                          depth+=1
-                      elif text[i]=='}':
-                          depth-=1
-                          if depth==0:
-                              break
-                      i+=1
-                  text=text[:m.start()]+text[i+2:]
-          q.write_text(text)
-          r=list(pathlib.Path('native-src').rglob('PlaybackMediaExtras.swift'))[0]
-          rt=r.read_text()
-          rt=rt.replace('pendingRange = nil','_ = pendingRange')
-          r.write_text(rt)
-          s=list(pathlib.Path('native-src').rglob('SourceEnginesJS.swift'))[0]
-          st=s.read_text()
-          st=st.replace('rule(site)','rule(site: site)')
-          st=st.replace(', .anchorsMatchLines','')
-          s.write_text(st)
-          t=list(pathlib.Path('native-src').rglob('MPVPlayerView.swift'))[0]
-          tt=t.read_text()
-          print(tt[:2000])
-          tt=tt.replace('contentsScale = scale','layer.contentsScale = scale')
-          tt=tt.replace('metalLayer.layer.contentsScale','metalLayer.contentsScale')
-          t.write_text(tt)
-          u=list(pathlib.Path('native-src').rglob('ExtraWebViews.swift'))[0]
-          uu=u.read_text()
-          uu=uu.replace('MainActor.run','mainActorRun')+chr(10)+'func mainActorRun<T>(_ body: @MainActor @Sendable () async throws -> T) async rethrows -> T { try await body() }'
-          u.write_text(uu)
-          u=list(pathlib.Path('native-src').rglob('ExtraMediaViews.swift'))[0]
-          uu=u.read_text()
-          uu=uu.replace('preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]','_ = preview')
-          u.write_text(uu)
-          for f in pathlib.Path('native-src').rglob('*.swift'):
-              s=f.read_text();o=s
-              s=s.replace('static func export(','@MainActor static func export(')
-              s=re.sub(r'\n\s*\.\.<',' ..< ',s).replace(' ..<',' ..< ')
-              s=s.replace('.font(Font.system(','.environment('+chr(92)+'.font, Font.system(').replace('.font(.system(','.environment('+chr(92)+'.font, Font.system(');s=re.sub(r'opacity\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'opacity(Double(1) - Double(\1) *',s);s=re.sub(r'scaleEffect\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'scaleEffect(Double(1) - Double(\1) *',s);f.write_text(s)
-          PY
-          grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/\.startQueue/.global()/g; s/startQueue\.async/DispatchQueue.global().async/g' || true
-          grep -rn -E '\.(opacity|font|environment)\(' native-src --include='*.swift' | head -n 200; sed -n '395,460p' $(find native-src -name HomeView.swift | head -1); find native-src -maxdepth 3 -type f | sort
+          find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
         run: |
-          xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
-            -configuration Release -sdk iphoneos \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+          xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build 2>&1 | tee build.log
+          exit ${PIPESTATUS[0]}
       - name: Package IPA
         run: |
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Sorce.app Payload/
-          zip -qry Sorce-native.ipa Payload
-          ls -lh Sorce-native.ipa
-      - uses: actions/upload-artifact@v4
+          APP=$(find build -name '*.app' -type d | head -1)
+          echo "APP=$APP"
+          rm -rf Payload Sorce.ipa && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qr Sorce.ipa Payload
+          ls -lh Sorce.ipa
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
         with:
-          name: Sorce-native-ipa
-          path: Sorce-native.ipa
+          name: Sorce-ipa-macos26
+          path: Sorce.ipa
