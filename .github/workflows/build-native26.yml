@@ -73,7 +73,7 @@ jobs:
               s=f.read_text();o=s
               s=s.replace('static func export(','@MainActor static func export(')
               s=re.sub(r'\n\s*\.\.<',' ..< ',s).replace(' ..<',' ..< ')
-              s=s.replace('.font(Font.system(','.environment('+chr(92)+'.font, Font.system(').replace('.font(.system(','.environment('+chr(92)+'.font, Font.system(');s=re.sub(r'opacity\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'opacity(Double(1) - Double(\1) *',s);s=re.sub(r'scaleEffect\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'scaleEffect(Double(1) - Double(\1) *',s);if s!=o:f.write_text(s)
+              s=s.replace('.font(Font.system(','.environment('+chr(92)+'.font, Font.system(').replace('.font(.system(','.environment('+chr(92)+'.font, Font.system(');s=re.sub(r'opacity\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'opacity(Double(1) - Double(\1) *',s);s=re.sub(r'scaleEffect\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'scaleEffect(Double(1) - Double(\1) *',s);f.write_text(s)
           PY
           grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/\.startQueue/.global()/g; s/startQueue\.async/DispatchQueue.global().async/g' || true
           grep -rn -E '\.(opacity|font|environment)\(' native-src --include='*.swift' | head -n 200; sed -n '395,460p' $(find native-src -name HomeView.swift | head -1); find native-src -maxdepth 3 -type f | sort
