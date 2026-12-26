@@ -1,0 +1,33 @@
+name: Build iOS v26 macos26
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-native26.yml'
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip native project
+        run: |
+          rm -rf native-src && mkdir native-src
+          unzip -q sorce-native.zip -d native-src
+          sed -i '' 's/args\.map { strdup($0) }/args.map { UnsafePointer(strdup($0)) }/' native-src/Sorce/Services/MPVEngine.swift
+          grep -n 'UnsafePointer(strdup' native-src/Sorce/Services/MPVEngine.swift
+      - name: Build unsigned
+        run: |
+          xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
+            -configuration Release -sdk iphoneos \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Sorce.app Payload/
+          zip -qry Sorce-native.ipa Payload
+          ls -lh Sorce-native.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Sorce-native-ipa
+          path: Sorce-native.ipa
+          
