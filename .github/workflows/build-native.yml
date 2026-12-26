@@ -56,6 +56,11 @@ jobs:
           st=st.replace('rule(site)','rule(site: site)')
           st=st.replace(', .anchorsMatchLines','')
           s.write_text(st)
+          t=list(pathlib.Path('native-src').rglob('MPVPlayerView.swift'))[0]
+          tt=t.read_text()
+          print(tt[:2000])
+          tt=tt.replace('contentsScale = scale','layer.contentsScale = scale')
+          t.write_text(tt)
           PY
           find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
