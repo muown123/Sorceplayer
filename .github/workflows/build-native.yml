@@ -70,6 +70,12 @@ jobs:
           uu=u.read_text()
           uu=uu.replace('preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]','_ = preview')
           u.write_text(uu)
+          for f in pathlib.Path('native-src').rglob('*.swift'):
+            s=f.read_text();o=s
+          s=s.replace('static func export(','@MainActor static func export(')
+          s=s.replace('startQueue','.global()')
+          s=re.sub(r'\n\s*\..<',' ..<',s)
+          if s!=o:f.write_text(s)
           PY
           find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
