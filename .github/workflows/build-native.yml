@@ -82,7 +82,6 @@ jobs:
             s=s.replace('start(queue: startQueue)','start(queue: DispatchQueue.global())')
             f.write_text(s)
         PY
-          grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/\.startQueue/.global()/g; s/startQueue\.async/DispatchQueue.global().async/g' || true
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
