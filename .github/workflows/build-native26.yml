@@ -1,4 +1,4 @@
-name: Build iOS v26 macos26
+name: Build iOS v27 macos26
 on:
   workflow_dispatch:
   push:
@@ -15,6 +15,38 @@ jobs:
           unzip -q sorce-native.zip -d native-src
           sed -i '' 's/args\.map { strdup($0) }/args.map { UnsafePointer(strdup($0)) }/' native-src/Sorce/Services/MPVEngine.swift || true
           grep -n 'UnsafePointer(strdup' native-src/Sorce/Services/MPVEngine.swift || true
+          python3 - <<'PY'
+          import pathlib, re
+          p=list(pathlib.Path('native-src').rglob('CookieDriveLoginViews.swift'))[0]
+          lines=p.read_text().splitlines()
+          print(lines[303:308])
+          if 'replacingOccurrences' in lines[304]:
+              indent=lines[304][:len(lines[304])-len(lines[304].lstrip())]
+              lines[304]=indent+'"用 App 扫码登录",'
+              del lines[305]
+              p.write_text('\n'.join(lines)+'\n')
+          q=list(pathlib.Path('native-src').rglob('DanmakuService.swift'))[0]
+          text=q.read_text()
+          print(text[:2000])
+          for name in ('double','setDouble'):
+              while True:
+                  m=re.search(r'^[ \t]*static func '+name+r'\(', text, re.M)
+                  if not m:
+                      break
+                  brace=text.index('{', m.end())
+                  depth=0
+                  i=brace
+                  while i<len(text):
+                      if text[i]=='{':
+                          depth+=1
+                      elif text[i]=='}':
+                          depth-=1
+                          if depth==0:
+                              break
+                      i+=1
+                  text=text[:m.start()]+text[i+2:]
+          q.write_text(text)
+          PY
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
@@ -30,4 +62,3 @@ jobs:
         with:
           name: Sorce-native-ipa
           path: Sorce-native.ipa
-          
