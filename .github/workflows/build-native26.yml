@@ -55,7 +55,28 @@ jobs:
           st=st.replace('rule(site)','rule(site: site)')
           st=st.replace(', .anchorsMatchLines','')
           s.write_text(st)
+          t=list(pathlib.Path('native-src').rglob('MPVPlayerView.swift'))[0]
+          tt=t.read_text()
+          print(tt[:2000])
+          tt=tt.replace('contentsScale = scale','layer.contentsScale = scale')
+          tt=tt.replace('metalLayer.layer.contentsScale','metalLayer.contentsScale')
+          t.write_text(tt)
+          u=list(pathlib.Path('native-src').rglob('ExtraWebViews.swift'))[0]
+          uu=u.read_text()
+          uu=uu.replace('MainActor.run','mainActorRun')+chr(10)+'func mainActorRun<T>(_ body: @MainActor @Sendable () async throws -> T) async rethrows -> T { try await body() }'
+          u.write_text(uu)
+          u=list(pathlib.Path('native-src').rglob('ExtraMediaViews.swift'))[0]
+          uu=u.read_text()
+          uu=uu.replace('preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]','_ = preview')
+          u.write_text(uu)
+          for f in pathlib.Path('native-src').rglob('*.swift'):
+              s=f.read_text();o=s
+              s=s.replace('static func export(','@MainActor static func export(')
+              s=re.sub(r'\n\s*\.\.<',' ..< ',s).replace(' ..<',' ..< ')
+              if s!=o:f.write_text(s)
           PY
+          grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/\.startQueue/.global()/g; s/startQueue\.async/DispatchQueue.global().async/g' || true
+          find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
