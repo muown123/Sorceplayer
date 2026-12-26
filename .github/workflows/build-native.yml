@@ -60,6 +60,7 @@ jobs:
           tt=t.read_text()
           print(tt[:2000])
           tt=tt.replace('contentsScale = scale','layer.contentsScale = scale')
+          tt=tt.replace('metalLayer.layer.contentsScale','metalLayer.contentsScale')
           t.write_text(tt)
           PY
           find native-src -maxdepth 3 -type f | sort
