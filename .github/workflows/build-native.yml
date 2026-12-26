@@ -71,17 +71,13 @@ jobs:
           uu=uu.replace('preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]','_ = preview')
           u.write_text(uu)
           for f in pathlib.Path('native-src').rglob('*.swift'):
-            s=f.read_text();o=s
-          s=s.replace('static func export(','@MainActor static func export(')
-          s=s.replace('startQueue','.global()')
-          s=re.sub(r'\n\s*\..<',' ..<',s)
-          if s!=o:f.write_text(s)
+              s=f.read_text();o=s
+              s=s.replace('static func export(','@MainActor static func export(')
+              s=re.sub(r'\n\s*\.\.<',' ..<',s)
+              if s!=o:f.write_text(s)
           PY
+          grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/startQueue/.global()/g' || true
           find native-src -maxdepth 3 -type f | sort
-      - name: Patch SmbFtp range newline
-        run: python3 -c "import pathlib,re; [p.write_text(re.sub(chr(10)+r'\s*\.\.<',' ..<',p.read_text())) for p in pathlib.Path('native-src').rglob('SmbFtpService.swift')]"
-    - name: Patch startQueue
-        run: grep -rl startQueue native-src --include='*.swift' | xargs sed -i '' 's/startQueue/.global()/g'
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
