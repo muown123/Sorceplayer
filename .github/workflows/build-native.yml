@@ -76,11 +76,11 @@ jobs:
               s=s.replace('.opacity(1 - ad * 0.55)','.opacity(1.0 - Double(ad) * 0.55)').replace('.font(Font.system(size: 16, weight: .bold))','')
               s=re.sub(r'\n\s*\.\.<',' ..< ',s).replace(' ..<',' ..< ')
               if 'SettingsView' in str(f):s=re.sub(r'destructive: (?:true|false),','',s);s=s.replace('\u5168\u90e8\u8fd8\u539f\u9ed8\u8ba4") {','\u5168\u90e8\u8fd8\u539f\u9ed8\u8ba4", destructive: true) {')
-            s=s.replace('.font(Font.system(','.environment('+chr(92)+'.font, Font.system(').replace('.font(.system(','.environment('+chr(92)+'.font, Font.system(')
-            s=re.sub(r'opacity\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'opacity(Double(1) - Double(\1) *',s)
-            s=re.sub(r'scaleEffect\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'scaleEffect(Double(1) - Double(\1) *',s)
-            s=s.replace('start(queue: startQueue)','start(queue: DispatchQueue.global())')
-            f.write_text(s)
+                s=s.replace('.font(Font.system(','.environment('+chr(92)+'.font, Font.system(').replace('.font(.system(','.environment('+chr(92)+'.font, Font.system(')
+                s=re.sub(r'opacity\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'opacity(Double(1) - Double(\1) *',s)
+                s=re.sub(r'scaleEffect\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'scaleEffect(Double(1) - Double(\1) *',s)
+                s=s.replace('start(queue: startQueue)','start(queue: DispatchQueue.global())')
+                f.write_text(s)
           PY
       - name: Build unsigned
         run: |
