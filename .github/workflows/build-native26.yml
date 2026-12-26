@@ -50,6 +50,11 @@ jobs:
           rt=r.read_text()
           rt=rt.replace('pendingRange = nil','_ = pendingRange')
           r.write_text(rt)
+          s=list(pathlib.Path('native-src').rglob('SourceEnginesJS.swift'))[0]
+          st=s.read_text()
+          st=st.replace('rule(site)','rule(site: site)')
+          st=st.replace(', .anchorsMatchLines','')
+          s.write_text(st)
           PY
       - name: Build unsigned
         run: |
