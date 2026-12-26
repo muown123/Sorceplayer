@@ -62,6 +62,10 @@ jobs:
           tt=tt.replace('contentsScale = scale','layer.contentsScale = scale')
           tt=tt.replace('metalLayer.layer.contentsScale','metalLayer.contentsScale')
           t.write_text(tt)
+          u=list(pathlib.Path('native-src').rglob('ExtraWebViews.swift'))[0]
+          uu=u.read_text()
+          uu=uu.replace('MainActor.run { () async','MainActor.run { ()')
+          u.write_text(uu)
           PY
           find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
