@@ -7,7 +7,7 @@ on:
       - '.github/workflows/build-native.yml'
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Unzip native project
@@ -80,6 +80,8 @@ jobs:
           find native-src -maxdepth 3 -type f | sort
       - name: Patch SmbFtp range newline
         run: python3 -c "import pathlib,re; [p.write_text(re.sub(chr(10)+r'\s*\.\.<',' ..<',p.read_text())) for p in pathlib.Path('native-src').rglob('SmbFtpService.swift')]"
+    - name: Patch startQueue
+        run: grep -rl startQueue native-src --include='*.swift' | xargs sed -i '' 's/startQueue/.global()/g'
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
