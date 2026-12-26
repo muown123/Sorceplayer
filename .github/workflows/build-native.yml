@@ -66,6 +66,10 @@ jobs:
           uu=u.read_text()
           uu=uu.replace('MainActor.run { () async','MainActor.run { ()')
           u.write_text(uu)
+          u=list(pathlib.Path('native-src').rglob('ExtraMediaViews.swift'))[0]
+          uu=u.read_text()
+          uu=uu.replace('preview.autoresizingMask = [.flexibleWidth, .flexibleHeight]','_ = preview')
+          u.write_text(uu)
           PY
           find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
