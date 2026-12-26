@@ -81,7 +81,7 @@ jobs:
             s=re.sub(r'scaleEffect\(1 - ([A-Za-z_][A-Za-z0-9_.]*) \*',r'scaleEffect(Double(1) - Double(\1) *',s)
             s=s.replace('start(queue: startQueue)','start(queue: DispatchQueue.global())')
             f.write_text(s)
-        PY
+          PY
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
