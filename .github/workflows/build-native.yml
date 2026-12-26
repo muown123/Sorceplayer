@@ -14,6 +14,8 @@ jobs:
         run: |
           rm -rf native-src && mkdir native-src
           unzip -q sorce-native.zip -d native-src
+          sed -i '' 's/args\.map { strdup($0) }/args.map { UnsafePointer(strdup($0)) }/' native-src/Sorce/Services/MPVEngine.swift
+          grep -n 'UnsafePointer(strdup' native-src/Sorce/Services/MPVEngine.swift
           find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
         run: |
