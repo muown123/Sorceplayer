@@ -50,7 +50,7 @@ jobs:
           r=list(pathlib.Path('native-src').rglob('PlaybackMediaExtras.swift'))[0]
           rt=r.read_text()
           print([l for l in rt.splitlines() if 'pendingRange' in l])
-          rt=rt.replace('pendingRange = nil','self.pendingRange = nil')
+          rt=rt.replace('pendingRange = nil','_ = pendingRange')
           r.write_text(rt)
           PY
           find native-src -maxdepth 3 -type f | sort
