@@ -75,10 +75,10 @@ jobs:
               s=s.replace('static func export(','@MainActor static func export(')
               s=re.sub(r'\n\s*\.\.<',' ..< ',s).replace(' ..<',' ..< ')
               if 'SettingsView' in str(f):s=re.sub(r'destructive: (?:true|false),','',s);s=s.replace('\u5168\u90e8\u8fd8\u539f\u9ed8\u8ba4") {','\u5168\u90e8\u8fd8\u539f\u9ed8\u8ba4", destructive: true) {')
-              if s!=o:f.write_text(s)
+              s=re.sub(r'\.(opacity|scaleEffect|brightness|saturation|contrast|grayscale)\(([^()]+?) - ([^()]+?)\)',lambda m:'.'+m.group(1)+'(Double('+m.group(2).strip()+') - Double('+m.group(3).strip()+'))',s);s=s.replace('.font(Font.system(','.environment(\.font, Font.system(').replace('.font(.system(','.environment(\.font, Font.system(');s=re.sub(r'\.font\(Font\.([A-Za-z]+)\)',r'.environment(\.font, Font.\1)',s);s=re.sub(r'\.font\(\.(headline|subheadline|body|callout|caption|caption2|footnote|title|title2|title3|largeTitle)\)',r'.environment(\.font, Font.\1)',s);if s!=o:f.write_text(s)
           PY
           grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/\.startQueue/.global()/g; s/startQueue\.async/DispatchQueue.global().async/g' || true
-          find native-src -maxdepth 3 -type f | sort
+          grep -rn -E '\.(opacity|font|environment)\(' native-src --include='*.swift' | head -n 200; sed -n '395,460p' $(find native-src -name HomeView.swift | head -1); find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
