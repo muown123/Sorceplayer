@@ -83,7 +83,6 @@ jobs:
             f.write_text(s)
         PY
           grep -rl 'startQueue' native-src --include='*.swift' | xargs sed -i '' 's/\.startQueue/.global()/g; s/startQueue\.async/DispatchQueue.global().async/g' || true
-          grep -rn -E '\.(opacity|font|environment)\(' native-src --include='*.swift' | head -n 200; sed -n '395,460p' $(find native-src -name HomeView.swift | head -1); find native-src -maxdepth 3 -type f | sort
       - name: Build unsigned
         run: |
           xcodebuild -project native-src/Sorce.xcodeproj -scheme Sorce \
